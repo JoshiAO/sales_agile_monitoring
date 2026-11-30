@@ -233,8 +233,8 @@ service cloud.firestore {
       allow read: if isActiveUser() && (
         isSuperuserOrManager() ||
         isEncoder() ||
-        resource.data.salesmanId == request.auth.uid ||
-        (isSupervisor() && resource.data.supervisorId == request.auth.uid)
+        isSupervisor() ||
+        resource.data.salesmanId == request.auth.uid
       );
 
       allow update: if isActiveUser() && (
