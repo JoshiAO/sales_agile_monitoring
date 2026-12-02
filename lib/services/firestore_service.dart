@@ -1026,6 +1026,20 @@ class FirestoreService {
     });
   }
 
+  /// 1 Firestore read: fetches a single salesman's daily Agile target (`agile_targets/{date}_{salesmanId}`).
+  Future<AgileTarget?> getAgileTargetForSalesmanByDate({
+    required String salesmanId,
+    required String date,
+  }) async {
+    final docId = _agileDocId(date: date, salesmanId: salesmanId);
+    final doc = await _firebaseService.firestore
+        .collection('agile_targets')
+        .doc(docId)
+        .get();
+    if (!doc.exists) return null;
+    return AgileTarget.fromMap(doc.data() ?? {});
+  }
+
   Future<AgileSubmission?> getAgileSubmissionForSalesmanByDate({
     required String salesmanId,
     required String date,

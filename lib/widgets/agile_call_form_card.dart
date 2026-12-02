@@ -5,6 +5,7 @@ import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/widgets/salesman_daily_target_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class AgileCallFormCard extends StatefulWidget {
@@ -37,6 +38,7 @@ class _AgileCallFormCardState extends State<AgileCallFormCard> {
   bool _isSubmitted = false;
   bool _isLoading = true;
   bool _isSubmitting = false;
+  AgileTarget? _todayTarget;
   String? _loadError;
 
   @override
@@ -80,10 +82,18 @@ class _AgileCallFormCardState extends State<AgileCallFormCard> {
               date: _date,
             )
             .timeout(const Duration(seconds: 12)),
+        _firestoreService
+            .getAgileTargetForSalesmanByDate(
+              salesmanId: currentUser.uid,
+              date: _date,
+            )
+            .timeout(const Duration(seconds: 12))
+            .catchError((_) => null),
       ]);
 
       final routes = results[0] as List<SalesRoute>;
       final submission = results[1] as AgileSubmission?;
+      final target = results[2] as AgileTarget?;
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
@@ -98,6 +108,7 @@ class _AgileCallFormCardState extends State<AgileCallFormCard> {
         _isFirstCallCompleted = firstCallCompleted;
         _isFirstCallPendingUpload = isFirstPending;
         _isLastCallCompleted = lastCallCompleted;
+        _todayTarget = target;
 
         if (submission != null) {
           _totalCalls = submission.totalCalls;
@@ -339,6 +350,11 @@ class _AgileCallFormCardState extends State<AgileCallFormCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    SalesmanDailyTargetCard(
+                      target: _todayTarget,
+                      compact: true,
+                    ),
+                    const SizedBox(height: 12),
                     Card(
                       margin: EdgeInsets.zero,
                       child: Padding(

@@ -18,6 +18,7 @@ import 'package:qr/qr.dart';
 import 'package:saver_gallery/saver_gallery.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/version_provider.dart';
@@ -31,8 +32,10 @@ import 'package:compact_sales_monitoring/services/telemetry_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/screens/troubleshooting_screen.dart';
+import 'package:compact_sales_monitoring/widgets/salesman_daily_target_card.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 
@@ -67,6 +70,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   bool _isUploading = false;
   bool _isConnectivityChecking = false;
   String? _loadedForDate;
+  AgileTarget? _todayTarget;
+  bool _isLoadingTarget = true;
+  int? _vanActualProductiveCalls;
+  double? _vanActualStt;
   StreamSubscription<geo.Position>? _locationSubscription;
   Timer? _midnightRolloverTimer;
   DateTime? _lastCheckpointTime;
@@ -838,8 +845,66 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     } catch (_) {}
   }
 
+  Future<void> _loadTodayTarget() async {
+    if (!mounted) return;
+    final user = context.read<AuthProvider>().currentUser;
+    if (user == null) {
+      setState(() => _isLoadingTarget = false);
+      return;
+    }
+
+    AgileTarget? fetchedTarget = _todayTarget;
+    try {
+      fetchedTarget = await _firestoreService
+          .getAgileTargetForSalesmanByDate(
+            salesmanId: user.uid,
+            date: _todayDate,
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (e) {
+      debugPrint('[SalesmanHomeScreen] Unable to load daily target (offline): $e');
+    }
+
+    int? actualProductive;
+    double? actualStt;
+    if (user.isVanExTruck && !kIsWeb) {
+      try {
+        final txs = await TransactionStorageService().getTransactionsForDate(
+          _todayDate,
+        );
+        final uniqueCustomers = <String>{};
+        var sttSum = 0.0;
+        for (final tx in txs) {
+          sttSum += tx.totalAmount;
+          final code = tx.customerCode.trim().toUpperCase();
+          final name = tx.customerName
+              .trim()
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .toUpperCase();
+          final key = code.isNotEmpty ? code : name;
+          if (key.isNotEmpty) {
+            uniqueCustomers.add(key);
+          }
+        }
+        actualProductive = uniqueCustomers.length;
+        actualStt = sttSum;
+      } catch (e) {
+        debugPrint('[SalesmanHomeScreen] Local transaction actuals error: $e');
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _todayTarget = fetchedTarget;
+      _vanActualProductiveCalls = actualProductive;
+      _vanActualStt = actualStt;
+      _isLoadingTarget = false;
+    });
+  }
+
   Future<void> _loadTodayRoute() async {
     if (!mounted) return;
+    unawaited(_loadTodayTarget());
     final authProvider = context.read<AuthProvider>();
     final user = authProvider.currentUser;
 
@@ -2025,6 +2090,19 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   formattedDate: formattedDate,
                   firstCallTaken: firstCallTaken,
                   lastCallTaken: lastCallTaken,
+                ),
+                const SizedBox(height: 16),
+
+                // ── Today's Target Card (Productive Calls & STT) ──
+                SalesmanDailyTargetCard(
+                  target: _todayTarget,
+                  isLoading: _isLoadingTarget,
+                  actualProductiveCalls: currentUser?.isVanExTruck == true
+                      ? _vanActualProductiveCalls
+                      : null,
+                  actualStt: currentUser?.isVanExTruck == true
+                      ? _vanActualStt
+                      : null,
                 ),
                 const SizedBox(height: 20),
 
