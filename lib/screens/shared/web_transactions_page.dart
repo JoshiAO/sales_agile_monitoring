@@ -9,6 +9,7 @@ import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_export_service.dart';
+import 'package:compact_sales_monitoring/widgets/encoder_bulk_si_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_cascade_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_overwrite_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dart';
@@ -891,6 +892,24 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                       },
                       icon: const Icon(Icons.menu_book_outlined, size: 18),
                       label: const Text('Manage SI Booklets'),
+                    ),
+                  if (canManageSiBooklets && activeSalesman != null && txs.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final changed = await showEncoderBulkSiDialog(
+                          context,
+                          salesman: activeSalesman,
+                          actor: currentUser,
+                          salesmanRoutes: salesmanRoutes,
+                          transactions: txs,
+                          dateRangeLabel: _dateRangeLabel(),
+                        );
+                        if (changed && mounted) {
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.format_list_numbered_rounded, size: 18),
+                      label: const Text('Bulk Edit SI'),
                     ),
                   if (canManageSiBooklets && _coveredSalesmen.isNotEmpty)
                     OutlinedButton.icon(

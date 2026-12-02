@@ -454,5 +454,105 @@ Grand total = 1,025.00
       expect(decoded.tables['Voided SIs']!.rows.length, 2); // header + 1 void
     });
   });
+
+  group('Bulk Edit SI Re-Sequencing (Oldest -> Newest)', () {
+    test('re-sequences oldest-to-newest across booklets with per-tx voids and skip', () {
+      final state = SalesmanSiBookletState(
+        salesmanId: 's1',
+        companyId: 'c1',
+        revision: 1,
+        booklets: [
+          SiBooklet(
+            id: 'b1',
+            startNumber: 1001,
+            endNumber: 1004,
+            padWidth: 7,
+            nextNumber: 1005, // 1001..1004 previously used
+            createdAt: DateTime(2026, 12, 1),
+          ),
+          SiBooklet(
+            id: 'b2',
+            startNumber: 2001,
+            endNumber: 2050,
+            padWidth: 7,
+            nextNumber: 2001,
+            createdAt: DateTime(2026, 12, 1),
+          ),
+        ],
+        updatedAt: DateTime(2026, 12, 2),
+      );
+
+      // Passed out of order intentionally to verify oldest-first sorting.
+      final txNewest = _makeTx(
+        id: 'tx3',
+        invoiceCode: 'INV3',
+        pageCount: 1,
+        pageSiNumbers: ['0001004'],
+      ).copyWith(capturedAt: DateTime(2026, 12, 2, 11, 0));
+
+      final txOldest = _makeTx(
+        id: 'tx1',
+        invoiceCode: 'INV1',
+        pageCount: 1,
+        pageSiNumbers: ['0001001'],
+      ).copyWith(capturedAt: DateTime(2026, 12, 2, 8, 30));
+
+      final txMiddle = _makeTx(
+        id: 'tx2',
+        invoiceCode: 'INV2',
+        pageCount: 2,
+        pageSiNumbers: ['0001002', '0001003'],
+      ).copyWith(capturedAt: DateTime(2026, 12, 2, 9, 45));
+
+      // Add a void on tx2 Page 1 -> should void 0001002, shift tx2 to 0001003 & 0001004,
+      // and roll tx3 cleanly over into booklet 2 (0002001)!
+      final preview = SiSeriesEngine.previewBulkReSequence(
+        state: state,
+        batchTransactions: [txNewest, txOldest, txMiddle],
+        allSalesmanTransactions: [txNewest, txOldest, txMiddle],
+        startingSiNumeric: 1001,
+        voidsByTransactionId: {
+          'tx2': [
+            const BulkVoidSpec(
+              id: 'v1',
+              pageNo: 1,
+              reason: 'Torn sheet',
+            ),
+          ],
+        },
+        actorUid: 'enc1',
+        actorName: 'Encoder One',
+      );
+
+      expect(preview.rows.map((r) => r.before.transactionId).toList(), ['tx1', 'tx2', 'tx3']);
+      expect(preview.rows[0].after.pageSiNumbers, ['0001001']);
+      expect(preview.rows[0].hasChanged, isFalse);
+
+      expect(preview.rows[1].after.pageSiNumbers, ['0001003', '0001004']);
+      expect(preview.rows[1].after.voidedSiEntries.length, 1);
+      expect(preview.rows[1].after.voidedSiEntries.first.siNumber, '0001002');
+      expect(preview.rows[1].after.voidedSiEntries.first.reason, 'Torn sheet');
+
+      expect(preview.rows[2].after.pageSiNumbers, ['0002001']);
+      expect(preview.changedTransactionsCount, 2);
+      expect(preview.totalVoidsCount, 1);
+      expect(preview.updatedState.booklets[1].nextNumber, 2002);
+
+      // Now skip tx2 and keep starting SI 1001 -> tx1=1001, tx2=null, tx3=1002;
+      // 1003 & 1004 roll nextNumber back to 1003!
+      final skippedPreview = SiSeriesEngine.previewBulkReSequence(
+        state: state,
+        batchTransactions: [txNewest, txOldest, txMiddle],
+        allSalesmanTransactions: [txNewest, txOldest, txMiddle],
+        startingSiNumeric: 1001,
+        skippedTransactionIds: {'tx2'},
+      );
+      expect(skippedPreview.rows[0].after.pageSiNumbers, ['0001001']);
+      expect(skippedPreview.rows[1].after.pageSiNumbers, [null, null]);
+      expect(skippedPreview.rows[2].after.pageSiNumbers, ['0001002']);
+      expect(skippedPreview.updatedState.booklets[0].nextNumber, 1003);
+      expect(skippedPreview.updatedState.booklets[0].releasedNumbers, isEmpty);
+    });
+  });
 }
 

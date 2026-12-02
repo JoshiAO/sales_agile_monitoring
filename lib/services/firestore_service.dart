@@ -2397,5 +2397,91 @@ class FirestoreService {
 
     await batch.commit().timeout(const Duration(seconds: 15));
   }
+
+  /// Atomically applies a Bulk SI Re-Sequence across all affected route
+  /// documents, `si_booklets/{salesmanId}`, and `si_booklet_registry/{companyId}`
+  /// in a single Firestore batch.
+  Future<void> applyEncoderBulkSiEdit({
+    required String salesmanId,
+    required String? salesmanName,
+    required String? companyId,
+    required List<SalesRoute> affectedRoutes,
+    required BulkSiPreviewResult preview,
+  }) async {
+    final db = _firebaseService.firestore;
+    final updatedById = {
+      for (final row in preview.rows)
+        if (row.hasChanged) row.after.transactionId: row.after,
+    };
+
+    final batch = db.batch();
+    for (final route in affectedRoutes) {
+      final hasMatching = route.transactions.any(
+        (t) => updatedById.containsKey(t.transactionId),
+      );
+      if (!hasMatching) continue;
+
+      final routeRef = db.collection('routes').doc(route.routeId);
+      final snap = await routeRef.get();
+      if (!snap.exists || snap.data() == null) continue;
+
+      final rawList = List<dynamic>.from(
+        (snap.data()!['transactions'] as List<dynamic>?) ?? const [],
+      );
+      var changed = false;
+      for (var i = 0; i < rawList.length; i++) {
+        final item = rawList[i];
+        if (item is Map<String, dynamic>) {
+          final id = (item['transactionId'] as String?)?.trim();
+          final replacement = id != null ? updatedById[id] : null;
+          if (replacement != null) {
+            rawList[i] = replacement.toFirestoreMap();
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        batch.update(routeRef, {'transactions': rawList});
+      }
+    }
+
+    final bookletRef = db.collection('si_booklets').doc(salesmanId);
+    batch.set(bookletRef, preview.updatedState.toFirestoreMap());
+
+    if (companyId != null && companyId.trim().isNotEmpty) {
+      final registryRef = db
+          .collection('si_booklet_registry')
+          .doc(companyId.trim());
+      final regSnap = await registryRef.get();
+      if (regSnap.exists && regSnap.data() != null) {
+        final reg = CompanySiRegistry.fromMap(
+          regSnap.data()!,
+          companyId: companyId.trim(),
+        );
+        final updatedEntries = Map<String, SiRegistryEntry>.from(reg.entries);
+        for (final b in preview.updatedState.booklets) {
+          updatedEntries[b.id] = SiRegistryEntry(
+            bookletId: b.id,
+            salesmanId: salesmanId,
+            salesmanName: salesmanName ?? updatedEntries[b.id]?.salesmanName,
+            startNumber: b.startNumber,
+            endNumber: b.endNumber,
+            padWidth: b.padWidth,
+            nextNumber: b.nextNumber,
+            isRetrieved: b.isRetrieved,
+          );
+        }
+        batch.set(
+          registryRef,
+          CompanySiRegistry(
+            companyId: companyId.trim(),
+            entries: updatedEntries,
+          ).toFirestoreMap(),
+        );
+      }
+    }
+
+    await batch.commit().timeout(const Duration(seconds: 15));
+  }
 }
 // roleToString is defined in user_model.dart and imported above.

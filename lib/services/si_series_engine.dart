@@ -105,6 +105,60 @@ class EncoderSiOverwriteResult {
   });
 }
 
+/// Specifies a physical voided sheet attached to [pageNo] (1-based) of a
+/// transaction during Bulk SI Re-Sequencing.
+class BulkVoidSpec {
+  final String id;
+  final int pageNo;
+  final String? reason;
+  final DateTime? voidedAt;
+  final String? voidedBy;
+  final String? voidedByRole;
+  final String? voidedByName;
+
+  const BulkVoidSpec({
+    required this.id,
+    required this.pageNo,
+    this.reason,
+    this.voidedAt,
+    this.voidedBy,
+    this.voidedByRole,
+    this.voidedByName,
+  });
+}
+
+class BulkSiTransactionRowPreview {
+  final RouteTransaction before;
+  final RouteTransaction after;
+  final bool isSkipped;
+  final bool hasChanged;
+
+  const BulkSiTransactionRowPreview({
+    required this.before,
+    required this.after,
+    required this.isSkipped,
+    required this.hasChanged,
+  });
+}
+
+class BulkSiPreviewResult {
+  final List<BulkSiTransactionRowPreview> rows;
+  final SalesmanSiBookletState updatedState;
+  final int changedTransactionsCount;
+  final int unassignedSlotsCount;
+  final List<String> releasedSiNumbers;
+  final int totalVoidsCount;
+
+  const BulkSiPreviewResult({
+    required this.rows,
+    required this.updatedState,
+    required this.changedTransactionsCount,
+    required this.unassignedSlotsCount,
+    required this.releasedSiNumbers,
+    required this.totalVoidsCount,
+  });
+}
+
 class _ParsedSiToken {
   final String formatted;
   final int numeric;
@@ -1136,6 +1190,441 @@ class SiSeriesEngine {
       updatedAt: timestamp,
       hasPendingSync: false,
     );
+  }
+
+  /// Sorts transactions strictly from **oldest to newest** (`capturedAt` asc,
+  /// tie-breaking on `routeDate` and `transactionId`) for Bulk SI editing.
+  static List<RouteTransaction> sortTransactionsOldestFirst(
+    List<RouteTransaction> transactions,
+  ) {
+    final copy = List<RouteTransaction>.from(transactions);
+    copy.sort((a, b) {
+      final timeCmp = a.capturedAt.compareTo(b.capturedAt);
+      if (timeCmp != 0) return timeCmp;
+      final dateCmp = a.routeDate.compareTo(b.routeDate);
+      if (dateCmp != 0) return dateCmp;
+      return a.transactionId.compareTo(b.transactionId);
+    });
+    return copy;
+  }
+
+  /// Returns selectable starting SI options for a bulk re-sequence over
+  /// [batchTransactions]: includes all SI numbers currently held/voided by
+  /// [batchTransactions], all `releasedNumbers` gaps, and upcoming numbers
+  /// `nextNumber..endNumber` across [state]'s booklets — excluding any SI used
+  /// or voided by transactions *outside* [batchTransactions].
+  static List<AvailableSiOption> getBulkStartingSiOptions({
+    required SalesmanSiBookletState state,
+    required List<RouteTransaction> batchTransactions,
+    required List<RouteTransaction> allSalesmanTransactions,
+    int maxUpcomingPerBooklet = 250,
+  }) {
+    final batchIds = batchTransactions.map((t) => t.transactionId).toSet();
+    final blockedOutside = _collectBlockedOutsideBatch(
+      state: state,
+      allSalesmanTransactions: allSalesmanTransactions,
+      batchTransactionIds: batchIds,
+    );
+
+    final batchCurrentNumerics = <int>{};
+    for (final tx in batchTransactions) {
+      for (final raw in tx.pageSiNumbers) {
+        final n = int.tryParse(raw?.trim() ?? '');
+        if (n != null) batchCurrentNumerics.add(n);
+      }
+      for (final v in tx.voidedSiEntries) {
+        if (v.siNumber.trim().isNotEmpty) batchCurrentNumerics.add(v.numericValue);
+      }
+    }
+
+    final optionsByNumeric = <int, AvailableSiOption>{};
+
+    for (final b in state.sortedBooklets) {
+      for (final n in b.releasedNumbers) {
+        if (blockedOutside.contains(n)) continue;
+        optionsByNumeric[n] = AvailableSiOption(
+          numeric: n,
+          formatted: b.formatValue(n),
+          bookletId: b.id,
+          bookletRangeLabel: b.rangeLabel,
+          isReleasedGap: true,
+          isCurrentlyAssignedToTarget: batchCurrentNumerics.contains(n),
+          isFromRetrievedBooklet: b.isRetrieved,
+        );
+      }
+
+      for (final n in batchCurrentNumerics) {
+        if (!b.containsNumber(n) || blockedOutside.contains(n)) continue;
+        optionsByNumeric.putIfAbsent(
+          n,
+          () => AvailableSiOption(
+            numeric: n,
+            formatted: b.formatValue(n),
+            bookletId: b.id,
+            bookletRangeLabel: b.rangeLabel,
+            isReleasedGap: false,
+            isCurrentlyAssignedToTarget: true,
+            isFromRetrievedBooklet: b.isRetrieved,
+          ),
+        );
+      }
+
+      if (!b.isExhausted) {
+        var added = 0;
+        for (var n = b.nextNumber;
+            n <= b.endNumber && added < maxUpcomingPerBooklet;
+            n++) {
+          if (blockedOutside.contains(n)) continue;
+          optionsByNumeric.putIfAbsent(
+            n,
+            () => AvailableSiOption(
+              numeric: n,
+              formatted: b.formatValue(n),
+              bookletId: b.id,
+              bookletRangeLabel: b.rangeLabel,
+              isReleasedGap: false,
+              isCurrentlyAssignedToTarget: batchCurrentNumerics.contains(n),
+              isFromRetrievedBooklet: b.isRetrieved,
+            ),
+          );
+          added++;
+        }
+      }
+    }
+
+    final list = optionsByNumeric.values.toList()
+      ..sort((a, b) => a.numeric.compareTo(b.numeric));
+    return list;
+  }
+
+  /// Computes a complete live preview & mutated objects for **Bulk Edit SI**:
+  /// - Sorts [batchTransactions] oldest → newest.
+  /// - Starts sequential numbering at [startingSiNumeric] (if non-null) and
+  ///   automatically flows through all included transactions across booklets,
+  ///   skipping any SI blocked by transactions *outside* this batch.
+  /// - Applies per-transaction [voidsByTransactionId] at the specified page(s),
+  ///   consuming a voided SI sheet and automatically cascading all following
+  ///   pages and transactions forward.
+  /// - Reconciles booklet `nextNumber`, `releasedNumbers` (with tail compaction),
+  ///   and `recentVoids` atomically.
+  static BulkSiPreviewResult previewBulkReSequence({
+    required SalesmanSiBookletState state,
+    required List<RouteTransaction> batchTransactions,
+    required List<RouteTransaction> allSalesmanTransactions,
+    required int? startingSiNumeric,
+    Set<String> skippedTransactionIds = const {},
+    Map<String, List<BulkVoidSpec>> voidsByTransactionId = const {},
+    String? actorUid,
+    String? actorName,
+    String actorRole = 'encoder',
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final ordered = sortTransactionsOldestFirst(batchTransactions);
+    final batchIds = ordered.map((t) => t.transactionId).toSet();
+    final blockedOutside = _collectBlockedOutsideBatch(
+      state: state,
+      allSalesmanTransactions: allSalesmanTransactions,
+      batchTransactionIds: batchIds,
+    );
+
+    // Build ordered pool of candidate SI numbers starting at `startingSiNumeric`
+    // across all booklets sorted by `startNumber`.
+    final sortedBooklets = state.sortedBooklets;
+    final availableQueue = <({int numeric, String formatted, String bookletId})>[];
+    if (startingSiNumeric != null) {
+      final startBooklet = findBookletContaining(state, startingSiNumeric);
+      if (startBooklet == null) {
+        throw StateError(
+          'Starting SI $startingSiNumeric does not belong to any assigned booklet.',
+        );
+      }
+      if (blockedOutside.contains(startingSiNumeric)) {
+        throw StateError(
+          'Starting SI ${startBooklet.formatValue(startingSiNumeric)} is already used or voided on another transaction outside this batch.',
+        );
+      }
+
+      // Compute exact number of slots needed (pages + voids) so we only
+      // materialize as many numbers from booklets as needed (safe even for large booklets).
+      var slotsNeeded = 0;
+      for (final tx in ordered) {
+        if (skippedTransactionIds.contains(tx.transactionId)) continue;
+        final pages = tx.pageCount > 0 ? tx.pageCount : 1;
+        final voids = voidsByTransactionId[tx.transactionId]?.length ?? 0;
+        slotsNeeded += pages + voids;
+      }
+
+      for (final b in sortedBooklets) {
+        if (b.endNumber < startingSiNumeric) continue;
+        final rangeStart =
+            startingSiNumeric > b.startNumber ? startingSiNumeric : b.startNumber;
+        for (var n = rangeStart;
+            n <= b.endNumber && availableQueue.length < slotsNeeded;
+            n++) {
+          if (blockedOutside.contains(n)) continue;
+          availableQueue.add((
+            numeric: n,
+            formatted: b.formatValue(n),
+            bookletId: b.id,
+          ));
+        }
+        if (availableQueue.length >= slotsNeeded) break;
+      }
+    }
+
+    var queueCursor = 0;
+    ({int numeric, String formatted, String bookletId})? pullNext() {
+      if (queueCursor >= availableQueue.length) return null;
+      return availableQueue[queueCursor++];
+    }
+
+    final rows = <BulkSiTransactionRowPreview>[];
+    var changedCount = 0;
+    var unassignedCount = 0;
+    var totalVoids = 0;
+
+    final oldBatchConsumed = <int>{};
+    final oldFormattedByNumeric = <int, String>{};
+    final newBatchConsumed = <int>{};
+    final allNewBatchVoids = <SiVoidEntry>[];
+
+    for (final tx in ordered) {
+      final oldPages = _normalizedPageList(tx);
+      for (final raw in oldPages) {
+        final s = raw?.trim() ?? '';
+        if (s.isEmpty) continue;
+        final n = int.tryParse(s);
+        if (n != null) {
+          oldBatchConsumed.add(n);
+          oldFormattedByNumeric[n] = s;
+        }
+      }
+      for (final v in tx.voidedSiEntries) {
+        if (v.siNumber.trim().isNotEmpty) {
+          oldBatchConsumed.add(v.numericValue);
+          oldFormattedByNumeric[v.numericValue] = v.siNumber.trim();
+        }
+      }
+
+      final pageCount = tx.pageCount > 0 ? tx.pageCount : 1;
+      final isSkipped = skippedTransactionIds.contains(tx.transactionId);
+
+      final newPages = List<String?>.filled(pageCount, null);
+      final newVoids = <SiVoidEntry>[];
+
+      if (!isSkipped && startingSiNumeric != null) {
+        final specs = List<BulkVoidSpec>.from(
+          voidsByTransactionId[tx.transactionId] ?? const [],
+        );
+        final consumedSpecIds = <String>{};
+
+        for (var pageNo = 1; pageNo <= pageCount; pageNo++) {
+          for (final spec in specs) {
+            if (spec.pageNo == pageNo && consumedSpecIds.add(spec.id)) {
+              final vSlot = pullNext();
+              if (vSlot != null) {
+                newBatchConsumed.add(vSlot.numeric);
+                newVoids.add(
+                  SiVoidEntry(
+                    siNumber: vSlot.formatted,
+                    numericValue: vSlot.numeric,
+                    bookletId: vSlot.bookletId,
+                    pageNo: pageNo,
+                    transactionId: tx.transactionId,
+                    invoiceCode: tx.invoiceCode,
+                    reason: spec.reason?.trim().isEmpty == true
+                        ? null
+                        : spec.reason?.trim(),
+                    voidedAt: spec.voidedAt ?? timestamp,
+                    voidedBy: spec.voidedBy ?? actorUid,
+                    voidedByRole: spec.voidedByRole ?? actorRole,
+                    voidedByName: spec.voidedByName ?? actorName,
+                  ),
+                );
+              }
+            }
+          }
+
+          final pSlot = pullNext();
+          if (pSlot != null) {
+            newBatchConsumed.add(pSlot.numeric);
+            newPages[pageNo - 1] = pSlot.formatted;
+          } else {
+            newPages[pageNo - 1] = null;
+            unassignedCount++;
+          }
+        }
+
+        // Any remaining void specs whose pageNo exceeded pageCount
+        for (final spec in specs) {
+          if (consumedSpecIds.add(spec.id)) {
+            final vSlot = pullNext();
+            if (vSlot != null) {
+              newBatchConsumed.add(vSlot.numeric);
+              newVoids.add(
+                SiVoidEntry(
+                  siNumber: vSlot.formatted,
+                  numericValue: vSlot.numeric,
+                  bookletId: vSlot.bookletId,
+                  pageNo: spec.pageNo.clamp(1, pageCount),
+                  transactionId: tx.transactionId,
+                  invoiceCode: tx.invoiceCode,
+                  reason: spec.reason?.trim().isEmpty == true
+                      ? null
+                      : spec.reason?.trim(),
+                  voidedAt: spec.voidedAt ?? timestamp,
+                  voidedBy: spec.voidedBy ?? actorUid,
+                  voidedByRole: spec.voidedByRole ?? actorRole,
+                  voidedByName: spec.voidedByName ?? actorName,
+                ),
+              );
+            }
+          }
+        }
+      } else if (!isSkipped && startingSiNumeric == null) {
+        unassignedCount += pageCount;
+      }
+
+      newVoids.sort((a, b) => a.numericValue.compareTo(b.numericValue));
+      totalVoids += newVoids.length;
+      allNewBatchVoids.addAll(newVoids);
+
+      final changed = !_nullableStringListEquals(oldPages, newPages) ||
+          !_voidListEquals(tx.voidedSiEntries, newVoids) ||
+          tx.siConflict;
+
+      final afterTx = changed
+          ? tx.copyWith(
+              pageSiNumbers: newPages,
+              voidedSiEntries: newVoids,
+              siRevision: tx.siRevision + 1,
+              siConflict: false,
+            )
+          : tx;
+
+      if (changed) changedCount++;
+      rows.add(
+        BulkSiTransactionRowPreview(
+          before: tx,
+          after: afterTx,
+          isSkipped: isSkipped,
+          hasChanged: changed,
+        ),
+      );
+    }
+
+    // Reconcile booklet pointers & releasedNumbers cleanly.
+    final toRelease = oldBatchConsumed.difference(newBatchConsumed).toList()
+      ..sort();
+    final toConsume = newBatchConsumed.difference(oldBatchConsumed).toList()
+      ..sort();
+
+    var updatedBooklets = sortedBooklets.map((b) => b.copyWith()).toList();
+    for (final numVal in toConsume) {
+      final bi = updatedBooklets.indexWhere((b) => b.containsNumber(numVal));
+      if (bi < 0) continue;
+      final b = updatedBooklets[bi];
+      final releasedSet = b.releasedNumbers.toSet();
+      if (releasedSet.remove(numVal)) {
+        updatedBooklets[bi] = b.copyWith(
+          releasedNumbers: releasedSet.toList()..sort(),
+          updatedAt: timestamp,
+        );
+      } else if (numVal >= b.nextNumber) {
+        for (var gap = b.nextNumber; gap < numVal; gap++) {
+          if (!blockedOutside.contains(gap) && !newBatchConsumed.contains(gap)) {
+            releasedSet.add(gap);
+          }
+        }
+        updatedBooklets[bi] = b.copyWith(
+          nextNumber: numVal + 1,
+          releasedNumbers: releasedSet.toList()..sort(),
+          updatedAt: timestamp,
+        );
+      }
+    }
+
+    if (toRelease.isNotEmpty) {
+      updatedBooklets = _releaseNumericsToBooklets(
+        updatedBooklets,
+        toRelease,
+        timestamp: timestamp,
+      );
+    }
+
+    // Replace recentVoids entries for transactions in this batch with the new voids.
+    final retainedOutsideVoids = state.recentVoids
+        .where((v) => v.transactionId == null || !batchIds.contains(v.transactionId))
+        .toList();
+    final mergedRecentVoids = [...retainedOutsideVoids, ...allNewBatchVoids]
+      ..sort((a, b) => a.voidedAt.compareTo(b.voidedAt));
+
+    final updatedState = state.copyWith(
+      revision: state.revision + 1,
+      booklets: updatedBooklets,
+      recentVoids: mergedRecentVoids,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    final releasedStrings = toRelease
+        .map((n) => oldFormattedByNumeric[n] ?? n.toString())
+        .toList();
+
+    return BulkSiPreviewResult(
+      rows: rows,
+      updatedState: updatedState,
+      changedTransactionsCount: changedCount,
+      unassignedSlotsCount: unassignedCount,
+      releasedSiNumbers: releasedStrings,
+      totalVoidsCount: totalVoids,
+    );
+  }
+
+  static Set<int> _collectBlockedOutsideBatch({
+    required SalesmanSiBookletState state,
+    required List<RouteTransaction> allSalesmanTransactions,
+    required Set<String> batchTransactionIds,
+  }) {
+    final blocked = <int>{};
+    for (final v in state.recentVoids) {
+      if (v.transactionId != null && batchTransactionIds.contains(v.transactionId)) {
+        continue;
+      }
+      if (v.siNumber.trim().isNotEmpty) blocked.add(v.numericValue);
+    }
+    for (final tx in allSalesmanTransactions) {
+      if (batchTransactionIds.contains(tx.transactionId)) continue;
+      for (final v in tx.voidedSiEntries) {
+        if (v.siNumber.trim().isNotEmpty) blocked.add(v.numericValue);
+      }
+      for (final raw in tx.pageSiNumbers) {
+        final n = int.tryParse(raw?.trim() ?? '');
+        if (n != null) blocked.add(n);
+      }
+    }
+    return blocked;
+  }
+
+  static bool _nullableStringListEquals(List<String?> a, List<String?> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if ((a[i]?.trim() ?? '') != (b[i]?.trim() ?? '')) return false;
+    }
+    return true;
+  }
+
+  static bool _voidListEquals(List<SiVoidEntry> a, List<SiVoidEntry> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].siNumber.trim() != b[i].siNumber.trim() ||
+          a[i].pageNo != b[i].pageNo ||
+          (a[i].reason ?? '') != (b[i].reason ?? '')) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static Set<int> _collectBlockedNumerics({
