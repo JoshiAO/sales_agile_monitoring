@@ -287,6 +287,15 @@ service cloud.firestore {
       allow delete: if isSuperuser();
     }
 
+    match /item_masterdata/{companyId} {
+      allow read: if isActiveUser() && (
+        isSuperuser() ||
+        myCompanyId() == companyId
+      );
+
+      allow create, update, delete: if isSuperuser();
+    }
+
     match /agile_targets/{targetId} {
       allow read: if isActiveUser() && (
         isSuperuserOrManager() ||

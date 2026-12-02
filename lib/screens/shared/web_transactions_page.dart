@@ -10,7 +10,9 @@ import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_export_service.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_cascade_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/encoder_si_overwrite_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dart';
+import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
 
 enum _SalesmanSortOption {
@@ -890,6 +892,32 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                       icon: const Icon(Icons.menu_book_outlined, size: 18),
                       label: const Text('Manage SI Booklets'),
                     ),
+                  if (canManageSiBooklets && _coveredSalesmen.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final res = await showSiBookletExportDialog(
+                          context,
+                          salesmen: _coveredSalesmen,
+                          initialSelectedSalesmanId: activeSalesman?.uid,
+                          initialStartDate: _startDate,
+                          initialEndDate: _endDate,
+                          fallbackCompanyId: currentUser.companyId,
+                        );
+                        if (res != null && mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Exported ${res.bookletCount} booklet(s), '
+                                '${res.subRangeCount} sub-range(s), '
+                                '${res.voidCount} void(s) (${res.fileName}).',
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.book_outlined, size: 18),
+                      label: const Text('Export SI Booklets'),
+                    ),
                   OutlinedButton.icon(
                     onPressed: (_isExporting || activeSalesman == null || txs.isEmpty)
                         ? null
@@ -1031,6 +1059,38 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                                       salesmanRoutes: salesmanRoutes,
                                       targetTransaction: tx,
                                       unvoidSiNumber: voidedSi,
+                                    );
+                                    if (updated != null && mounted) {
+                                      await _loadData();
+                                    }
+                                    return updated;
+                                  }
+                                : null,
+                            onRemoveSiRequested: canManageSiBooklets
+                                ? () async {
+                                    final updated =
+                                        await showEncoderRemoveSiDialog(
+                                      context,
+                                      salesman: activeSalesman,
+                                      actor: currentUser,
+                                      salesmanRoutes: salesmanRoutes,
+                                      targetTransaction: tx,
+                                    );
+                                    if (updated != null && mounted) {
+                                      await _loadData();
+                                    }
+                                    return updated;
+                                  }
+                                : null,
+                            onAdjustSiRequested: canManageSiBooklets
+                                ? () async {
+                                    final updated =
+                                        await showEncoderAdjustSiDialog(
+                                      context,
+                                      salesman: activeSalesman,
+                                      actor: currentUser,
+                                      salesmanRoutes: salesmanRoutes,
+                                      targetTransaction: tx,
                                     );
                                     if (updated != null && mounted) {
                                       await _loadData();

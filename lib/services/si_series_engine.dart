@@ -71,6 +71,40 @@ class EncoderCascadePreview {
   bool get crossesMultipleDates => affectedDates.length > 1;
 }
 
+class AvailableSiOption {
+  final int numeric;
+  final String formatted;
+  final String bookletId;
+  final String bookletRangeLabel;
+  final bool isReleasedGap;
+  final bool isCurrentlyAssignedToTarget;
+  final bool isFromRetrievedBooklet;
+
+  const AvailableSiOption({
+    required this.numeric,
+    required this.formatted,
+    required this.bookletId,
+    required this.bookletRangeLabel,
+    this.isReleasedGap = false,
+    this.isCurrentlyAssignedToTarget = false,
+    this.isFromRetrievedBooklet = false,
+  });
+}
+
+class EncoderSiOverwriteResult {
+  final RouteTransaction updatedTransaction;
+  final SalesmanSiBookletState updatedState;
+  final List<String> releasedSiNumbers;
+  final List<String> assignedSiNumbers;
+
+  const EncoderSiOverwriteResult({
+    required this.updatedTransaction,
+    required this.updatedState,
+    required this.releasedSiNumbers,
+    required this.assignedSiNumbers,
+  });
+}
+
 class _ParsedSiToken {
   final String formatted;
   final int numeric;
@@ -224,7 +258,7 @@ class SiSeriesEngine {
       String? picked;
       for (var bi = 0; bi < updatedBooklets.length; bi++) {
         final b = updatedBooklets[bi];
-        if (!b.isExhausted) {
+        if (b.canAutoAllocate) {
           picked = b.formatValue(b.nextNumber);
           updatedBooklets[bi] = b.copyWith(
             nextNumber: b.nextNumber + 1,
@@ -625,6 +659,540 @@ class SiSeriesEngine {
       unassignedSlotsCount: unassignedCount,
       affectedDates: affectedDates,
     );
+  }
+
+  /// Returns all selectable SI numbers across [state]'s booklets for manually
+  /// adjusting [targetTransaction]:
+  /// - Mid-sequence `releasedNumbers` on every booklet
+  /// - Upcoming unused numbers `nextNumber..endNumber` on every booklet (capped
+  ///   per booklet at [maxUpcomingPerBooklet] for UI dropdown performance)
+  /// - Plus [targetTransaction]'s own currently assigned SI numbers
+  /// Excludes any SI number used by another transaction in [allSalesmanTransactions]
+  /// or marked void in any transaction / `state.recentVoids`.
+  static List<AvailableSiOption> getAvailableSiOptions({
+    required SalesmanSiBookletState state,
+    required RouteTransaction targetTransaction,
+    required List<RouteTransaction> allSalesmanTransactions,
+    int maxUpcomingPerBooklet = 250,
+  }) {
+    final blockedNumerics = _collectBlockedNumerics(
+      state: state,
+      allSalesmanTransactions: allSalesmanTransactions,
+      excludeTransactionId: targetTransaction.transactionId,
+    );
+
+    final targetCurrentNumerics = <int>{};
+    for (final raw in targetTransaction.pageSiNumbers) {
+      final n = int.tryParse(raw?.trim() ?? '');
+      if (n != null) targetCurrentNumerics.add(n);
+    }
+
+    final optionsByNumeric = <int, AvailableSiOption>{};
+
+    for (final b in state.sortedBooklets) {
+      // 1. Released gaps on this booklet
+      for (final n in b.releasedNumbers) {
+        if (blockedNumerics.contains(n)) continue;
+        optionsByNumeric[n] = AvailableSiOption(
+          numeric: n,
+          formatted: b.formatValue(n),
+          bookletId: b.id,
+          bookletRangeLabel: b.rangeLabel,
+          isReleasedGap: true,
+          isCurrentlyAssignedToTarget: targetCurrentNumerics.contains(n),
+          isFromRetrievedBooklet: b.isRetrieved,
+        );
+      }
+
+      // 2. Target transaction's own currently assigned SIs that belong to this booklet
+      for (final n in targetCurrentNumerics) {
+        if (!b.containsNumber(n) || blockedNumerics.contains(n)) continue;
+        optionsByNumeric.putIfAbsent(
+          n,
+          () => AvailableSiOption(
+            numeric: n,
+            formatted: b.formatValue(n),
+            bookletId: b.id,
+            bookletRangeLabel: b.rangeLabel,
+            isReleasedGap: false,
+            isCurrentlyAssignedToTarget: true,
+            isFromRetrievedBooklet: b.isRetrieved,
+          ),
+        );
+      }
+
+      // 3. Upcoming unallocated numbers in this booklet
+      if (!b.isExhausted) {
+        var added = 0;
+        for (var n = b.nextNumber;
+            n <= b.endNumber && added < maxUpcomingPerBooklet;
+            n++) {
+          if (blockedNumerics.contains(n)) continue;
+          optionsByNumeric.putIfAbsent(
+            n,
+            () => AvailableSiOption(
+              numeric: n,
+              formatted: b.formatValue(n),
+              bookletId: b.id,
+              bookletRangeLabel: b.rangeLabel,
+              isReleasedGap: false,
+              isCurrentlyAssignedToTarget: targetCurrentNumerics.contains(n),
+              isFromRetrievedBooklet: b.isRetrieved,
+            ),
+          );
+          added++;
+        }
+      }
+    }
+
+    final list = optionsByNumeric.values.toList()
+      ..sort((a, b) => a.numeric.compareTo(b.numeric));
+    return list;
+  }
+
+  /// Encoder / Superuser overwrite: strips all assigned SI numbers from
+  /// [transaction] WITHOUT cascading to other transactions, keeps existing
+  /// `voidedSiEntries` intact, clears `siConflict`, and releases the removed
+  /// SI numbers back into their owning booklet(s).
+  ///
+  /// Tail numbers (`nextNumber - 1` on non-retrieved booklets) roll `nextNumber`
+  /// back so the salesman's next invoice reuses them automatically; mid-sequence
+  /// numbers are recorded in `releasedNumbers` for manual assignment.
+  static EncoderSiOverwriteResult removeSiFromTransaction({
+    required SalesmanSiBookletState state,
+    required RouteTransaction transaction,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final currentPages = _normalizedPageList(transaction);
+    final removedFormatted = <String>[];
+    final removedNumerics = <int>[];
+
+    for (final raw in currentPages) {
+      final trimmed = raw?.trim() ?? '';
+      if (trimmed.isEmpty) continue;
+      removedFormatted.add(trimmed);
+      final n = int.tryParse(trimmed);
+      if (n != null) removedNumerics.add(n);
+    }
+
+    if (removedFormatted.isEmpty) {
+      throw StateError('This transaction has no assigned SI numbers to remove.');
+    }
+
+    final updatedBooklets = _releaseNumericsToBooklets(
+      state.sortedBooklets,
+      removedNumerics,
+      timestamp: timestamp,
+    );
+
+    final clearedPages = List<String?>.filled(currentPages.length, null);
+    final updatedTx = transaction.copyWith(
+      pageSiNumbers: clearedPages,
+      siRevision: transaction.siRevision + 1,
+      siConflict: false,
+    );
+
+    final updatedState = state.copyWith(
+      revision: state.revision + 1,
+      booklets: updatedBooklets,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    return EncoderSiOverwriteResult(
+      updatedTransaction: updatedTx,
+      updatedState: updatedState,
+      releasedSiNumbers: removedFormatted,
+      assignedSiNumbers: const [],
+    );
+  }
+
+  /// Encoder / Superuser overwrite: manually assigns [newPageSiNumbers] to
+  /// [transaction] based on the salesman's available booklets.
+  ///
+  /// - Validates no duplicates, no voided/colliding SIs, and every SI belongs to
+  ///   one of the salesman's booklets.
+  /// - Releases any replaced SI numbers back to their booklets (rolling back
+  ///   `nextNumber` at tail or adding to `releasedNumbers` mid-sequence).
+  /// - Consumes newly picked SI numbers (removing from `releasedNumbers` or
+  ///   advancing `nextNumber` while storing any skipped gaps in `releasedNumbers`).
+  static EncoderSiOverwriteResult adjustTransactionSiManually({
+    required SalesmanSiBookletState state,
+    required RouteTransaction transaction,
+    required List<String?> newPageSiNumbers,
+    required List<RouteTransaction> allSalesmanTransactions,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final currentPages = _normalizedPageList(transaction);
+    if (newPageSiNumbers.length != currentPages.length) {
+      throw ArgumentError(
+        'Expected ${currentPages.length} page SI slot(s), got ${newPageSiNumbers.length}.',
+      );
+    }
+
+    final blockedNumerics = _collectBlockedNumerics(
+      state: state,
+      allSalesmanTransactions: allSalesmanTransactions,
+      excludeTransactionId: transaction.transactionId,
+    );
+
+    final normalizedNewPages = <String?>[];
+    final newNumericsSet = <int>{};
+    final newNumericsOrdered = <int>[];
+
+    for (var i = 0; i < newPageSiNumbers.length; i++) {
+      final raw = newPageSiNumbers[i]?.trim() ?? '';
+      if (raw.isEmpty) {
+        normalizedNewPages.add(null);
+        continue;
+      }
+      if (!_digitsOnly.hasMatch(raw)) {
+        throw FormatException('Page ${i + 1}: SI number "$raw" must contain digits only.');
+      }
+      final numVal = int.tryParse(raw);
+      if (numVal == null) {
+        throw FormatException('Page ${i + 1}: Invalid SI number "$raw".');
+      }
+      if (!newNumericsSet.add(numVal)) {
+        throw StateError('Duplicate SI number "$raw" selected across multiple pages.');
+      }
+      final booklet = findBookletContaining(state, numVal);
+      if (booklet == null) {
+        throw StateError(
+          'SI number "$raw" does not belong to any booklet assigned to this salesman.',
+        );
+      }
+      if (blockedNumerics.contains(numVal)) {
+        throw StateError(
+          'SI number "${booklet.formatValue(numVal)}" is already used or voided.',
+        );
+      }
+      normalizedNewPages.add(booklet.formatValue(numVal));
+      newNumericsOrdered.add(numVal);
+    }
+
+    final oldNumericsSet = <int>{};
+    final oldFormattedByNumeric = <int, String>{};
+    for (final raw in currentPages) {
+      final trimmed = raw?.trim() ?? '';
+      if (trimmed.isEmpty) continue;
+      final n = int.tryParse(trimmed);
+      if (n != null) {
+        oldNumericsSet.add(n);
+        oldFormattedByNumeric[n] = trimmed;
+      }
+    }
+
+    final toRelease = oldNumericsSet.difference(newNumericsSet).toList()..sort();
+    final toConsume = newNumericsOrdered.where((n) => !oldNumericsSet.contains(n)).toList()
+      ..sort();
+
+    // 1. Consume newly picked numbers from their booklets.
+    var updatedBooklets = state.sortedBooklets.map((b) => b.copyWith()).toList();
+    for (final numVal in toConsume) {
+      final bi = updatedBooklets.indexWhere((b) => b.containsNumber(numVal));
+      if (bi < 0) continue;
+      final b = updatedBooklets[bi];
+      final releasedSet = b.releasedNumbers.toSet();
+
+      if (releasedSet.remove(numVal)) {
+        updatedBooklets[bi] = b.copyWith(
+          releasedNumbers: releasedSet.toList()..sort(),
+          updatedAt: timestamp,
+        );
+      } else if (numVal >= b.nextNumber) {
+        // Record any skipped numbers between `b.nextNumber` and `numVal - 1`
+        // as released gaps so they remain available for manual assignment.
+        for (var gap = b.nextNumber; gap < numVal; gap++) {
+          if (!blockedNumerics.contains(gap) && !newNumericsSet.contains(gap)) {
+            releasedSet.add(gap);
+          }
+        }
+        updatedBooklets[bi] = b.copyWith(
+          nextNumber: numVal + 1,
+          releasedNumbers: releasedSet.toList()..sort(),
+          updatedAt: timestamp,
+        );
+      }
+    }
+
+    // 2. Release replaced numbers back to their booklets (with tail compaction).
+    if (toRelease.isNotEmpty) {
+      updatedBooklets = _releaseNumericsToBooklets(
+        updatedBooklets,
+        toRelease,
+        timestamp: timestamp,
+      );
+    }
+
+    final updatedTx = transaction.copyWith(
+      pageSiNumbers: normalizedNewPages,
+      siRevision: transaction.siRevision + 1,
+      siConflict: false,
+    );
+
+    final updatedState = state.copyWith(
+      revision: state.revision + 1,
+      booklets: updatedBooklets,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    final releasedStrings = toRelease
+        .map((n) => oldFormattedByNumeric[n] ?? n.toString())
+        .toList();
+    final assignedStrings = normalizedNewPages.whereType<String>().toList();
+
+    return EncoderSiOverwriteResult(
+      updatedTransaction: updatedTx,
+      updatedState: updatedState,
+      releasedSiNumbers: releasedStrings,
+      assignedSiNumbers: assignedStrings,
+    );
+  }
+
+  /// Records a physical **Retrieval Date** on [bookletId], closing its current
+  /// open sub-range (auto-filled from `lastUsedNumber` or overridden via
+  /// [customEndNumber]) and pausing live automatic allocation on that booklet
+  /// until it is Re-Released.
+  static SalesmanSiBookletState recordBookletRetrieval({
+    required SalesmanSiBookletState state,
+    required String bookletId,
+    required DateTime retrievalDate,
+    int? customEndNumber,
+    bool noPagesUsedInCycle = false,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+    required String newSubRangeId,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final normalizedRetrieval = DateTime(
+      retrievalDate.year,
+      retrievalDate.month,
+      retrievalDate.day,
+    );
+
+    final booklets = state.sortedBooklets.map((b) => b.copyWith()).toList();
+    final idx = booklets.indexWhere((b) => b.id == bookletId);
+    if (idx < 0) {
+      throw StateError('Booklet not found.');
+    }
+
+    final target = booklets[idx];
+    if (target.isRetrieved) {
+      throw StateError('This booklet is already marked as Retrieved.');
+    }
+
+    final existingSubRanges = List<SiBookletSubRange>.from(target.subRanges);
+    final SiBookletSubRange openRange;
+    if (existingSubRanges.isNotEmpty && existingSubRanges.last.isOpen) {
+      openRange = existingSubRanges.removeLast();
+    } else {
+      // Backwards-compatible migration for legacy booklets created before sub-ranges.
+      openRange = SiBookletSubRange(
+        id: newSubRangeId,
+        startNumber: target.startNumber,
+        releasedDate: DateTime(
+          target.createdAt.year,
+          target.createdAt.month,
+          target.createdAt.day,
+        ),
+        releasedBy: target.createdBy,
+        releasedByName: target.createdByName,
+      );
+    }
+
+    final releasedDay = DateTime(
+      openRange.releasedDate.year,
+      openRange.releasedDate.month,
+      openRange.releasedDate.day,
+    );
+    if (normalizedRetrieval.isBefore(releasedDay)) {
+      throw const FormatException(
+        'Retrieval date cannot be earlier than the release date.',
+      );
+    }
+
+    int? resolvedEnd;
+    var updatedNext = target.nextNumber;
+    if (noPagesUsedInCycle) {
+      resolvedEnd = null;
+    } else if (customEndNumber != null) {
+      if (customEndNumber < openRange.startNumber ||
+          customEndNumber > target.endNumber) {
+        throw FormatException(
+          'Ending SI number must be between ${target.formatValue(openRange.startNumber)} '
+          'and ${target.endFormatted}.',
+        );
+      }
+      resolvedEnd = customEndNumber;
+      if (customEndNumber >= updatedNext) {
+        updatedNext = customEndNumber + 1;
+      }
+    } else {
+      final lastUsed = target.lastUsedNumber;
+      if (lastUsed != null && lastUsed >= openRange.startNumber) {
+        resolvedEnd = lastUsed.clamp(openRange.startNumber, target.endNumber);
+      } else {
+        resolvedEnd = null;
+      }
+    }
+
+    final closedRange = openRange.copyWith(
+      endNumber: resolvedEnd,
+      clearEndNumber: resolvedEnd == null,
+      retrievedDate: normalizedRetrieval,
+      retrievedBy: actorUid,
+      retrievedByName: actorName,
+      notes: (notes != null && notes.trim().isNotEmpty) ? notes.trim() : openRange.notes,
+    );
+    existingSubRanges.add(closedRange);
+
+    booklets[idx] = target.copyWith(
+      nextNumber: updatedNext.clamp(target.startNumber, target.endNumber + 1),
+      subRanges: existingSubRanges,
+      updatedAt: timestamp,
+    );
+
+    return state.copyWith(
+      revision: state.revision + 1,
+      booklets: booklets,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+  }
+
+  /// Records a **Re-Release Date** on a retrieved booklet [bookletId] for the
+  /// same salesman, opening a new sub-range starting at `booklet.nextNumber`
+  /// and resuming live automatic allocation.
+  static SalesmanSiBookletState recordBookletReRelease({
+    required SalesmanSiBookletState state,
+    required String bookletId,
+    required DateTime reReleaseDate,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+    required String newSubRangeId,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final normalizedReRelease = DateTime(
+      reReleaseDate.year,
+      reReleaseDate.month,
+      reReleaseDate.day,
+    );
+
+    final booklets = state.sortedBooklets.map((b) => b.copyWith()).toList();
+    final idx = booklets.indexWhere((b) => b.id == bookletId);
+    if (idx < 0) {
+      throw StateError('Booklet not found.');
+    }
+
+    final target = booklets[idx];
+    if (target.isExhausted) {
+      throw StateError('Cannot re-release an exhausted booklet.');
+    }
+    if (!target.isRetrieved) {
+      throw StateError('This booklet is already released and active.');
+    }
+
+    final latestRetrieved = target.latestRetrievalDate;
+    if (latestRetrieved != null) {
+      final retrievedDay = DateTime(
+        latestRetrieved.year,
+        latestRetrieved.month,
+        latestRetrieved.day,
+      );
+      if (normalizedReRelease.isBefore(retrievedDay)) {
+        throw const FormatException(
+          'Re-release date cannot be earlier than the last retrieval date.',
+        );
+      }
+    }
+
+    final newSubRange = SiBookletSubRange(
+      id: newSubRangeId,
+      startNumber: target.nextNumber,
+      endNumber: null,
+      releasedDate: normalizedReRelease,
+      retrievedDate: null,
+      releasedBy: actorUid,
+      releasedByName: actorName,
+      notes: (notes != null && notes.trim().isNotEmpty) ? notes.trim() : null,
+    );
+
+    booklets[idx] = target.copyWith(
+      subRanges: [...target.subRanges, newSubRange],
+      updatedAt: timestamp,
+    );
+
+    return state.copyWith(
+      revision: state.revision + 1,
+      booklets: booklets,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+  }
+
+  static Set<int> _collectBlockedNumerics({
+    required SalesmanSiBookletState state,
+    required List<RouteTransaction> allSalesmanTransactions,
+    required String excludeTransactionId,
+  }) {
+    final blocked = <int>{};
+    for (final v in state.recentVoids) {
+      if (v.numericValue > 0) blocked.add(v.numericValue);
+    }
+    for (final tx in allSalesmanTransactions) {
+      for (final v in tx.voidedSiEntries) {
+        if (v.numericValue > 0) blocked.add(v.numericValue);
+      }
+      if (tx.transactionId == excludeTransactionId) continue;
+      for (final raw in tx.pageSiNumbers) {
+        final n = int.tryParse(raw?.trim() ?? '');
+        if (n != null) blocked.add(n);
+      }
+    }
+    return blocked;
+  }
+
+  static List<SiBooklet> _releaseNumericsToBooklets(
+    List<SiBooklet> booklets,
+    List<int> numericsToRelease, {
+    required DateTime timestamp,
+  }) {
+    final updated = booklets.map((b) => b.copyWith()).toList();
+    for (var bi = 0; bi < updated.length; bi++) {
+      final b = updated[bi];
+      final matching = numericsToRelease
+          .where((n) => b.containsNumber(n) && n < b.nextNumber)
+          .toList();
+      if (matching.isEmpty) continue;
+
+      final releasedSet = b.releasedNumbers.toSet()..addAll(matching);
+      var nextNum = b.nextNumber;
+
+      // Only roll `nextNumber` back for contiguous tail numbers when the booklet
+      // is NOT currently retrieved (so closed retrieval sub-ranges remain intact).
+      if (!b.isRetrieved) {
+        final activeStart = b.activeSubRange?.startNumber ?? b.startNumber;
+        while (nextNum > activeStart && releasedSet.contains(nextNum - 1)) {
+          releasedSet.remove(nextNum - 1);
+          nextNum--;
+        }
+      }
+
+      updated[bi] = b.copyWith(
+        nextNumber: nextNum,
+        releasedNumbers: releasedSet.toList()..sort(),
+        updatedAt: timestamp,
+      );
+    }
+    return updated;
   }
 
   /// Reconciles local salesman booklet state against remote Firestore state.

@@ -8,6 +8,7 @@ import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
 
 class EncoderHomeScreen extends StatefulWidget {
@@ -142,6 +143,38 @@ class _EncoderHomeScreenState extends State<EncoderHomeScreen> {
       appBar: AppBar(
         title: const Text('Encoder Overview'),
         actions: [
+          if (_assignedSalesmen.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: OutlinedButton.icon(
+                onPressed: _isLoading
+                    ? null
+                    : () async {
+                        final currentUser =
+                            context.read<AuthProvider>().currentUser;
+                        final messenger = ScaffoldMessenger.of(context);
+                        final res = await showSiBookletExportDialog(
+                          context,
+                          salesmen: _assignedSalesmen,
+                          fallbackCompanyId: currentUser?.companyId,
+                        );
+                        if (res != null && mounted) {
+                          messenger.showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Exported ${res.bookletCount} booklet(s), '
+                                '${res.subRangeCount} sub-range(s), '
+                                '${res.voidCount} void(s) (${res.fileName}).',
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                icon: const Icon(Icons.file_download_outlined, size: 18),
+                label: const Text('Export SI Booklets'),
+              ),
+            ),
+          const SizedBox(width: 6),
           IconButton(
             tooltip: 'Refresh',
             onPressed: _isLoading ? null : _loadData,

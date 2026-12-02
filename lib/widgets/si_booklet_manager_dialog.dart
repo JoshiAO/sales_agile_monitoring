@@ -43,6 +43,7 @@ class SiBookletManagerDialog extends StatefulWidget {
 
 class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
   static final DateFormat _dateTimeFmt = DateFormat('MMM d, yyyy h:mm a');
+  static final DateFormat _dateOnlyFmt = DateFormat('MMM d, yyyy');
   final FirestoreService _firestore = FirestoreService();
 
   SalesmanSiBookletState? _state;
@@ -96,7 +97,7 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
   Future<void> _openBookletFormDialog({SiBooklet? existing}) async {
     final isEdit = existing != null;
 
-    final parsed = await showDialog<ParsedBookletRange>(
+    final formResult = await showDialog<_BookletFormResult>(
       context: context,
       builder: (_) => _SiBookletFormDialog(
         salesmanLabel: _salesmanLabel,
@@ -104,7 +105,8 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
       ),
     );
 
-    if (parsed == null || !mounted) return;
+    if (formResult == null || !mounted) return;
+    final parsed = formResult.range;
 
     setState(() {
       _isSaving = true;
@@ -125,6 +127,7 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
               salesmanName: _salesmanLabel,
               companyId: _companyId,
               range: parsed,
+              releaseDate: formResult.releaseDate,
               actorUid: widget.actor.uid,
               actorName: widget.actor.name ?? widget.actor.email,
             );
@@ -146,6 +149,112 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
     } catch (e) {
       if (!mounted) return;
       final cleanMsg = e.toString().replaceFirst('Bad state: ', '');
+      setState(() {
+        _error = cleanMsg;
+        _isSaving = false;
+      });
+    }
+  }
+
+  Future<void> _openRetrieveDialog(SiBooklet booklet) async {
+    final res = await showDialog<_RetrieveBookletResult>(
+      context: context,
+      builder: (_) => _RetrieveBookletDialog(
+        salesmanLabel: _salesmanLabel,
+        booklet: booklet,
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    setState(() {
+      _isSaving = true;
+      _error = null;
+    });
+
+    try {
+      final updated = await _firestore.retrieveSiBookletTransactional(
+        salesmanId: widget.salesman.uid,
+        salesmanName: _salesmanLabel,
+        companyId: _companyId,
+        bookletId: booklet.id,
+        retrievalDate: res.retrievalDate,
+        customEndNumber: res.customEndNumber,
+        noPagesUsedInCycle: res.noPagesUsedInCycle,
+        actorUid: widget.actor.uid,
+        actorName: widget.actor.name ?? widget.actor.email,
+        notes: res.notes,
+      );
+      if (!mounted) return;
+      setState(() {
+        _state = updated;
+        _didChange = true;
+        _isSaving = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Marked booklet ${booklet.rangeLabel} as Retrieved (${_dateOnlyFmt.format(res.retrievalDate)}).',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final cleanMsg = e
+          .toString()
+          .replaceFirst('Bad state: ', '')
+          .replaceFirst('FormatException: ', '');
+      setState(() {
+        _error = cleanMsg;
+        _isSaving = false;
+      });
+    }
+  }
+
+  Future<void> _openReReleaseDialog(SiBooklet booklet) async {
+    final res = await showDialog<_ReReleaseBookletResult>(
+      context: context,
+      builder: (_) => _ReReleaseBookletDialog(
+        salesmanLabel: _salesmanLabel,
+        booklet: booklet,
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    setState(() {
+      _isSaving = true;
+      _error = null;
+    });
+
+    try {
+      final updated = await _firestore.reReleaseSiBookletTransactional(
+        salesmanId: widget.salesman.uid,
+        salesmanName: _salesmanLabel,
+        companyId: _companyId,
+        bookletId: booklet.id,
+        reReleaseDate: res.reReleaseDate,
+        actorUid: widget.actor.uid,
+        actorName: widget.actor.name ?? widget.actor.email,
+        notes: res.notes,
+      );
+      if (!mounted) return;
+      setState(() {
+        _state = updated;
+        _didChange = true;
+        _isSaving = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Re-released booklet ${booklet.rangeLabel} (${_dateOnlyFmt.format(res.reReleaseDate)}).',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final cleanMsg = e
+          .toString()
+          .replaceFirst('Bad state: ', '')
+          .replaceFirst('FormatException: ', '');
       setState(() {
         _error = cleanMsg;
         _isSaving = false;
@@ -326,6 +435,11 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
                           label: 'Remaining',
                           value: '${state.totalRemainingPages} pg',
                         ),
+                        if (state.totalReleasedNumbers > 0)
+                          _StatChip(
+                            label: 'Released SIs',
+                            value: '${state.totalReleasedNumbers}',
+                          ),
                         _StatChip(
                           label: 'Booklets',
                           value: '${state.booklets.length}',
@@ -469,6 +583,11 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
             statusFg = Colors.green.shade800;
             statusLabel = 'In Use';
             break;
+          case SiBookletStatus.retrieved:
+            statusBg = Colors.amber.shade100;
+            statusFg = Colors.amber.shade900;
+            statusLabel = 'Retrieved (Paused)';
+            break;
           case SiBookletStatus.exhausted:
             statusBg = Colors.grey.shade200;
             statusFg = Colors.grey.shade700;
@@ -598,8 +717,211 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
                           fontWeight: FontWeight.w800,
                           color: Colors.red.shade800,
                         ),
+                      )
+                    else if (b.isRetrieved && !b.isExhausted)
+                      Text(
+                        'Next on Re-Release: ${b.formatValue(b.nextNumber)}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.amber.shade900,
+                        ),
                       ),
                   ],
+                ),
+                if (b.releasedNumbers.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.indigo.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.indigo.shade200),
+                    ),
+                    child: Text(
+                      'Released SI(s) available for manual assign: '
+                      '${b.releasedNumbersFormatted.join(', ')}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.indigo.shade900,
+                      ),
+                    ),
+                  ),
+                ],
+                // Release / Retrieval Sub-Ranges section
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.grey.shade200),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 15,
+                            color: Colors.teal.shade800,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Release / Retrieval Sub-Ranges (${b.subRanges.isEmpty ? 1 : b.subRanges.length})',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.grey.shade800,
+                              ),
+                            ),
+                          ),
+                          if (!b.isExhausted && !b.isRetrieved)
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                foregroundColor: Colors.amber.shade900,
+                                side: BorderSide(color: Colors.amber.shade400),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: _isSaving
+                                  ? null
+                                  : () => _openRetrieveDialog(b),
+                              icon: const Icon(Icons.assignment_return_outlined,
+                                  size: 15),
+                              label: const Text(
+                                'Retrieve',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            )
+                          else if (b.isRetrieved && !b.isExhausted)
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                backgroundColor: Colors.teal.shade700,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: _isSaving
+                                  ? null
+                                  : () => _openReReleaseDialog(b),
+                              icon: const Icon(Icons.outbox_outlined, size: 15),
+                              label: const Text(
+                                'Re-Release',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (b.subRanges.isEmpty)
+                        Text(
+                          '• Initial Release: ${_dateOnlyFmt.format(b.createdAt.toLocal())}  |  '
+                          'Range: ${b.startFormatted} – ${b.lastUsedNumber != null ? b.formatValue(b.lastUsedNumber!) : '...'} (Active)',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.grey.shade700,
+                          ),
+                        )
+                      else
+                        for (var si = 0; si < b.subRanges.length; si++) ...[
+                          Builder(
+                            builder: (_) {
+                              final sub = b.subRanges[si];
+                              final usedInCycle = sub.usedPagesCount(
+                                b.nextNumber,
+                                b.endNumber,
+                              );
+                              final rangeText = sub.rangeLabel(
+                                b.padWidth,
+                                bookletNextNumber: b.nextNumber,
+                                bookletEndNumber: b.endNumber,
+                              );
+                              final relStr = _dateOnlyFmt.format(
+                                sub.releasedDate.toLocal(),
+                              );
+                              final retStr = sub.retrievedDate != null
+                                  ? _dateOnlyFmt.format(
+                                      sub.retrievedDate!.toLocal(),
+                                    )
+                                  : 'Active';
+                              return Padding(
+                                padding: EdgeInsets.only(
+                                  top: si == 0 ? 0 : 5,
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      margin: const EdgeInsets.only(top: 2),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: sub.isRetrieved
+                                            ? Colors.amber.shade100
+                                            : Colors.teal.shade100,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        'C${si + 1}',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w800,
+                                          color: sub.isRetrieved
+                                              ? Colors.amber.shade900
+                                              : Colors.teal.shade900,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            '$rangeText  ($usedInCycle pg)',
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          Text(
+                                            '${si == 0 ? 'Released' : 'Re-Released'}: $relStr  •  '
+                                            'Retrieved: $retStr'
+                                            '${sub.notes != null && sub.notes!.isNotEmpty ? '  •  ${sub.notes}' : ''}',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.grey.shade700,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -677,6 +999,40 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
   }
 }
 
+class _BookletFormResult {
+  final ParsedBookletRange range;
+  final DateTime releaseDate;
+
+  const _BookletFormResult({
+    required this.range,
+    required this.releaseDate,
+  });
+}
+
+class _RetrieveBookletResult {
+  final DateTime retrievalDate;
+  final int? customEndNumber;
+  final bool noPagesUsedInCycle;
+  final String? notes;
+
+  const _RetrieveBookletResult({
+    required this.retrievalDate,
+    this.customEndNumber,
+    this.noPagesUsedInCycle = false,
+    this.notes,
+  });
+}
+
+class _ReReleaseBookletResult {
+  final DateTime reReleaseDate;
+  final String? notes;
+
+  const _ReReleaseBookletResult({
+    required this.reReleaseDate,
+    this.notes,
+  });
+}
+
 class _SiBookletFormDialog extends StatefulWidget {
   final String salesmanLabel;
   final SiBooklet? existing;
@@ -691,9 +1047,16 @@ class _SiBookletFormDialog extends StatefulWidget {
 }
 
 class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
+  static final DateFormat _dateOnlyFmt = DateFormat('MMM d, yyyy');
   late final TextEditingController _startCtrl;
   late final TextEditingController _endCtrl;
+  DateTime _releaseDate = _today();
   String? _validationError;
+
+  static DateTime _today() {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day);
+  }
 
   bool get _isEdit => widget.existing != null;
   bool get _isPartiallyUsed => _isEdit && !widget.existing!.isUnused;
@@ -707,6 +1070,10 @@ class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
     _endCtrl = TextEditingController(
       text: _isEdit ? widget.existing!.endFormatted : '',
     );
+    if (_isEdit) {
+      final d = widget.existing!.initialReleaseDate;
+      _releaseDate = DateTime(d.year, d.month, d.day);
+    }
   }
 
   @override
@@ -770,7 +1137,7 @@ class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
               decoration: InputDecoration(
                 labelText: 'Last Page SI Number',
                 hintText: 'e.g., 0001050 or 123500',
-                helperText: _isPartiallyUsed
+                helperText: _isPartiallyUsed && existing?.lastUsedNumber != null
                     ? 'Must be >= last used SI (${existing!.formatValue(existing.lastUsedNumber!)}).'
                     : null,
                 border: const OutlineInputBorder(),
@@ -778,6 +1145,49 @@ class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
               ),
               onChanged: (_) => setState(() => _validationError = null),
             ),
+            if (!_isEdit) ...[
+              const SizedBox(height: 12),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                dense: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  side: BorderSide(color: Colors.grey.shade400),
+                ),
+                leading: const Icon(Icons.calendar_today_outlined, size: 18),
+                title: const Text(
+                  'Release Date',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  _dateOnlyFmt.format(_releaseDate),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: _releaseDate,
+                      firstDate: DateTime(2024),
+                      lastDate: DateTime(2035),
+                    );
+                    if (picked != null && mounted) {
+                      setState(() {
+                        _releaseDate = DateTime(
+                          picked.year,
+                          picked.month,
+                          picked.day,
+                        );
+                      });
+                    }
+                  },
+                  child: const Text('Change'),
+                ),
+              ),
+            ],
             if (preview != null) ...[
               const SizedBox(height: 12),
               Container(
@@ -828,7 +1238,7 @@ class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
                 _startCtrl.text,
                 _endCtrl.text,
               );
-              if (_isPartiallyUsed) {
+              if (_isPartiallyUsed && existing?.lastUsedNumber != null) {
                 final lastUsed = existing!.lastUsedNumber!;
                 if (range.endNumber < lastUsed) {
                   setState(() {
@@ -839,12 +1249,428 @@ class _SiBookletFormDialogState extends State<_SiBookletFormDialog> {
                   return;
                 }
               }
-              Navigator.pop(context, range);
+              Navigator.pop(
+                context,
+                _BookletFormResult(range: range, releaseDate: _releaseDate),
+              );
             } on FormatException catch (e) {
               setState(() => _validationError = e.message);
             }
           },
           child: Text(_isEdit ? 'Save Changes' : 'Add Booklet'),
+        ),
+      ],
+    );
+  }
+}
+
+class _RetrieveBookletDialog extends StatefulWidget {
+  final String salesmanLabel;
+  final SiBooklet booklet;
+
+  const _RetrieveBookletDialog({
+    required this.salesmanLabel,
+    required this.booklet,
+  });
+
+  @override
+  State<_RetrieveBookletDialog> createState() => _RetrieveBookletDialogState();
+}
+
+class _RetrieveBookletDialogState extends State<_RetrieveBookletDialog> {
+  static final DateFormat _dateOnlyFmt = DateFormat('MMM d, yyyy');
+  late final TextEditingController _endCtrl;
+  final TextEditingController _notesCtrl = TextEditingController();
+  late DateTime _retrievalDate;
+  bool _noPagesUsed = false;
+  String? _error;
+
+  int get _cycleStart =>
+      widget.booklet.activeSubRange?.startNumber ?? widget.booklet.startNumber;
+
+  DateTime get _cycleReleasedDate {
+    final d =
+        widget.booklet.activeSubRange?.releasedDate ?? widget.booklet.createdAt;
+    return DateTime(d.year, d.month, d.day);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    _retrievalDate =
+        today.isBefore(_cycleReleasedDate) ? _cycleReleasedDate : today;
+    final lastUsed = widget.booklet.lastUsedNumber;
+    if (lastUsed != null && lastUsed >= _cycleStart) {
+      _endCtrl = TextEditingController(
+        text: widget.booklet.formatValue(lastUsed),
+      );
+      _noPagesUsed = false;
+    } else {
+      _endCtrl = TextEditingController();
+      _noPagesUsed = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _endCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final b = widget.booklet;
+    final cycleStartFmt = b.formatValue(_cycleStart);
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.assignment_return_outlined, color: Colors.amber.shade900),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Record Booklet Retrieval')),
+        ],
+      ),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Booklet: ${b.rangeLabel}  •  ${widget.salesmanLabel}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Current cycle started at SI $cycleStartFmt '
+                '(Released ${_dateOnlyFmt.format(_cycleReleasedDate)}).',
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                dense: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  side: BorderSide(color: Colors.grey.shade400),
+                ),
+                leading: const Icon(Icons.event_available_outlined, size: 18),
+                title: const Text(
+                  'Retrieval Date',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  _dateOnlyFmt.format(_retrievalDate),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: _retrievalDate,
+                      firstDate: _cycleReleasedDate,
+                      lastDate: DateTime(2035),
+                    );
+                    if (picked != null && mounted) {
+                      setState(() {
+                        _retrievalDate = DateTime(
+                          picked.year,
+                          picked.month,
+                          picked.day,
+                        );
+                        _error = null;
+                      });
+                    }
+                  },
+                  child: const Text('Change'),
+                ),
+              ),
+              const SizedBox(height: 10),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _noPagesUsed,
+                onChanged: (v) {
+                  setState(() {
+                    _noPagesUsed = v ?? false;
+                    _error = null;
+                  });
+                },
+                title: const Text(
+                  'No pages used in this cycle (returned unused)',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (!_noPagesUsed) ...[
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _endCtrl,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  decoration: InputDecoration(
+                    labelText: 'Sub-Range Ending SI Number',
+                    helperText:
+                        'Auto-filled from last used SI. Range allowed: $cycleStartFmt – ${b.endFormatted}.',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (_) => setState(() => _error = null),
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                controller: _notesCtrl,
+                maxLength: 80,
+                decoration: const InputDecoration(
+                  labelText: 'Notes (Optional)',
+                  hintText: 'e.g., Returned for weekly audit',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.amber.shade300),
+                ),
+                child: Text(
+                  'Automatic SI allocation on this booklet will pause while Retrieved until you Re-Release it.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.red.shade700,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.amber.shade800,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () {
+            int? parsedEnd;
+            if (!_noPagesUsed) {
+              final raw = _endCtrl.text.trim();
+              parsedEnd = int.tryParse(raw);
+              if (parsedEnd == null ||
+                  parsedEnd < _cycleStart ||
+                  parsedEnd > b.endNumber) {
+                setState(() {
+                  _error =
+                      'Enter a valid ending SI between $cycleStartFmt and ${b.endFormatted}.';
+                });
+                return;
+              }
+            }
+            Navigator.pop(
+              context,
+              _RetrieveBookletResult(
+                retrievalDate: _retrievalDate,
+                customEndNumber: parsedEnd,
+                noPagesUsedInCycle: _noPagesUsed,
+                notes: _notesCtrl.text.trim().isEmpty
+                    ? null
+                    : _notesCtrl.text.trim(),
+              ),
+            );
+          },
+          child: const Text('Confirm Retrieval'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ReReleaseBookletDialog extends StatefulWidget {
+  final String salesmanLabel;
+  final SiBooklet booklet;
+
+  const _ReReleaseBookletDialog({
+    required this.salesmanLabel,
+    required this.booklet,
+  });
+
+  @override
+  State<_ReReleaseBookletDialog> createState() =>
+      _ReReleaseBookletDialogState();
+}
+
+class _ReReleaseBookletDialogState extends State<_ReReleaseBookletDialog> {
+  static final DateFormat _dateOnlyFmt = DateFormat('MMM d, yyyy');
+  final TextEditingController _notesCtrl = TextEditingController();
+  late DateTime _reReleaseDate;
+
+  DateTime get _minDate {
+    final d = widget.booklet.latestRetrievalDate ?? widget.booklet.createdAt;
+    return DateTime(d.year, d.month, d.day);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    _reReleaseDate = today.isBefore(_minDate) ? _minDate : today;
+  }
+
+  @override
+  void dispose() {
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final b = widget.booklet;
+    final nextStartFmt = b.formatValue(b.nextNumber);
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.outbox_outlined, color: Colors.teal.shade700),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Re-Release Booklet')),
+        ],
+      ),
+      content: SizedBox(
+        width: 410,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Booklet: ${b.rangeLabel}  •  ${widget.salesmanLabel}',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.teal.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.teal.shade200),
+              ),
+              child: Text(
+                'New sub-range will start at SI $nextStartFmt '
+                '(${b.upcomingRemainingPages} upcoming page(s) remaining) and resume live allocation.',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.teal.shade900,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: BorderSide(color: Colors.grey.shade400),
+              ),
+              leading: const Icon(Icons.calendar_today_outlined, size: 18),
+              title: const Text(
+                'Re-Release Date',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                _dateOnlyFmt.format(_reReleaseDate),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              trailing: TextButton(
+                onPressed: () async {
+                  final picked = await showDatePicker(
+                    context: context,
+                    initialDate: _reReleaseDate,
+                    firstDate: _minDate,
+                    lastDate: DateTime(2035),
+                  );
+                  if (picked != null && mounted) {
+                    setState(() {
+                      _reReleaseDate = DateTime(
+                        picked.year,
+                        picked.month,
+                        picked.day,
+                      );
+                    });
+                  }
+                },
+                child: const Text('Change'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _notesCtrl,
+              maxLength: 80,
+              decoration: const InputDecoration(
+                labelText: 'Notes (Optional)',
+                hintText: 'e.g., Re-issued after audit',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            Navigator.pop(
+              context,
+              _ReReleaseBookletResult(
+                reReleaseDate: _reReleaseDate,
+                notes: _notesCtrl.text.trim().isEmpty
+                    ? null
+                    : _notesCtrl.text.trim(),
+              ),
+            );
+          },
+          child: const Text('Confirm Re-Release'),
         ),
       ],
     );

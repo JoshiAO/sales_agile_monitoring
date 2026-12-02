@@ -1596,6 +1596,41 @@ class FirestoreService {
     return SalesmanSiBookletState.fromMap(doc.data()!, salesmanId: salesmanId);
   }
 
+  /// 1 Firestore read per salesman (run in parallel chunks): fetches consolidated
+  /// booklet state docs for multiple salesmen (used by SI Booklet Excel export).
+  Future<Map<String, SalesmanSiBookletState>> getSalesmanSiBookletsBatch(
+    List<String> salesmanIds, {
+    String? fallbackCompanyId,
+  }) async {
+    final uniqueIds = salesmanIds
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList();
+    if (uniqueIds.isEmpty) return const {};
+
+    final result = <String, SalesmanSiBookletState>{};
+    const chunkSize = 10;
+    for (var i = 0; i < uniqueIds.length; i += chunkSize) {
+      final chunk = uniqueIds.sublist(
+        i,
+        (i + chunkSize).clamp(0, uniqueIds.length),
+      );
+      final states = await Future.wait(
+        chunk.map(
+          (uid) => getSalesmanSiBooklets(
+            uid,
+            fallbackCompanyId: fallbackCompanyId,
+          ),
+        ),
+      );
+      for (final s in states) {
+        result[s.salesmanId] = s;
+      }
+    }
+    return result;
+  }
+
   /// 1 Firestore read: fetches the lightweight company-wide SI booklet registry
   /// for fast overlap checks and Encoder Home summaries.
   Future<CompanySiRegistry> getCompanySiRegistry(String companyId) async {
@@ -1620,6 +1655,7 @@ class FirestoreService {
     required String? salesmanName,
     required String companyId,
     required ParsedBookletRange range,
+    DateTime? releaseDate,
     String? actorUid,
     String? actorName,
   }) async {
@@ -1679,12 +1715,25 @@ class FirestoreService {
       }
 
       final now = DateTime.now();
+      final effectiveReleaseDate = releaseDate != null
+          ? DateTime(releaseDate.year, releaseDate.month, releaseDate.day)
+          : DateTime(now.year, now.month, now.day);
+      final initialSubRange = SiBookletSubRange(
+        id: uuid.v4(),
+        startNumber: range.startNumber,
+        endNumber: null,
+        releasedDate: effectiveReleaseDate,
+        retrievedDate: null,
+        releasedBy: actorUid,
+        releasedByName: actorName,
+      );
       final newBooklet = SiBooklet(
         id: uuid.v4(),
         startNumber: range.startNumber,
         endNumber: range.endNumber,
         padWidth: range.padWidth,
         nextNumber: range.startNumber,
+        subRanges: [initialSubRange],
         createdAt: now,
         createdBy: actorUid,
         createdByName: actorName,
@@ -1713,6 +1762,7 @@ class FirestoreService {
           endNumber: newBooklet.endNumber,
           padWidth: newBooklet.padWidth,
           nextNumber: newBooklet.nextNumber,
+          isRetrieved: newBooklet.isRetrieved,
         );
         tx.set(
           registryRef,
@@ -1811,6 +1861,14 @@ class FirestoreService {
       }
 
       final now = DateTime.now();
+      var updatedSubRanges = existing.subRanges;
+      if (existing.isUnused &&
+          existing.subRanges.length == 1 &&
+          existing.subRanges.first.isOpen) {
+        updatedSubRanges = [
+          existing.subRanges.first.copyWith(startNumber: newRange.startNumber),
+        ];
+      }
       final updatedBooklet = existing.copyWith(
         startNumber: newRange.startNumber,
         endNumber: newRange.endNumber,
@@ -1821,6 +1879,7 @@ class FirestoreService {
                 newRange.startNumber,
                 newRange.endNumber + 1,
               ),
+        subRanges: updatedSubRanges,
         updatedAt: now,
       );
 
@@ -1848,7 +1907,172 @@ class FirestoreService {
           endNumber: updatedBooklet.endNumber,
           padWidth: updatedBooklet.padWidth,
           nextNumber: updatedBooklet.nextNumber,
+          isRetrieved: updatedBooklet.isRetrieved,
         );
+        tx.set(
+          registryRef,
+          CompanySiRegistry(
+            companyId: companyId.trim(),
+            entries: updatedEntries,
+          ).toFirestoreMap(),
+        );
+      }
+
+      return updatedState;
+    });
+  }
+
+  /// Atomically records a Retrieval Date & sub-range end on [bookletId],
+  /// pausing live salesman allocation until Re-Released.
+  Future<SalesmanSiBookletState> retrieveSiBookletTransactional({
+    required String salesmanId,
+    required String? salesmanName,
+    required String companyId,
+    required String bookletId,
+    required DateTime retrievalDate,
+    int? customEndNumber,
+    bool noPagesUsedInCycle = false,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+  }) async {
+    final db = _firebaseService.firestore;
+    final bookletRef = db.collection('si_booklets').doc(salesmanId);
+    final registryRef = companyId.trim().isNotEmpty
+        ? db.collection('si_booklet_registry').doc(companyId.trim())
+        : null;
+
+    return db.runTransaction<SalesmanSiBookletState>((tx) async {
+      final bookletSnap = await tx.get(bookletRef);
+      final registrySnap =
+          registryRef != null ? await tx.get(registryRef) : null;
+
+      if (!bookletSnap.exists || bookletSnap.data() == null) {
+        throw StateError('Booklet record not found for this salesman.');
+      }
+
+      final currentState = SalesmanSiBookletState.fromMap(
+        bookletSnap.data()!,
+        salesmanId: salesmanId,
+      );
+
+      final updatedState = SiSeriesEngine.recordBookletRetrieval(
+        state: currentState,
+        bookletId: bookletId,
+        retrievalDate: retrievalDate,
+        customEndNumber: customEndNumber,
+        noPagesUsedInCycle: noPagesUsedInCycle,
+        actorUid: actorUid,
+        actorName: actorName,
+        notes: notes,
+        newSubRangeId: uuid.v4(),
+      );
+
+      tx.set(bookletRef, updatedState.toFirestoreMap());
+
+      if (registryRef != null) {
+        final currentRegistry =
+            registrySnap != null && registrySnap.exists && registrySnap.data() != null
+                ? CompanySiRegistry.fromMap(
+                    registrySnap.data()!,
+                    companyId: companyId.trim(),
+                  )
+                : CompanySiRegistry(companyId: companyId.trim());
+        final updatedEntries = Map<String, SiRegistryEntry>.from(
+          currentRegistry.entries,
+        );
+        for (final b in updatedState.booklets) {
+          updatedEntries[b.id] = SiRegistryEntry(
+            bookletId: b.id,
+            salesmanId: salesmanId,
+            salesmanName: salesmanName ?? updatedEntries[b.id]?.salesmanName,
+            startNumber: b.startNumber,
+            endNumber: b.endNumber,
+            padWidth: b.padWidth,
+            nextNumber: b.nextNumber,
+            isRetrieved: b.isRetrieved,
+          );
+        }
+        tx.set(
+          registryRef,
+          CompanySiRegistry(
+            companyId: companyId.trim(),
+            entries: updatedEntries,
+          ).toFirestoreMap(),
+        );
+      }
+
+      return updatedState;
+    });
+  }
+
+  /// Atomically records a Re-Release Date on a retrieved booklet [bookletId],
+  /// opening the next sub-range and resuming live allocation.
+  Future<SalesmanSiBookletState> reReleaseSiBookletTransactional({
+    required String salesmanId,
+    required String? salesmanName,
+    required String companyId,
+    required String bookletId,
+    required DateTime reReleaseDate,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+  }) async {
+    final db = _firebaseService.firestore;
+    final bookletRef = db.collection('si_booklets').doc(salesmanId);
+    final registryRef = companyId.trim().isNotEmpty
+        ? db.collection('si_booklet_registry').doc(companyId.trim())
+        : null;
+
+    return db.runTransaction<SalesmanSiBookletState>((tx) async {
+      final bookletSnap = await tx.get(bookletRef);
+      final registrySnap =
+          registryRef != null ? await tx.get(registryRef) : null;
+
+      if (!bookletSnap.exists || bookletSnap.data() == null) {
+        throw StateError('Booklet record not found for this salesman.');
+      }
+
+      final currentState = SalesmanSiBookletState.fromMap(
+        bookletSnap.data()!,
+        salesmanId: salesmanId,
+      );
+
+      final updatedState = SiSeriesEngine.recordBookletReRelease(
+        state: currentState,
+        bookletId: bookletId,
+        reReleaseDate: reReleaseDate,
+        actorUid: actorUid,
+        actorName: actorName,
+        notes: notes,
+        newSubRangeId: uuid.v4(),
+      );
+
+      tx.set(bookletRef, updatedState.toFirestoreMap());
+
+      if (registryRef != null) {
+        final currentRegistry =
+            registrySnap != null && registrySnap.exists && registrySnap.data() != null
+                ? CompanySiRegistry.fromMap(
+                    registrySnap.data()!,
+                    companyId: companyId.trim(),
+                  )
+                : CompanySiRegistry(companyId: companyId.trim());
+        final updatedEntries = Map<String, SiRegistryEntry>.from(
+          currentRegistry.entries,
+        );
+        for (final b in updatedState.booklets) {
+          updatedEntries[b.id] = SiRegistryEntry(
+            bookletId: b.id,
+            salesmanId: salesmanId,
+            salesmanName: salesmanName ?? updatedEntries[b.id]?.salesmanName,
+            startNumber: b.startNumber,
+            endNumber: b.endNumber,
+            padWidth: b.padWidth,
+            nextNumber: b.nextNumber,
+            isRetrieved: b.isRetrieved,
+          );
+        }
         tx.set(
           registryRef,
           CompanySiRegistry(
@@ -2081,6 +2305,84 @@ class FirestoreService {
             endNumber: b.endNumber,
             padWidth: b.padWidth,
             nextNumber: b.nextNumber,
+            isRetrieved: b.isRetrieved,
+          );
+        }
+        batch.set(
+          registryRef,
+          CompanySiRegistry(
+            companyId: companyId.trim(),
+            entries: updatedEntries,
+          ).toFirestoreMap(),
+        );
+      }
+    }
+
+    await batch.commit().timeout(const Duration(seconds: 15));
+  }
+
+  /// Atomically applies an Encoder/Superuser SI overwrite (Remove SI or Manual
+  /// SI Adjustment) to the target route document, `si_booklets/{salesmanId}`,
+  /// and `si_booklet_registry/{companyId}` in a single Firestore batch.
+  Future<void> applyEncoderSiOverwrite({
+    required String salesmanId,
+    required String? salesmanName,
+    required String? companyId,
+    required String routeId,
+    required EncoderSiOverwriteResult result,
+  }) async {
+    final db = _firebaseService.firestore;
+    final routeRef = db.collection('routes').doc(routeId);
+    final routeSnap = await routeRef.get();
+    if (!routeSnap.exists || routeSnap.data() == null) {
+      throw StateError('Target route document ($routeId) not found.');
+    }
+
+    final rawList = List<dynamic>.from(
+      (routeSnap.data()!['transactions'] as List<dynamic>?) ?? const [],
+    );
+    var updatedTxFound = false;
+    for (var i = 0; i < rawList.length; i++) {
+      final item = rawList[i];
+      if (item is Map<String, dynamic> &&
+          (item['transactionId'] as String?)?.trim() ==
+              result.updatedTransaction.transactionId) {
+        rawList[i] = result.updatedTransaction.toFirestoreMap();
+        updatedTxFound = true;
+        break;
+      }
+    }
+    if (!updatedTxFound) {
+      throw StateError('Target transaction not found in route document.');
+    }
+
+    final batch = db.batch();
+    batch.update(routeRef, {'transactions': rawList});
+
+    final bookletRef = db.collection('si_booklets').doc(salesmanId);
+    batch.set(bookletRef, result.updatedState.toFirestoreMap());
+
+    if (companyId != null && companyId.trim().isNotEmpty) {
+      final registryRef = db
+          .collection('si_booklet_registry')
+          .doc(companyId.trim());
+      final regSnap = await registryRef.get();
+      if (regSnap.exists && regSnap.data() != null) {
+        final reg = CompanySiRegistry.fromMap(
+          regSnap.data()!,
+          companyId: companyId.trim(),
+        );
+        final updatedEntries = Map<String, SiRegistryEntry>.from(reg.entries);
+        for (final b in result.updatedState.booklets) {
+          updatedEntries[b.id] = SiRegistryEntry(
+            bookletId: b.id,
+            salesmanId: salesmanId,
+            salesmanName: salesmanName ?? updatedEntries[b.id]?.salesmanName,
+            startNumber: b.startNumber,
+            endNumber: b.endNumber,
+            padWidth: b.padWidth,
+            nextNumber: b.nextNumber,
+            isRetrieved: b.isRetrieved,
           );
         }
         batch.set(

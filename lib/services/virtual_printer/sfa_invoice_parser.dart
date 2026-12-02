@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:intl/intl.dart';
+import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/esc_pos_sanitizer.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/invoice_paginator.dart';
@@ -75,6 +76,9 @@ class SfaInvoiceParser {
   }
 
   /// Parses sanitized/structured invoice text into a paginated [ParsedSfaInvoice].
+  /// When [itemMasterLookup] is provided, each parsed item's `code` is resolved
+  /// against the company Item Masterdata map; unlisted codes fall back to the
+  /// PDF/text-extracted description.
   static ParsedSfaInvoice parse({
     required String rawText,
     DateTime? capturedAt,
@@ -85,6 +89,7 @@ class SfaInvoiceParser {
     bool? isMobileDataOn,
     bool? isWifiOn,
     TransactionUploadStatus uploadStatus = TransactionUploadStatus.pending,
+    Map<String, String>? itemMasterLookup,
   }) {
     final normalized = EscPosSanitizer.normalizeText(rawText);
     if (!isSfaInvoiceText(normalized)) {
@@ -374,7 +379,27 @@ class SfaInvoiceParser {
       );
     }
 
-    final pages = InvoicePaginator.paginate(rawItems);
+    final resolvedItems = (itemMasterLookup != null && itemMasterLookup.isNotEmpty)
+        ? rawItems.map((item) {
+            final masterDesc = ItemMasterdata.resolveDescription(
+              item.code,
+              itemMasterLookup,
+            );
+            if (masterDesc == null || masterDesc.isEmpty) return item;
+            return InvoiceLineItem(
+              sequence: item.sequence,
+              pageNo: item.pageNo,
+              code: item.code,
+              description: masterDesc,
+              qty: item.qty,
+              uom: item.uom,
+              unitPrice: item.unitPrice,
+              totalAmount: item.totalAmount,
+            );
+          }).toList()
+        : rawItems;
+
+    final pages = InvoicePaginator.paginate(resolvedItems);
     final paginatedItems = pages.expand((p) => p.items).toList();
 
     var csQty = 0.0;

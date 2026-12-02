@@ -11,6 +11,7 @@ import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/widgets/sales_invoice_viewer.dart';
@@ -106,6 +107,10 @@ class _SalesmanTransactionsScreenState extends State<SalesmanTransactionsScreen>
 
     SalesmanSiBookletState? refreshedBooklets;
     if (user != null) {
+      ItemMasterdataService.saveCachedCompanyId(user.companyId);
+      ItemMasterdataService()
+          .syncIfNeeded(companyId: user.companyId, force: true)
+          .catchError((_) => null);
       refreshedBooklets = await _syncService.refreshBookletsFromFirestore(
         user.uid,
         companyId: user.companyId,

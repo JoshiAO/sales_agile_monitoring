@@ -4,8 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/archive_service.dart';
+import 'package:compact_sales_monitoring/services/file_picker_helper.dart';
+import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
 class DatabaseManagementScreen extends StatefulWidget {
   const DatabaseManagementScreen({super.key});
@@ -17,8 +21,10 @@ class DatabaseManagementScreen extends StatefulWidget {
 
 class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
   static final DateFormat _displayDateFormat = DateFormat('MMM d, yyyy');
+  static final DateFormat _dateTimeFormat = DateFormat('MMM d, yyyy h:mm a');
 
   final ArchiveService _archiveService = ArchiveService();
+  final ItemMasterdataService _itemMasterdataService = ItemMasterdataService();
 
   DateTime _startDate = _normalizeDate(DateTime.now());
   DateTime _endDate = _normalizeDate(DateTime.now());
@@ -30,12 +36,172 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
   bool _isDeleting = false;
   String? _previewError;
 
+  ItemMasterdata? _itemMasterdata;
+  bool _isLoadingMasterdata = false;
+  bool _isUploadingMasterdata = false;
+  String? _masterdataError;
+
   static DateTime _normalizeDate(DateTime d) => DateTime(d.year, d.month, d.day);
 
   @override
   void initState() {
     super.initState();
     _loadPreview();
+    _loadItemMasterdata();
+  }
+
+  Future<void> _loadItemMasterdata() async {
+    final companyId = context.read<AuthProvider>().currentUser?.companyId?.trim();
+    if (companyId == null || companyId.isEmpty) return;
+
+    setState(() {
+      _isLoadingMasterdata = true;
+      _masterdataError = null;
+    });
+    try {
+      final data = await _itemMasterdataService.getRemoteMasterdata(companyId);
+      if (!mounted) return;
+      setState(() {
+        _itemMasterdata = data;
+        _isLoadingMasterdata = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _masterdataError = 'Failed to load Item Masterdata: $e';
+        _isLoadingMasterdata = false;
+      });
+    }
+  }
+
+  void _handleDownloadMasterdataTemplate() {
+    if (!kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Template download is available on the Web portal.'),
+        ),
+      );
+      return;
+    }
+    try {
+      final bytes = ItemMasterdata.buildTemplateWorkbookBytes();
+      downloadFile('item_masterdata_template.xlsx', bytes);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to generate template: $e')),
+      );
+    }
+  }
+
+  Future<void> _handleUploadItemMasterdata() async {
+    if (_isUploadingMasterdata) return;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId?.trim() ?? '';
+    if (companyId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your Superuser account has no company ID assigned.'),
+        ),
+      );
+      return;
+    }
+
+    PickedFileData? picked;
+    try {
+      picked = await pickSpreadsheetFile();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to select file: $e')),
+      );
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    ItemMasterParseResult parsed;
+    try {
+      parsed = ItemMasterdata.parseFileBytes(
+        bytes: picked.bytes,
+        fileName: picked.name,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.error_outline, color: Colors.red),
+              SizedBox(width: 8),
+              Expanded(child: Text('Invalid Item Masterdata File')),
+            ],
+          ),
+          content: Text(
+            e.toString().replaceFirst('FormatException: ', ''),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) => _ItemMasterdataPreviewDialog(
+        fileName: picked!.name,
+        parseResult: parsed,
+        existingCount: _itemMasterdata?.itemCount ?? 0,
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _isUploadingMasterdata = true;
+      _masterdataError = null;
+    });
+    try {
+      final saved = await _itemMasterdataService.replaceMasterdata(
+        companyId: companyId,
+        items: parsed.items,
+        updatedBy: currentUser?.uid,
+        updatedByName: currentUser?.name ?? currentUser?.email,
+        sourceFileName: picked.name,
+      );
+      if (!mounted) return;
+      setState(() {
+        _itemMasterdata = saved;
+        _isUploadingMasterdata = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Item Masterdata updated (v${saved.version}): ${saved.itemCount} item(s) saved.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _masterdataError = 'Upload failed: $e';
+        _isUploadingMasterdata = false;
+      });
+    }
+  }
+
+  Future<void> _handleViewMasterdataItems() async {
+    final data = _itemMasterdata;
+    if (data == null || data.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _ItemMasterdataViewerDialog(masterdata: data),
+    );
   }
 
   String _rangeLabel() {
@@ -626,11 +792,468 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+
+              // Card 3: Item Masterdata (Invoice Description Lookup)
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: Colors.indigo.shade200),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: Colors.indigo.shade50,
+                            child: Icon(
+                              Icons.inventory_2_outlined,
+                              color: Colors.indigo.shade700,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '3. Item Masterdata (Invoice Description Lookup)',
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Upload a 2-column Excel (.xlsx) or CSV file (Item Code, Item Description) for your company. Salesman devices cache this single array locally and sync once per day to ensure accurate invoice item descriptions.',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh Masterdata',
+                            onPressed: (_isLoadingMasterdata ||
+                                    _isUploadingMasterdata)
+                                ? null
+                                : _loadItemMasterdata,
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (_isLoadingMasterdata)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: LinearProgressIndicator(),
+                        )
+                      else if (_masterdataError != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.red.shade200),
+                          ),
+                          child: Text(
+                            _masterdataError!,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.red.shade900,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      else
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          children: [
+                            _StatChip(
+                              icon: Icons.list_alt_outlined,
+                              label: 'Items',
+                              value: '${_itemMasterdata?.itemCount ?? 0}',
+                              color: Colors.indigo,
+                            ),
+                            _StatChip(
+                              icon: Icons.tag_outlined,
+                              label: 'Version',
+                              value: (_itemMasterdata?.version ?? 0) > 0
+                                  ? 'v${_itemMasterdata!.version}'
+                                  : 'Not uploaded',
+                              color: Colors.teal.shade700,
+                            ),
+                            if (_itemMasterdata != null &&
+                                _itemMasterdata!.isNotEmpty)
+                              _StatChip(
+                                icon: Icons.schedule_outlined,
+                                label: 'Updated',
+                                value: _dateTimeFormat.format(
+                                  _itemMasterdata!.updatedAt.toLocal(),
+                                ),
+                                color: Colors.blueGrey.shade700,
+                              ),
+                          ],
+                        ),
+                      if (_itemMasterdata != null &&
+                          _itemMasterdata!.isNotEmpty &&
+                          (_itemMasterdata!.sourceFileName != null ||
+                              _itemMasterdata!.updatedByName != null)) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          'Source: ${_itemMasterdata!.sourceFileName ?? '-'}'
+                          '${_itemMasterdata!.updatedByName != null ? '  •  Uploaded by ${_itemMasterdata!.updatedByName}' : ''}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _isUploadingMasterdata
+                                ? null
+                                : _handleDownloadMasterdataTemplate,
+                            icon: const Icon(Icons.download_outlined, size: 18),
+                            label: const Text('Download Template (.xlsx)'),
+                          ),
+                          if (_itemMasterdata != null &&
+                              _itemMasterdata!.isNotEmpty)
+                            OutlinedButton.icon(
+                              onPressed: _isUploadingMasterdata
+                                  ? null
+                                  : _handleViewMasterdataItems,
+                              icon: const Icon(Icons.search, size: 18),
+                              label: Text(
+                                'View Items (${_itemMasterdata!.itemCount})',
+                              ),
+                            ),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.indigo.shade700,
+                            ),
+                            onPressed: (_isUploadingMasterdata ||
+                                    _isLoadingMasterdata)
+                                ? null
+                                : _handleUploadItemMasterdata,
+                            icon: _isUploadingMasterdata
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.upload_file_outlined),
+                            label: Text(
+                              _isUploadingMasterdata
+                                  ? 'Uploading...'
+                                  : 'Upload Excel / CSV',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         ),
       ),
       ),
+    );
+  }
+}
+
+class _ItemMasterdataPreviewDialog extends StatefulWidget {
+  final String fileName;
+  final ItemMasterParseResult parseResult;
+  final int existingCount;
+
+  const _ItemMasterdataPreviewDialog({
+    required this.fileName,
+    required this.parseResult,
+    required this.existingCount,
+  });
+
+  @override
+  State<_ItemMasterdataPreviewDialog> createState() =>
+      _ItemMasterdataPreviewDialogState();
+}
+
+class _ItemMasterdataPreviewDialogState
+    extends State<_ItemMasterdataPreviewDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final result = widget.parseResult;
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? result.items
+        : result.items
+            .where(
+              (e) =>
+                  e.code.toLowerCase().contains(q) ||
+                  e.description.toLowerCase().contains(q),
+            )
+            .toList();
+    final previewItems = filtered.take(50).toList();
+
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.preview_outlined, color: Colors.indigo),
+          SizedBox(width: 8),
+          Expanded(child: Text('Preview Item Masterdata Upload')),
+        ],
+      ),
+      content: SizedBox(
+        width: 580,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'File: ${widget.fileName}',
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Chip(
+                  label: Text('${result.items.length} valid item(s)'),
+                  backgroundColor: Colors.indigo.shade50,
+                  visualDensity: VisualDensity.compact,
+                ),
+                if (result.headerSkipped)
+                  const Chip(
+                    label: Text('Header row skipped'),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                if (result.duplicateCodesReplaced > 0)
+                  Chip(
+                    label: Text(
+                      '${result.duplicateCodesReplaced} duplicate code(s) merged',
+                    ),
+                    backgroundColor: Colors.amber.shade50,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                if (result.skippedRows > 0)
+                  Chip(
+                    label: Text('${result.skippedRows} incomplete row(s) skipped'),
+                    backgroundColor: Colors.orange.shade50,
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+            if (widget.existingCount > 0) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.amber.shade300),
+                ),
+                child: Text(
+                  'This will replace your company\'s existing ${widget.existingCount} Item Masterdata record(s) with these ${result.items.length} item(s).',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              decoration: const InputDecoration(
+                hintText: 'Filter preview by item code or description...',
+                prefixIcon: Icon(Icons.search, size: 18),
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: previewItems.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (context, idx) {
+                    final item = previewItems[idx];
+                    return ListTile(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      leading: SizedBox(
+                        width: 96,
+                        child: Text(
+                          item.code,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                      title: Text(
+                        item.description,
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+            if (filtered.length > previewItems.length)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  'Showing first ${previewItems.length} of ${filtered.length} matching item(s).',
+                  style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.indigo.shade700,
+          ),
+          onPressed: () => Navigator.pop(context, true),
+          icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+          label: Text('Replace & Save (${result.items.length})'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ItemMasterdataViewerDialog extends StatefulWidget {
+  final ItemMasterdata masterdata;
+
+  const _ItemMasterdataViewerDialog({required this.masterdata});
+
+  @override
+  State<_ItemMasterdataViewerDialog> createState() =>
+      _ItemMasterdataViewerDialogState();
+}
+
+class _ItemMasterdataViewerDialogState
+    extends State<_ItemMasterdataViewerDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.masterdata.items
+        : widget.masterdata.items
+            .where(
+              (e) =>
+                  e.code.toLowerCase().contains(q) ||
+                  e.description.toLowerCase().contains(q),
+            )
+            .toList();
+
+    return AlertDialog(
+      title: Text(
+        'Item Masterdata v${widget.masterdata.version} (${widget.masterdata.itemCount})',
+      ),
+      content: SizedBox(
+        width: 580,
+        height: 440,
+        child: Column(
+          children: [
+            TextField(
+              decoration: const InputDecoration(
+                hintText: 'Search by item code or description...',
+                prefixIcon: Icon(Icons.search, size: 18),
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: Text(
+                        'No items match "$_query".',
+                        style: TextStyle(color: Colors.grey.shade600),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (context, idx) {
+                        final item = filtered[idx];
+                        return ListTile(
+                          dense: true,
+                          visualDensity: VisualDensity.compact,
+                          leading: SizedBox(
+                            width: 100,
+                            child: Text(
+                              item.code,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontWeight: FontWeight.w800,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                          title: Text(
+                            item.description,
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+      ],
     );
   }
 }

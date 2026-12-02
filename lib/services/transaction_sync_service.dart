@@ -12,6 +12,7 @@ import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
@@ -67,14 +68,17 @@ class TransactionSyncService {
   final TransactionStorageService _storage;
   final FirestoreService _firestore;
   final SiBookletStorageService _bookletStorage;
+  final ItemMasterdataService _itemMasterdata;
 
   TransactionSyncService({
     TransactionStorageService? storage,
     FirestoreService? firestore,
     SiBookletStorageService? bookletStorage,
+    ItemMasterdataService? itemMasterdata,
   }) : _storage = storage ?? TransactionStorageService(),
        _firestore = firestore ?? FirestoreService(),
-       _bookletStorage = bookletStorage ?? SiBookletStorageService();
+       _bookletStorage = bookletStorage ?? SiBookletStorageService(),
+       _itemMasterdata = itemMasterdata ?? ItemMasterdataService();
 
   /// Checks `SharedPreferences` (cross-isolate safe via `reload()`) to determine
   /// whether the salesman currently has an active call (First Call started, online
@@ -134,10 +138,14 @@ class TransactionSyncService {
   }) async {
     final now = DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(now);
+    final itemLookup = await _itemMasterdata
+        .getLookupMapForParsing(syncIfStale: true)
+        .catchError((_) => const <String, String>{});
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
       capturedAt: now,
       uploadStatus: TransactionUploadStatus.pending,
+      itemMasterLookup: itemLookup,
     );
 
     final isToday = isInvoiceDateToday(
@@ -295,6 +303,9 @@ class TransactionSyncService {
     final now = DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(now);
     final snapshot = await captureDeviceSnapshot();
+    final itemLookup = await _itemMasterdata
+        .getLookupMapForParsing(syncIfStale: true)
+        .catchError((_) => const <String, String>{});
 
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
@@ -306,6 +317,7 @@ class TransactionSyncService {
       isMobileDataOn: snapshot.isMobileDataOn,
       isWifiOn: snapshot.isWifiOn,
       uploadStatus: TransactionUploadStatus.pending,
+      itemMasterLookup: itemLookup,
     );
 
     final effectiveTx = forceTodayRouteDate &&

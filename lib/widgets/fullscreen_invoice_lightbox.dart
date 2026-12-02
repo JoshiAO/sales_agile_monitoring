@@ -15,6 +15,8 @@ Future<void> showFullscreenInvoiceLightbox(
   Future<RouteTransaction?> Function(int pageNo)? onVoidPageRequested,
   Future<RouteTransaction?> Function(String voidedSiNumber)?
       onUnvoidSiRequested,
+  Future<RouteTransaction?> Function()? onRemoveSiRequested,
+  Future<RouteTransaction?> Function()? onAdjustSiRequested,
 }) {
   return showGeneralDialog<void>(
     context: context,
@@ -27,6 +29,8 @@ Future<void> showFullscreenInvoiceLightbox(
         transaction: transaction,
         onVoidPageRequested: onVoidPageRequested,
         onUnvoidSiRequested: onUnvoidSiRequested,
+        onRemoveSiRequested: onRemoveSiRequested,
+        onAdjustSiRequested: onAdjustSiRequested,
       );
     },
     transitionBuilder: (dialogContext, animation, secondaryAnimation, child) {
@@ -40,12 +44,16 @@ class FullscreenInvoiceLightbox extends StatefulWidget {
   final Future<RouteTransaction?> Function(int pageNo)? onVoidPageRequested;
   final Future<RouteTransaction?> Function(String voidedSiNumber)?
       onUnvoidSiRequested;
+  final Future<RouteTransaction?> Function()? onRemoveSiRequested;
+  final Future<RouteTransaction?> Function()? onAdjustSiRequested;
 
   const FullscreenInvoiceLightbox({
     super.key,
     required this.transaction,
     this.onVoidPageRequested,
     this.onUnvoidSiRequested,
+    this.onRemoveSiRequested,
+    this.onAdjustSiRequested,
   });
 
   @override
@@ -105,6 +113,38 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
     }
   }
 
+  Future<void> _handleRemoveSi() async {
+    if (_isMutating || widget.onRemoveSiRequested == null) return;
+    setState(() => _isMutating = true);
+    try {
+      final updated = await widget.onRemoveSiRequested!();
+      if (updated != null && mounted) {
+        setState(() {
+          _transaction = updated;
+          _pages = InvoicePaginator.paginate(_transaction.items);
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isMutating = false);
+    }
+  }
+
+  Future<void> _handleAdjustSi() async {
+    if (_isMutating || widget.onAdjustSiRequested == null) return;
+    setState(() => _isMutating = true);
+    try {
+      final updated = await widget.onAdjustSiRequested!();
+      if (updated != null && mounted) {
+        setState(() {
+          _transaction = updated;
+          _pages = InvoicePaginator.paginate(_transaction.items);
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isMutating = false);
+    }
+  }
+
   @override
   void dispose() {
     _focusNode.dispose();
@@ -153,6 +193,9 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
     final currentPageSi = _transaction.siNumberForPage(currentPageNo);
     final canVoidCurrent =
         widget.onVoidPageRequested != null && currentPageSi != null;
+    final canRemoveSi =
+        widget.onRemoveSiRequested != null && _transaction.hasAnySiAssigned;
+    final canAdjustSi = widget.onAdjustSiRequested != null;
     final voidedEntries = _transaction.voidedSiEntries;
 
     return KeyboardListener(
@@ -322,7 +365,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
                           ],
                         ),
                       ),
-                      if (canVoidCurrent || voidedEntries.isNotEmpty) ...[
+                      if (canVoidCurrent ||
+                          canRemoveSi ||
+                          canAdjustSi ||
+                          voidedEntries.isNotEmpty) ...[
                         const SizedBox(height: 10),
                         GestureDetector(
                           onTap: () {},
@@ -352,6 +398,34 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
                                         )
                                       : const Icon(Icons.block, size: 16),
                                   label: Text('Void SI $currentPageSi (Page $currentPageNo)'),
+                                ),
+                              if (canRemoveSi)
+                                FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.orange.shade800,
+                                    foregroundColor: Colors.white,
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  onPressed:
+                                      _isMutating ? null : _handleRemoveSi,
+                                  icon: const Icon(Icons.link_off_rounded, size: 16),
+                                  label: const Text('Remove SI'),
+                                ),
+                              if (canAdjustSi)
+                                FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.teal.shade700,
+                                    foregroundColor: Colors.white,
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  onPressed:
+                                      _isMutating ? null : _handleAdjustSi,
+                                  icon: const Icon(Icons.edit_note_rounded, size: 16),
+                                  label: Text(
+                                    _transaction.hasAnySiAssigned
+                                        ? 'Adjust SI'
+                                        : 'Assign SI',
+                                  ),
                                 ),
                               for (final v in voidedEntries)
                                 Container(

@@ -267,15 +267,13 @@ object PdfInvoiceExtractor {
                     u.contains("TOTAL")
             }
 
-            val firstIdx = if (anchorIdx > 0 && looksLikeHeaderBandLine(lines[anchorIdx - 1])) {
-                anchorIdx - 1
-            } else {
-                anchorIdx
+            var firstIdx = anchorIdx
+            while (firstIdx > 0 && looksLikeHeaderBandLine(lines[firstIdx - 1])) {
+                firstIdx--
             }
-            val lastIdx = if (anchorIdx + 1 < lines.size && looksLikeHeaderBandLine(lines[anchorIdx + 1])) {
-                anchorIdx + 1
-            } else {
-                anchorIdx
+            var lastIdx = anchorIdx
+            while (lastIdx + 1 < lines.size && looksLikeHeaderBandLine(lines[lastIdx + 1])) {
+                lastIdx++
             }
             val anchorGlyphs = lines[anchorIdx].glyphs
 
@@ -415,43 +413,128 @@ object PdfInvoiceExtractor {
                 }
             }
 
-            val descFragments = mutableListOf<Pair<Float, String>>()
-            val codeFragments = mutableListOf<Pair<Float, String>>()
+            // Filter out stray non-anchor header/divider lines that might sit above the first item.
+            fun isNoiseLine(codeStr: String, descStr: String): Boolean {
+                val combined = "$codeStr $descStr".trim().uppercase()
+                if (combined.isEmpty()) return true
+                if (Regex("""^[\-\_=]{4,}$""").matches(combined)) return true
+                return combined == "PRODUCT" ||
+                    combined == "CODE" ||
+                    combined == "DESCRIPTION" ||
+                    combined == "UNIT" ||
+                    combined == "PRICE" ||
+                    combined == "LINE" ||
+                    combined == "TOTAL" ||
+                    combined.contains("PRICE(INCL") ||
+                    combined.contains("12% TAX)")
+            }
 
+            data class NonAnchorFragment(
+                val y: Float,
+                val code: String,
+                val desc: String,
+            )
+
+            val nonAnchorFragments = mutableListOf<NonAnchorFragment>()
             for (nonAnchor in rawNonAnchors) {
                 val (codeStr, descStr) = splitCodeAndDescription(nonAnchor.leftGlyphs, codeEndX)
-                if (descStr.isNotEmpty()) {
-                    descFragments.add(nonAnchor.y to descStr)
-                }
-                if (codeStr.isNotEmpty()) {
-                    codeFragments.add(nonAnchor.y to codeStr)
+                if (isNoiseLine(codeStr, descStr)) continue
+                if (codeStr.isNotEmpty() || descStr.isNotEmpty()) {
+                    nonAnchorFragments.add(NonAnchorFragment(nonAnchor.y, codeStr, descStr))
                 }
             }
 
-            // Detect whether item rows are top-aligned (no fragments above first anchor)
-            // or vertically centered (fragments exist above first anchor).
+            // Determine row alignment mode accurately:
+            // - Top-aligned: no fragments above first anchor -> every fragment belongs to preceding anchor
+            // - Bottom-aligned: fragments above first anchor AND none below last anchor -> belongs to following anchor
+            // - Vertically-centered: fragments both above first AND below last anchor -> use vertical gap
+            //   clustering + product-code boundary detection instead of naive nearest-anchor distance
+            //   (which previously mixed 3-line item descriptions into the next item).
             val firstAnchorY = rawAnchors.first().y
-            val hasFragmentAboveFirst = descFragments.any { it.first < firstAnchorY - 3.5f } ||
-                codeFragments.any { it.first < firstAnchorY - 3.5f }
+            val lastAnchorY = rawAnchors.last().y
+            val hasFragmentAboveFirst = nonAnchorFragments.any { it.y < firstAnchorY - 3.5f }
+            val hasFragmentBelowLast = nonAnchorFragments.any { it.y > lastAnchorY + 3.5f }
 
-            fun resolveAnchorIndex(fragY: Float): Int {
-                return if (hasFragmentAboveFirst) {
-                    rawAnchors.indices.minByOrNull { abs(rawAnchors[it].y - fragY) } ?: 0
-                } else {
-                    val preceding = rawAnchors.indexOfLast { it.y <= fragY + 3.5f }
-                    if (preceding >= 0) preceding else 0
+            if (!hasFragmentAboveFirst) {
+                // Top-aligned table: each fragment belongs to the immediately preceding anchor,
+                // unless the fragment carries a new product code and precedes the next anchor closely.
+                for (frag in nonAnchorFragments) {
+                    val preceding = rawAnchors.indexOfLast { it.y <= frag.y + 3.5f }
+                    val targetIdx = if (preceding >= 0) preceding else 0
+                    if (frag.desc.isNotEmpty()) {
+                        descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
+                    }
+                    if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
+                        codeByAnchor[targetIdx] = frag.code
+                    }
                 }
-            }
+            } else if (!hasFragmentBelowLast) {
+                // Bottom-aligned table: each fragment belongs to the immediately following anchor.
+                for (frag in nonAnchorFragments) {
+                    val following = rawAnchors.indexOfFirst { it.y >= frag.y - 3.5f }
+                    val targetIdx = if (following >= 0) following else rawAnchors.lastIndex
+                    if (frag.desc.isNotEmpty()) {
+                        descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
+                    }
+                    if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
+                        codeByAnchor[targetIdx] = frag.code
+                    }
+                }
+            } else {
+                // Vertically-centered table: group consecutive lines between anchor[i] and anchor[i+1]
+                // by splitting at either (a) a fragment that carries a new product code, or
+                // (b) the largest vertical gap between adjacent lines in that band.
+                for (frag in nonAnchorFragments) {
+                    if (frag.y < firstAnchorY - 3.5f) {
+                        if (frag.desc.isNotEmpty()) descPartsByAnchor[0].add(frag.y to frag.desc)
+                        if (frag.code.isNotEmpty() && codeByAnchor[0].isEmpty()) codeByAnchor[0] = frag.code
+                    } else if (frag.y > lastAnchorY + 3.5f) {
+                        val lastIdx = rawAnchors.lastIndex
+                        if (frag.desc.isNotEmpty()) descPartsByAnchor[lastIdx].add(frag.y to frag.desc)
+                        if (frag.code.isNotEmpty() && codeByAnchor[lastIdx].isEmpty()) codeByAnchor[lastIdx] = frag.code
+                    }
+                }
 
-            for ((fragY, fragText) in descFragments) {
-                val targetIdx = resolveAnchorIndex(fragY)
-                descPartsByAnchor[targetIdx].add(fragY to fragText)
-            }
+                for (i in 0 until rawAnchors.size - 1) {
+                    val upperAnchor = rawAnchors[i]
+                    val lowerAnchor = rawAnchors[i + 1]
+                    val between = nonAnchorFragments
+                        .filter { it.y > upperAnchor.y + 3.5f && it.y < lowerAnchor.y - 3.5f }
+                        .sortedBy { it.y }
+                    if (between.isEmpty()) continue
 
-            for ((fragY, fragCode) in codeFragments) {
-                val targetIdx = resolveAnchorIndex(fragY)
-                if (codeByAnchor[targetIdx].isEmpty()) {
-                    codeByAnchor[targetIdx] = fragCode
+                    // Check if any fragment between the two anchors explicitly starts with a product code
+                    val explicitCodeSplit = between.indexOfFirst { it.code.isNotEmpty() }
+                    val splitAt: Int = if (explicitCodeSplit >= 0) {
+                        explicitCodeSplit
+                    } else {
+                        // Find the largest vertical gap across [upperAnchor, ...between, lowerAnchor]
+                        val ys = buildList {
+                            add(upperAnchor.y)
+                            between.forEach { add(it.y) }
+                            add(lowerAnchor.y)
+                        }
+                        var maxGap = -1f
+                        var bestSplit = 0
+                        for (gIdx in 0 until ys.size - 1) {
+                            val gap = ys[gIdx + 1] - ys[gIdx]
+                            if (gap > maxGap) {
+                                maxGap = gap
+                                bestSplit = gIdx // fragments 0..gIdx-1 go to upper, gIdx..end go to lower
+                            }
+                        }
+                        bestSplit
+                    }
+
+                    for ((idxInBand, frag) in between.withIndex()) {
+                        val targetIdx = if (idxInBand < splitAt) i else (i + 1)
+                        if (frag.desc.isNotEmpty()) {
+                            descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
+                        }
+                        if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
+                            codeByAnchor[targetIdx] = frag.code
+                        }
+                    }
                 }
             }
 

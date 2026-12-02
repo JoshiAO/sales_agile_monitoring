@@ -9,13 +9,154 @@ DateTime? _parseSiDateTime(dynamic value) {
   return null;
 }
 
-enum SiBookletStatus { unused, active, exhausted }
+enum SiBookletStatus { unused, active, retrieved, exhausted }
 
 /// Formats an integer SI number using [padWidth] to preserve leading zeros.
 String formatSiNumber(int number, int padWidth) {
   final raw = number.toString();
   if (padWidth <= raw.length) return raw;
   return raw.padLeft(padWidth, '0');
+}
+
+/// Represents a single physical release/retrieval custody cycle under an [SiBooklet].
+class SiBookletSubRange {
+  final String id;
+  final int startNumber;
+
+  /// Inclusive ending SI number for this cycle once retrieved/closed, or `null`
+  /// while currently released (or if retrieved with 0 pages consumed).
+  final int? endNumber;
+  final DateTime releasedDate;
+  final DateTime? retrievedDate;
+  final String? releasedBy;
+  final String? releasedByName;
+  final String? retrievedBy;
+  final String? retrievedByName;
+  final String? notes;
+
+  const SiBookletSubRange({
+    required this.id,
+    required this.startNumber,
+    this.endNumber,
+    required this.releasedDate,
+    this.retrievedDate,
+    this.releasedBy,
+    this.releasedByName,
+    this.retrievedBy,
+    this.retrievedByName,
+    this.notes,
+  });
+
+  bool get isRetrieved => retrievedDate != null;
+  bool get isOpen => retrievedDate == null;
+
+  String startFormatted(int padWidth) => formatSiNumber(startNumber, padWidth);
+
+  String? endFormatted(int padWidth) =>
+      endNumber == null ? null : formatSiNumber(endNumber!, padWidth);
+
+  /// Number of pages covered by this sub-range.
+  /// For closed sub-ranges, returns `endNumber - startNumber + 1` (or 0 if none used).
+  /// For an open sub-range, derives pages consumed so far from [bookletNextNumber].
+  int usedPagesCount(int bookletNextNumber, int bookletEndNumber) {
+    if (isRetrieved) {
+      if (endNumber == null || endNumber! < startNumber) return 0;
+      return endNumber! - startNumber + 1;
+    }
+    final upper = (bookletNextNumber - 1).clamp(startNumber - 1, bookletEndNumber);
+    if (upper < startNumber) return 0;
+    return upper - startNumber + 1;
+  }
+
+  /// Human-readable range label for this cycle.
+  String rangeLabel(int padWidth, {int? bookletNextNumber, int? bookletEndNumber}) {
+    final startStr = startFormatted(padWidth);
+    if (isRetrieved) {
+      if (endNumber == null || endNumber! < startNumber) {
+        return 'None used (from $startStr)';
+      }
+      return '$startStr – ${formatSiNumber(endNumber!, padWidth)}';
+    }
+    if (bookletNextNumber != null && bookletEndNumber != null) {
+      final lastUsed = (bookletNextNumber - 1).clamp(startNumber - 1, bookletEndNumber);
+      if (lastUsed >= startNumber) {
+        return '$startStr – ${formatSiNumber(lastUsed, padWidth)} (ongoing)';
+      }
+    }
+    return '$startStr – ... (ongoing)';
+  }
+
+  SiBookletSubRange copyWith({
+    String? id,
+    int? startNumber,
+    int? endNumber,
+    bool clearEndNumber = false,
+    DateTime? releasedDate,
+    DateTime? retrievedDate,
+    bool clearRetrievedDate = false,
+    String? releasedBy,
+    String? releasedByName,
+    String? retrievedBy,
+    String? retrievedByName,
+    String? notes,
+  }) {
+    return SiBookletSubRange(
+      id: id ?? this.id,
+      startNumber: startNumber ?? this.startNumber,
+      endNumber: clearEndNumber ? null : (endNumber ?? this.endNumber),
+      releasedDate: releasedDate ?? this.releasedDate,
+      retrievedDate: clearRetrievedDate ? null : (retrievedDate ?? this.retrievedDate),
+      releasedBy: releasedBy ?? this.releasedBy,
+      releasedByName: releasedByName ?? this.releasedByName,
+      retrievedBy: retrievedBy ?? this.retrievedBy,
+      retrievedByName: retrievedByName ?? this.retrievedByName,
+      notes: notes ?? this.notes,
+    );
+  }
+
+  factory SiBookletSubRange.fromMap(Map<String, dynamic> data) {
+    final start = (data['startNumber'] as num?)?.toInt() ?? 0;
+    final end = (data['endNumber'] as num?)?.toInt();
+    return SiBookletSubRange(
+      id: (data['id'] as String? ?? '').trim(),
+      startNumber: start,
+      endNumber: end,
+      releasedDate: _parseSiDateTime(data['releasedDate']) ?? DateTime.now(),
+      retrievedDate: _parseSiDateTime(data['retrievedDate']),
+      releasedBy: (data['releasedBy'] as String?)?.trim(),
+      releasedByName: (data['releasedByName'] as String?)?.trim(),
+      retrievedBy: (data['retrievedBy'] as String?)?.trim(),
+      retrievedByName: (data['retrievedByName'] as String?)?.trim(),
+      notes: (data['notes'] as String?)?.trim(),
+    );
+  }
+
+  Map<String, dynamic> toFirestoreMap() {
+    return {
+      'id': id,
+      'startNumber': startNumber,
+      if (endNumber != null) 'endNumber': endNumber,
+      'releasedDate': releasedDate,
+      if (retrievedDate != null) 'retrievedDate': retrievedDate,
+      if (releasedBy != null && releasedBy!.isNotEmpty) 'releasedBy': releasedBy,
+      if (releasedByName != null && releasedByName!.isNotEmpty)
+        'releasedByName': releasedByName,
+      if (retrievedBy != null && retrievedBy!.isNotEmpty)
+        'retrievedBy': retrievedBy,
+      if (retrievedByName != null && retrievedByName!.isNotEmpty)
+        'retrievedByName': retrievedByName,
+      if (notes != null && notes!.isNotEmpty) 'notes': notes,
+    };
+  }
+
+  Map<String, dynamic> toLocalJson() {
+    final map = toFirestoreMap();
+    map['releasedDate'] = releasedDate.millisecondsSinceEpoch;
+    if (retrievedDate != null) {
+      map['retrievedDate'] = retrievedDate!.millisecondsSinceEpoch;
+    }
+    return map;
+  }
 }
 
 /// Represents a single physical BIR Sales Invoice booklet assigned to a salesman.
@@ -25,6 +166,8 @@ class SiBooklet {
   final int endNumber;
   final int padWidth;
   final int nextNumber;
+  final List<int> releasedNumbers;
+  final List<SiBookletSubRange> subRanges;
   final DateTime createdAt;
   final String? createdBy;
   final String? createdByName;
@@ -36,6 +179,8 @@ class SiBooklet {
     required this.endNumber,
     required this.padWidth,
     required this.nextNumber,
+    this.releasedNumbers = const [],
+    this.subRanges = const [],
     required this.createdAt,
     this.createdBy,
     this.createdByName,
@@ -45,19 +190,61 @@ class SiBooklet {
   int get totalPages =>
       endNumber >= startNumber ? (endNumber - startNumber + 1) : 0;
 
-  int get usedPages => (nextNumber - startNumber).clamp(0, totalPages);
+  /// Sequential unallocated pages remaining from `nextNumber` through `endNumber`.
+  int get upcomingRemainingPages =>
+      (endNumber - nextNumber + 1).clamp(0, totalPages);
 
-  int get remainingPages => (endNumber - nextNumber + 1).clamp(0, totalPages);
+  /// Total remaining pages (sequential upcoming + mid-sequence released gaps).
+  int get remainingPages =>
+      (upcomingRemainingPages + releasedNumbers.length).clamp(0, totalPages);
 
-  bool get isUnused => nextNumber <= startNumber;
+  int get usedPages => (totalPages - remainingPages).clamp(0, totalPages);
+
+  bool get isUnused =>
+      nextNumber <= startNumber &&
+      releasedNumbers.isEmpty &&
+      subRanges.every((s) => !s.isRetrieved);
 
   bool get isExhausted => nextNumber > endNumber;
 
+  /// True when the booklet has been physically retrieved by the office and not
+  /// yet re-released (pauses live automatic allocation on the salesman device).
+  bool get isRetrieved =>
+      !isExhausted && subRanges.isNotEmpty && subRanges.last.isRetrieved;
+
+  /// True if the salesman's device may automatically pull sequential SI numbers
+  /// from this booklet.
+  bool get canAutoAllocate => !isExhausted && !isRetrieved;
+
+  SiBookletSubRange? get activeSubRange =>
+      (subRanges.isNotEmpty && subRanges.last.isOpen) ? subRanges.last : null;
+
+  SiBookletSubRange? get latestSubRange =>
+      subRanges.isNotEmpty ? subRanges.last : null;
+
+  DateTime get initialReleaseDate =>
+      subRanges.isNotEmpty ? subRanges.first.releasedDate : createdAt;
+
+  DateTime? get latestReleaseDate =>
+      subRanges.isNotEmpty ? subRanges.last.releasedDate : createdAt;
+
+  DateTime? get latestRetrievalDate {
+    DateTime? latest;
+    for (final s in subRanges) {
+      final d = s.retrievedDate;
+      if (d != null && (latest == null || d.isAfter(latest))) {
+        latest = d;
+      }
+    }
+    return latest;
+  }
+
   /// The highest number already consumed from this booklet, or null if unused.
-  int? get lastUsedNumber => isUnused ? null : (nextNumber - 1);
+  int? get lastUsedNumber => nextNumber <= startNumber ? null : (nextNumber - 1);
 
   SiBookletStatus get status {
     if (isExhausted) return SiBookletStatus.exhausted;
+    if (isRetrieved) return SiBookletStatus.retrieved;
     if (isUnused) return SiBookletStatus.unused;
     return SiBookletStatus.active;
   }
@@ -65,8 +252,13 @@ class SiBooklet {
   String get startFormatted => formatSiNumber(startNumber, padWidth);
   String get endFormatted => formatSiNumber(endNumber, padWidth);
   String? get nextFormatted =>
-      isExhausted ? null : formatSiNumber(nextNumber, padWidth);
+      !canAutoAllocate ? null : formatSiNumber(nextNumber, padWidth);
   String get rangeLabel => '$startFormatted – $endFormatted';
+
+  List<String> get releasedNumbersFormatted =>
+      (List<int>.from(releasedNumbers)..sort())
+          .map((n) => formatSiNumber(n, padWidth))
+          .toList();
 
   String formatValue(int number) => formatSiNumber(number, padWidth);
 
@@ -82,17 +274,24 @@ class SiBooklet {
     int? endNumber,
     int? padWidth,
     int? nextNumber,
+    List<int>? releasedNumbers,
+    List<SiBookletSubRange>? subRanges,
     DateTime? createdAt,
     String? createdBy,
     String? createdByName,
     DateTime? updatedAt,
   }) {
+    final cleanedReleased = releasedNumbers != null
+        ? (releasedNumbers.toSet().toList()..sort())
+        : this.releasedNumbers;
     return SiBooklet(
       id: id ?? this.id,
       startNumber: startNumber ?? this.startNumber,
       endNumber: endNumber ?? this.endNumber,
       padWidth: padWidth ?? this.padWidth,
       nextNumber: nextNumber ?? this.nextNumber,
+      releasedNumbers: cleanedReleased,
+      subRanges: subRanges ?? this.subRanges,
       createdAt: createdAt ?? this.createdAt,
       createdBy: createdBy ?? this.createdBy,
       createdByName: createdByName ?? this.createdByName,
@@ -106,12 +305,30 @@ class SiBooklet {
     final padWidth = (data['padWidth'] as num?)?.toInt() ??
         start.toString().length;
     final next = (data['nextNumber'] as num?)?.toInt() ?? start;
+
+    final rawReleased = (data['releasedNumbers'] as List<dynamic>?) ?? const [];
+    final parsedReleased = rawReleased
+        .whereType<num>()
+        .map((n) => n.toInt())
+        .where((n) => n >= start && n <= end && n < next)
+        .toSet()
+        .toList()
+      ..sort();
+
+    final rawSubRanges = (data['subRanges'] as List<dynamic>?) ?? const [];
+    final parsedSubRanges = rawSubRanges
+        .whereType<Map<String, dynamic>>()
+        .map(SiBookletSubRange.fromMap)
+        .toList();
+
     return SiBooklet(
       id: (data['id'] as String? ?? '').trim(),
       startNumber: start,
       endNumber: end,
       padWidth: padWidth,
       nextNumber: next,
+      releasedNumbers: parsedReleased,
+      subRanges: parsedSubRanges,
       createdAt: _parseSiDateTime(data['createdAt']) ?? DateTime.now(),
       createdBy: (data['createdBy'] as String?)?.trim(),
       createdByName: (data['createdByName'] as String?)?.trim(),
@@ -120,12 +337,16 @@ class SiBooklet {
   }
 
   Map<String, dynamic> toFirestoreMap() {
+    final sortedReleased = List<int>.from(releasedNumbers)..sort();
     return {
       'id': id,
       'startNumber': startNumber,
       'endNumber': endNumber,
       'padWidth': padWidth,
       'nextNumber': nextNumber,
+      if (sortedReleased.isNotEmpty) 'releasedNumbers': sortedReleased,
+      if (subRanges.isNotEmpty)
+        'subRanges': subRanges.map((s) => s.toFirestoreMap()).toList(),
       'createdAt': createdAt,
       if (createdBy != null && createdBy!.isNotEmpty) 'createdBy': createdBy,
       if (createdByName != null && createdByName!.isNotEmpty)
@@ -139,6 +360,9 @@ class SiBooklet {
     map['createdAt'] = createdAt.millisecondsSinceEpoch;
     if (updatedAt != null) {
       map['updatedAt'] = updatedAt!.millisecondsSinceEpoch;
+    }
+    if (subRanges.isNotEmpty) {
+      map['subRanges'] = subRanges.map((s) => s.toLocalJson()).toList();
     }
     return map;
   }
@@ -264,13 +488,20 @@ class SalesmanSiBookletState {
 
   SiBooklet? get nextActiveBooklet {
     for (final b in sortedBooklets) {
-      if (!b.isExhausted) return b;
+      if (b.canAutoAllocate) return b;
     }
     return null;
   }
 
   int get totalRemainingPages =>
       booklets.fold<int>(0, (acc, b) => acc + b.remainingPages);
+
+  int get totalAllocatablePages => booklets
+      .where((b) => b.canAutoAllocate)
+      .fold<int>(0, (acc, b) => acc + b.upcomingRemainingPages);
+
+  int get totalReleasedNumbers =>
+      booklets.fold<int>(0, (acc, b) => acc + b.releasedNumbers.length);
 
   int get totalAssignedPages =>
       booklets.fold<int>(0, (acc, b) => acc + b.totalPages);
@@ -280,7 +511,7 @@ class SalesmanSiBookletState {
 
   bool get hasBooklets => booklets.isNotEmpty;
 
-  bool get hasAvailablePages => totalRemainingPages > 0;
+  bool get hasAvailablePages => nextActiveBooklet != null;
 
   String? get nextAvailableFormatted => nextActiveBooklet?.nextFormatted;
 
@@ -381,6 +612,7 @@ class SiRegistryEntry {
   final int endNumber;
   final int padWidth;
   final int nextNumber;
+  final bool isRetrieved;
 
   const SiRegistryEntry({
     required this.bookletId,
@@ -390,6 +622,7 @@ class SiRegistryEntry {
     required this.endNumber,
     required this.padWidth,
     required this.nextNumber,
+    this.isRetrieved = false,
   });
 
   int get totalPages =>
@@ -399,10 +632,12 @@ class SiRegistryEntry {
 
   bool get isExhausted => nextNumber > endNumber;
 
+  bool get canAutoAllocate => !isExhausted && !isRetrieved;
+
   String get startFormatted => formatSiNumber(startNumber, padWidth);
   String get endFormatted => formatSiNumber(endNumber, padWidth);
   String? get nextFormatted =>
-      isExhausted ? null : formatSiNumber(nextNumber, padWidth);
+      !canAutoAllocate ? null : formatSiNumber(nextNumber, padWidth);
 
   bool overlapsRange(int otherStart, int otherEnd) =>
       startNumber <= otherEnd && otherStart <= endNumber;
@@ -422,6 +657,7 @@ class SiRegistryEntry {
       padWidth: (data['padWidth'] as num?)?.toInt() ??
           start.toString().length,
       nextNumber: (data['nextNumber'] as num?)?.toInt() ?? start,
+      isRetrieved: data['isRetrieved'] as bool? ?? false,
     );
   }
 
@@ -434,6 +670,7 @@ class SiRegistryEntry {
       'endNumber': endNumber,
       'padWidth': padWidth,
       'nextNumber': nextNumber,
+      if (isRetrieved) 'isRetrieved': true,
     };
   }
 }

@@ -30,6 +30,7 @@ import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/telemetry_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
+import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/screens/troubleshooting_screen.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
@@ -593,6 +594,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           ? context.read<AuthProvider>().currentUser
           : null;
       if (currentUser != null && currentUser.isVanExTruck) {
+        ItemMasterdataService.saveCachedCompanyId(currentUser.companyId);
+        ItemMasterdataService()
+            .syncIfNeeded(companyId: currentUser.companyId)
+            .catchError((_) => null);
         TransactionSyncService()
             .refreshBookletsFromFirestore(
               currentUser.uid,
