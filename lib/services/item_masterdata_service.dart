@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
@@ -43,6 +44,35 @@ class ItemMasterdataService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolves the active user's `companyId` from local SharedPreferences first,
+  /// falling back to 1 Firestore lookup of `users/{uid}.company_ID` if missing
+  /// (e.g. immediately after an app upgrade before opening HomeScreen).
+  Future<String> _resolveCompanyId(String? explicitCompanyId) async {
+    final explicit = explicitCompanyId?.trim() ?? '';
+    if (explicit.isNotEmpty) return explicit;
+    final cached = await getCachedCompanyId();
+    if (cached != null && cached.isNotEmpty) return cached;
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null || uid.isEmpty) return '';
+      final isOnline = await ConnectivityCheckService.hasInternetConnection();
+      if (!isOnline) return '';
+      final userDoc = await _firebaseService.firestore
+          .collection('users')
+          .doc(uid)
+          .get()
+          .timeout(const Duration(seconds: 6));
+      final cid = (userDoc.data()?['company_ID'] as String?)?.trim() ?? '';
+      if (cid.isNotEmpty) {
+        await saveCachedCompanyId(cid);
+        return cid;
+      }
+    } catch (e) {
+      debugPrint('[ItemMasterdataService] Fallback companyId lookup failed: $e');
+    }
+    return '';
   }
 
   /// 1 Firestore read: fetches the company's consolidated Item Masterdata doc.
@@ -153,10 +183,7 @@ class ItemMasterdataService {
     bool force = false,
   }) async {
     if (kIsWeb) return null;
-    final resolvedCompanyId =
-        (companyId?.trim().isNotEmpty == true)
-            ? companyId!.trim()
-            : (await getCachedCompanyId() ?? '');
+    final resolvedCompanyId = await _resolveCompanyId(companyId);
     if (resolvedCompanyId.isEmpty) return null;
 
     await saveCachedCompanyId(resolvedCompanyId);
@@ -196,10 +223,7 @@ class ItemMasterdataService {
     bool syncIfStale = true,
   }) async {
     if (kIsWeb) return const {};
-    final resolvedCompanyId =
-        (companyId?.trim().isNotEmpty == true)
-            ? companyId!.trim()
-            : (await getCachedCompanyId() ?? '');
+    final resolvedCompanyId = await _resolveCompanyId(companyId);
     if (resolvedCompanyId.isEmpty) return const {};
 
     ItemMasterdata? data;

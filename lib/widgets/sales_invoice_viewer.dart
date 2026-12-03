@@ -645,33 +645,7 @@ class _BirInvoiceSheetCard extends StatelessWidget {
             value: transaction.address,
           ),
           const SizedBox(height: 10),
-          Table(
-            border: TableBorder.all(color: gridColor, width: 0.8),
-            columnWidths: const {
-              0: FixedColumnWidth(28),
-              1: FlexColumnWidth(4.4),
-              2: FlexColumnWidth(1.4),
-              3: FlexColumnWidth(1.3),
-              4: FlexColumnWidth(1.5),
-            },
-            children: [
-              const TableRow(
-                decoration: BoxDecoration(color: Color(0xFFF3EEC8)),
-                children: [
-                  _HeaderCell('No.', align: TextAlign.center),
-                  _HeaderCell('Item Description'),
-                  _HeaderCell('QTY', align: TextAlign.center),
-                  _HeaderCell('U-Price', align: TextAlign.right),
-                  _HeaderCell('Amount', align: TextAlign.right),
-                ],
-              ),
-              for (var i = 0; i < InvoicePaginator.maxLinesPerPage; i++)
-                _buildRow(
-                  i + 1,
-                  i < page.items.length ? page.items[i] : null,
-                ),
-            ],
-          ),
+          _buildMergedItemGrid(gridColor),
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -802,22 +776,186 @@ class _BirInvoiceSheetCard extends StatelessWidget {
     );
   }
 
-  TableRow _buildRow(int rowNo, InvoiceLineItem? item) {
-    return TableRow(
-      children: [
-        _DataCell('$rowNo', align: TextAlign.center, isMuted: item == null),
-        _DataCell(item?.formattedDescription ?? ''),
-        _DataCell(item?.formattedQty ?? '', align: TextAlign.center),
-        _DataCell(
-          item == null ? '' : moneyFormat.format(item.unitPrice),
-          align: TextAlign.right,
+  /// Builds the 9-line BIR invoice item grid, visually merging ONLY the
+  /// Item Description cell across consecutive UOM rows of the same product
+  /// while keeping `No.` (1–9), `QTY`, `U-Price`, and `Amount` on separate lines.
+  Widget _buildMergedItemGrid(Color gridColor) {
+    final groups = InvoicePaginator.buildMergedRowGroups(page.items);
+    final side = BorderSide(color: gridColor, width: 0.8);
+    const subRowHeight = 25.0;
+
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: gridColor, width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Table Header Row
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFFF3EEC8),
+              border: Border(bottom: side),
+            ),
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    width: 28,
+                    decoration: BoxDecoration(border: Border(right: side)),
+                    child: const _HeaderCell('No.', align: TextAlign.center),
+                  ),
+                  Expanded(
+                    flex: 44,
+                    child: Container(
+                      decoration: BoxDecoration(border: Border(right: side)),
+                      child: const _HeaderCell('Item Description'),
+                    ),
+                  ),
+                  Expanded(
+                    flex: 14,
+                    child: Container(
+                      decoration: BoxDecoration(border: Border(right: side)),
+                      child: const _HeaderCell('QTY', align: TextAlign.center),
+                    ),
+                  ),
+                  Expanded(
+                    flex: 13,
+                    child: Container(
+                      decoration: BoxDecoration(border: Border(right: side)),
+                      child: const _HeaderCell(
+                        'U-Price',
+                        align: TextAlign.right,
+                      ),
+                    ),
+                  ),
+                  const Expanded(
+                    flex: 15,
+                    child: _HeaderCell('Amount', align: TextAlign.right),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          // 9 physical rows grouped by consecutive same-item UOMs
+          for (var gi = 0; gi < groups.length; gi++)
+            _buildMergedGroupRow(
+              group: groups[gi],
+              side: side,
+              isLastGroup: gi == groups.length - 1,
+              subRowHeight: subRowHeight,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMergedGroupRow({
+    required MergedInvoiceRowGroup group,
+    required BorderSide side,
+    required bool isLastGroup,
+    required double subRowHeight,
+  }) {
+    final count = group.rowCount;
+    final primary = group.primaryItem;
+
+    Widget buildStackedColumn({
+      required Widget Function(int subIdx, InvoiceLineItem? item) cellBuilder,
+      bool rightBorder = true,
+    }) {
+      return Container(
+        decoration: rightBorder
+            ? BoxDecoration(border: Border(right: side))
+            : null,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var si = 0; si < count; si++)
+              Container(
+                constraints: BoxConstraints(minHeight: subRowHeight),
+                alignment: Alignment.center,
+                decoration: si < count - 1
+                    ? BoxDecoration(border: Border(bottom: side))
+                    : null,
+                child: SizedBox(
+                  width: double.infinity,
+                  child: cellBuilder(
+                    si,
+                    si < group.items.length ? group.items[si] : null,
+                  ),
+                ),
+              ),
+          ],
         ),
-        _DataCell(
-          item == null ? '' : moneyFormat.format(item.totalAmount),
-          align: TextAlign.right,
-          isBold: true,
+      );
+    }
+
+    return Container(
+      decoration: isLastGroup
+          ? null
+          : BoxDecoration(border: Border(bottom: side)),
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Col 0: No. (1..9 per physical line)
+            SizedBox(
+              width: 28,
+              child: buildStackedColumn(
+                cellBuilder: (si, item) => _DataCell(
+                  '${group.startRowNo + si}',
+                  align: TextAlign.center,
+                  isMuted: item == null,
+                ),
+              ),
+            ),
+            // Col 1: Item Description (merged vertically across consecutive UOMs!)
+            Expanded(
+              flex: 44,
+              child: Container(
+                constraints: BoxConstraints(minHeight: subRowHeight * count),
+                alignment: Alignment.centerLeft,
+                decoration: BoxDecoration(border: Border(right: side)),
+                child: _DataCell(primary?.formattedDescription ?? ''),
+              ),
+            ),
+            // Col 2: QTY (per UOM sub-row)
+            Expanded(
+              flex: 14,
+              child: buildStackedColumn(
+                cellBuilder: (_, item) => _DataCell(
+                  item?.formattedQty ?? '',
+                  align: TextAlign.center,
+                ),
+              ),
+            ),
+            // Col 3: U-Price (per UOM sub-row)
+            Expanded(
+              flex: 13,
+              child: buildStackedColumn(
+                cellBuilder: (_, item) => _DataCell(
+                  item == null ? '' : moneyFormat.format(item.unitPrice),
+                  align: TextAlign.right,
+                ),
+              ),
+            ),
+            // Col 4: Amount (per UOM sub-row)
+            Expanded(
+              flex: 15,
+              child: buildStackedColumn(
+                rightBorder: false,
+                cellBuilder: (_, item) => _DataCell(
+                  item == null ? '' : moneyFormat.format(item.totalAmount),
+                  align: TextAlign.right,
+                  isBold: true,
+                ),
+              ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }

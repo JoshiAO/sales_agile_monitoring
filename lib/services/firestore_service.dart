@@ -2497,5 +2497,243 @@ class FirestoreService {
 
     await batch.commit().timeout(const Duration(seconds: 15));
   }
+
+  /// Atomically creates or updates a manually encoded transaction for [salesman]
+  /// on `transaction.routeDate`, auto-creating a lightweight route document
+  /// (`hasFirstCall: false`, `hasLastCall: false`) if the salesman has no route
+  /// for that date yet, and updating `si_booklets/{salesmanId}` +
+  /// `si_booklet_registry/{companyId}` in the same Firestore batch when SI
+  /// numbers are assigned or modified.
+  Future<void> saveManualTransactionAtomic({
+    required AppUser salesman,
+    required RouteTransaction transaction,
+    required bool isEdit,
+    String? existingRouteId,
+    String? companyId,
+    SalesmanSiBookletState? updatedBookletState,
+  }) async {
+    final db = _firebaseService.firestore;
+    final effectiveCompanyId =
+        (companyId?.trim().isNotEmpty == true)
+            ? companyId!.trim()
+            : (salesman.companyId?.trim() ?? '');
+    final salesmanName = (salesman.name?.trim().isNotEmpty == true)
+        ? salesman.name!.trim()
+        : salesman.email;
+
+    // Resolve existing route doc for (salesmanId, routeDate)
+    DocumentReference<Map<String, dynamic>>? routeRef;
+    Map<String, dynamic>? routeData;
+
+    if (existingRouteId != null && existingRouteId.trim().isNotEmpty) {
+      final candidateRef = db.collection('routes').doc(existingRouteId.trim());
+      final snap = await candidateRef.get();
+      if (snap.exists && snap.data() != null) {
+        routeRef = candidateRef;
+        routeData = snap.data();
+      }
+    }
+
+    if (routeRef == null) {
+      final query = await db
+          .collection('routes')
+          .where('salesmanId', isEqualTo: salesman.uid)
+          .where('date', isEqualTo: transaction.routeDate)
+          .limit(1)
+          .get();
+      if (query.docs.isNotEmpty) {
+        routeRef = query.docs.first.reference;
+        routeData = query.docs.first.data();
+      }
+    }
+
+    final batch = db.batch();
+
+    if (routeRef == null || routeData == null) {
+      // Auto-create lightweight transaction-only route document so Map / Calls Grid
+      // never miscount this as a completed First Call.
+      final newRouteRef = db.collection('routes').doc();
+      final txWithRouteId = transaction.copyWith(uploadedRouteId: newRouteRef.id);
+      final emptyPoint = {
+        'lat': 0.0,
+        'lon': 0.0,
+        'imageUrl': '',
+        'timestamp': Timestamp.fromDate(transaction.capturedAt),
+      };
+      batch.set(newRouteRef, {
+        'salesmanId': salesman.uid,
+        'supervisorId': salesman.supervisorId ?? '',
+        if (effectiveCompanyId.isNotEmpty) 'company_ID': effectiveCompanyId,
+        'date': transaction.routeDate,
+        'hasFirstCall': false,
+        'hasLastCall': false,
+        'first': emptyPoint,
+        'last': emptyPoint,
+        'firstRetakeRequested': false,
+        'firstRetakeApproved': false,
+        'lastRetakeRequested': false,
+        'lastRetakeApproved': false,
+        'checkpoints': const <dynamic>[],
+        'transactions': [txWithRouteId.toFirestoreMap()],
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    } else {
+      final rawList = List<dynamic>.from(
+        (routeData['transactions'] as List<dynamic>?) ?? const [],
+      );
+      final txMap = transaction
+          .copyWith(uploadedRouteId: routeRef.id)
+          .toFirestoreMap();
+      var replaced = false;
+      if (isEdit) {
+        for (var i = 0; i < rawList.length; i++) {
+          final item = rawList[i];
+          if (item is Map<String, dynamic> &&
+              (item['transactionId'] as String?)?.trim() ==
+                  transaction.transactionId) {
+            rawList[i] = txMap;
+            replaced = true;
+            break;
+          }
+        }
+      }
+      if (!replaced) {
+        rawList.add(txMap);
+      }
+      batch.update(routeRef, {'transactions': rawList});
+    }
+
+    if (updatedBookletState != null) {
+      final bookletRef = db.collection('si_booklets').doc(salesman.uid);
+      batch.set(bookletRef, updatedBookletState.toFirestoreMap());
+
+      if (effectiveCompanyId.isNotEmpty) {
+        final registryRef = db
+            .collection('si_booklet_registry')
+            .doc(effectiveCompanyId);
+        final regSnap = await registryRef.get();
+        if (regSnap.exists && regSnap.data() != null) {
+          final reg = CompanySiRegistry.fromMap(
+            regSnap.data()!,
+            companyId: effectiveCompanyId,
+          );
+          final updatedEntries = Map<String, SiRegistryEntry>.from(reg.entries);
+          for (final b in updatedBookletState.booklets) {
+            updatedEntries[b.id] = SiRegistryEntry(
+              bookletId: b.id,
+              salesmanId: salesman.uid,
+              salesmanName: salesmanName,
+              startNumber: b.startNumber,
+              endNumber: b.endNumber,
+              padWidth: b.padWidth,
+              nextNumber: b.nextNumber,
+              isRetrieved: b.isRetrieved,
+            );
+          }
+          batch.set(
+            registryRef,
+            CompanySiRegistry(
+              companyId: effectiveCompanyId,
+              entries: updatedEntries,
+            ).toFirestoreMap(),
+          );
+        }
+      }
+    }
+
+    await batch.commit().timeout(const Duration(seconds: 15));
+  }
+
+  /// Atomically deletes a manually encoded transaction from `routes/{routeId}`
+  /// and releases any assigned SI numbers back into `si_booklets/{salesmanId}`
+  /// and `si_booklet_registry/{companyId}`.
+  Future<void> deleteManualTransactionAtomic({
+    required AppUser salesman,
+    required String routeId,
+    required RouteTransaction transaction,
+    String? companyId,
+  }) async {
+    if (!transaction.isManual) {
+      throw StateError('Only manually encoded transactions can be deleted.');
+    }
+    final db = _firebaseService.firestore;
+    final routeRef = db.collection('routes').doc(routeId);
+    final routeSnap = await routeRef.get();
+    if (!routeSnap.exists || routeSnap.data() == null) {
+      throw StateError('Route document not found.');
+    }
+
+    final rawList = List<dynamic>.from(
+      (routeSnap.data()!['transactions'] as List<dynamic>?) ?? const [],
+    );
+    final remaining = rawList.where((item) {
+      if (item is Map<String, dynamic>) {
+        return (item['transactionId'] as String?)?.trim() !=
+            transaction.transactionId;
+      }
+      return true;
+    }).toList();
+
+    final batch = db.batch();
+    batch.update(routeRef, {'transactions': remaining});
+
+    if (transaction.hasAnySiAssigned) {
+      final effectiveCompanyId =
+          (companyId?.trim().isNotEmpty == true)
+              ? companyId!.trim()
+              : (salesman.companyId?.trim() ?? '');
+      final bookletState = await getSalesmanSiBooklets(
+        salesman.uid,
+        fallbackCompanyId: effectiveCompanyId,
+      );
+      if (bookletState.hasBooklets) {
+        final releaseResult = SiSeriesEngine.removeSiFromTransaction(
+          state: bookletState,
+          transaction: transaction,
+        );
+        final bookletRef = db.collection('si_booklets').doc(salesman.uid);
+        batch.set(bookletRef, releaseResult.updatedState.toFirestoreMap());
+
+        if (effectiveCompanyId.isNotEmpty) {
+          final registryRef = db
+              .collection('si_booklet_registry')
+              .doc(effectiveCompanyId);
+          final regSnap = await registryRef.get();
+          if (regSnap.exists && regSnap.data() != null) {
+            final reg = CompanySiRegistry.fromMap(
+              regSnap.data()!,
+              companyId: effectiveCompanyId,
+            );
+            final updatedEntries =
+                Map<String, SiRegistryEntry>.from(reg.entries);
+            final salesmanName = (salesman.name?.trim().isNotEmpty == true)
+                ? salesman.name!.trim()
+                : salesman.email;
+            for (final b in releaseResult.updatedState.booklets) {
+              updatedEntries[b.id] = SiRegistryEntry(
+                bookletId: b.id,
+                salesmanId: salesman.uid,
+                salesmanName: salesmanName,
+                startNumber: b.startNumber,
+                endNumber: b.endNumber,
+                padWidth: b.padWidth,
+                nextNumber: b.nextNumber,
+                isRetrieved: b.isRetrieved,
+              );
+            }
+            batch.set(
+              registryRef,
+              CompanySiRegistry(
+                companyId: effectiveCompanyId,
+                entries: updatedEntries,
+              ).toFirestoreMap(),
+            );
+          }
+        }
+      }
+    }
+
+    await batch.commit().timeout(const Duration(seconds: 15));
+  }
 }
 // roleToString is defined in user_model.dart and imported above.

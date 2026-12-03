@@ -203,40 +203,11 @@ class DailyInvoicePdfService {
           _pdfLabeledUnderline('Address', tx.address),
           pw.SizedBox(height: 12),
 
-          // 9-row item table
-          pw.Table(
-            border: const pw.TableBorder(
-              top: borderSide,
-              bottom: borderSide,
-              left: borderSide,
-              right: borderSide,
-              horizontalInside: lightBorder,
-              verticalInside: lightBorder,
-            ),
-            columnWidths: const {
-              0: pw.FixedColumnWidth(28),
-              1: pw.FlexColumnWidth(4.5),
-              2: pw.FlexColumnWidth(1.3),
-              3: pw.FlexColumnWidth(1.3),
-              4: pw.FlexColumnWidth(1.5),
-            },
-            children: [
-              pw.TableRow(
-                decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                children: [
-                  _tableHeaderCell('No.', align: pw.TextAlign.center),
-                  _tableHeaderCell('Item Description'),
-                  _tableHeaderCell('QTY', align: pw.TextAlign.center),
-                  _tableHeaderCell('U-Price', align: pw.TextAlign.right),
-                  _tableHeaderCell('Amount', align: pw.TextAlign.right),
-                ],
-              ),
-              for (var rowIdx = 0; rowIdx < InvoicePaginator.maxLinesPerPage; rowIdx++)
-                _buildDataRow(
-                  rowIdx + 1,
-                  rowIdx < page.items.length ? page.items[rowIdx] : null,
-                ),
-            ],
+          // 9-row item table (merging Item Description across consecutive UOMs)
+          _buildMergedPdfItemGrid(
+            page.items,
+            borderSide: borderSide,
+            lightBorder: lightBorder,
           ),
           pw.SizedBox(height: 10),
 
@@ -294,6 +265,183 @@ class DailyInvoicePdfService {
     );
   }
 
+  static pw.Widget _buildMergedPdfItemGrid(
+    List<InvoiceLineItem> pageItems, {
+    required pw.BorderSide borderSide,
+    required pw.BorderSide lightBorder,
+  }) {
+    final groups = InvoicePaginator.buildMergedRowGroups(pageItems);
+    const double baseRowHeight = 22.0;
+
+    return pw.Container(
+      decoration: pw.BoxDecoration(
+        border: pw.Border(
+          top: borderSide,
+          bottom: borderSide,
+          left: borderSide,
+          right: borderSide,
+        ),
+      ),
+      child: pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [
+          // Header row
+          pw.Container(
+            decoration: pw.BoxDecoration(
+              color: PdfColors.grey200,
+              border: pw.Border(bottom: lightBorder),
+            ),
+            child: pw.Row(
+              crossAxisAlignment: pw.CrossAxisAlignment.center,
+              children: [
+                pw.Container(
+                  width: 28,
+                  decoration: pw.BoxDecoration(border: pw.Border(right: lightBorder)),
+                  child: _tableHeaderCell('No.', align: pw.TextAlign.center),
+                ),
+                pw.Expanded(
+                  flex: 45,
+                  child: pw.Container(
+                    decoration: pw.BoxDecoration(border: pw.Border(right: lightBorder)),
+                    child: _tableHeaderCell('Item Description'),
+                  ),
+                ),
+                pw.Expanded(
+                  flex: 13,
+                  child: pw.Container(
+                    decoration: pw.BoxDecoration(border: pw.Border(right: lightBorder)),
+                    child: _tableHeaderCell('QTY', align: pw.TextAlign.center),
+                  ),
+                ),
+                pw.Expanded(
+                  flex: 13,
+                  child: pw.Container(
+                    decoration: pw.BoxDecoration(border: pw.Border(right: lightBorder)),
+                    child: _tableHeaderCell('U-Price', align: pw.TextAlign.right),
+                  ),
+                ),
+                pw.Expanded(
+                  flex: 15,
+                  child: _tableHeaderCell('Amount', align: pw.TextAlign.right),
+                ),
+              ],
+            ),
+          ),
+          // Body groups spanning 9 physical lines
+          for (var gi = 0; gi < groups.length; gi++)
+            _buildMergedPdfGroupRow(
+              group: groups[gi],
+              lightBorder: lightBorder,
+              isLastGroup: gi == groups.length - 1,
+              subRowHeight: baseRowHeight,
+            ),
+        ],
+      ),
+    );
+  }
+
+  static pw.Widget _buildMergedPdfGroupRow({
+    required MergedInvoiceRowGroup group,
+    required pw.BorderSide lightBorder,
+    required bool isLastGroup,
+    required double subRowHeight,
+  }) {
+    final count = group.rowCount;
+    final primary = group.primaryItem;
+    final groupHeight = subRowHeight * count;
+
+    pw.Widget buildSubColumn({
+      required pw.Widget Function(int si, InvoiceLineItem? item) builder,
+      bool rightBorder = true,
+    }) {
+      return pw.Container(
+        height: groupHeight,
+        decoration: rightBorder
+            ? pw.BoxDecoration(border: pw.Border(right: lightBorder))
+            : null,
+        child: pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+          children: [
+            for (var si = 0; si < count; si++)
+              pw.Container(
+                height: subRowHeight,
+                alignment: pw.Alignment.center,
+                decoration: si < count - 1
+                    ? pw.BoxDecoration(border: pw.Border(bottom: lightBorder))
+                    : null,
+                child: pw.SizedBox(
+                  width: double.infinity,
+                  child: builder(
+                    si,
+                    si < group.items.length ? group.items[si] : null,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return pw.Container(
+      height: groupHeight,
+      decoration: isLastGroup
+          ? null
+          : pw.BoxDecoration(border: pw.Border(bottom: lightBorder)),
+      child: pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [
+          pw.SizedBox(
+            width: 28,
+            child: buildSubColumn(
+              builder: (si, item) => _tableCell(
+                '${group.startRowNo + si}',
+                align: pw.TextAlign.center,
+              ),
+            ),
+          ),
+          pw.Expanded(
+            flex: 45,
+            child: pw.Container(
+              height: groupHeight,
+              alignment: pw.Alignment.centerLeft,
+              decoration: pw.BoxDecoration(border: pw.Border(right: lightBorder)),
+              child: _tableCell(primary?.formattedDescription ?? ''),
+            ),
+          ),
+          pw.Expanded(
+            flex: 13,
+            child: buildSubColumn(
+              builder: (_, item) => _tableCell(
+                item?.formattedQty ?? '',
+                align: pw.TextAlign.center,
+              ),
+            ),
+          ),
+          pw.Expanded(
+            flex: 13,
+            child: buildSubColumn(
+              builder: (_, item) => _tableCell(
+                item == null ? '' : _moneyFormat.format(item.unitPrice),
+                align: pw.TextAlign.right,
+              ),
+            ),
+          ),
+          pw.Expanded(
+            flex: 15,
+            child: buildSubColumn(
+              rightBorder: false,
+              builder: (_, item) => _tableCell(
+                item == null ? '' : _moneyFormat.format(item.totalAmount),
+                align: pw.TextAlign.right,
+                bold: true,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   static pw.Widget _pdfLabeledUnderline(String label, String value) {
     return pw.Row(
       crossAxisAlignment: pw.CrossAxisAlignment.end,
@@ -334,34 +482,20 @@ class DailyInvoicePdfService {
     );
   }
 
-  static pw.TableRow _buildDataRow(int rowNo, InvoiceLineItem? item) {
-    return pw.TableRow(
-      children: [
-        _tableCell('$rowNo', align: pw.TextAlign.center),
-        _tableCell(item?.formattedDescription ?? ''),
-        _tableCell(item?.formattedQty ?? '', align: pw.TextAlign.center),
-        _tableCell(
-          item == null ? '' : _moneyFormat.format(item.unitPrice),
-          align: pw.TextAlign.right,
-        ),
-        _tableCell(
-          item == null ? '' : _moneyFormat.format(item.totalAmount),
-          align: pw.TextAlign.right,
-        ),
-      ],
-    );
-  }
-
   static pw.Widget _tableCell(
     String text, {
     pw.TextAlign align = pw.TextAlign.left,
+    bool bold = false,
   }) {
     return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 7),
+      padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 4),
       child: pw.Text(
         text.isEmpty ? ' ' : _sanitizePdfText(text),
         textAlign: align,
-        style: const pw.TextStyle(fontSize: 9),
+        style: pw.TextStyle(
+          fontSize: 9,
+          fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
+        ),
       ),
     );
   }

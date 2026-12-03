@@ -141,9 +141,7 @@ service cloud.firestore {
         request.resource.data.supervisorId == resource.data.supervisorId &&
         request.resource.data.date == resource.data.date;
       let affected = request.resource.data.diff(resource.data).affectedKeys();
-      let validTransactions = request.resource.data.transactions is list &&
-        (!('transactions' in resource.data) ||
-          request.resource.data.transactions.size() == resource.data.transactions.size());
+      let validTransactions = request.resource.data.transactions is list;
       return unchangedCore && affected.hasOnly(['transactions']) && validTransactions;
     }
 
@@ -224,6 +222,12 @@ service cloud.firestore {
     match /routes/{routeId} {
       allow create: if isActiveUser() && (
         isSuperuserOrManager() ||
+        (isEncoderOf(request.resource.data.salesmanId) &&
+          request.resource.data.date is string &&
+          request.resource.data.hasFirstCall == false &&
+          request.resource.data.hasLastCall == false &&
+          request.resource.data.firstRetakeApproved == false &&
+          request.resource.data.lastRetakeApproved == false) ||
         (request.resource.data.salesmanId == request.auth.uid &&
           request.resource.data.date is string &&
           request.resource.data.firstRetakeApproved == false &&

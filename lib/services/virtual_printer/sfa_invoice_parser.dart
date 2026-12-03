@@ -117,6 +117,8 @@ class SfaInvoiceParser {
     final rawItems = <InvoiceLineItem>[];
     String? pendingCode;
     final pendingDescParts = <String>[];
+    String? lastCompletedCode;
+    String lastCompletedDesc = '';
 
     void flushPendingDescriptionLine(String text) {
       if (pendingCode == null) return;
@@ -163,14 +165,28 @@ class SfaInvoiceParser {
         inTableSection = true;
         final cols = trimmed.substring(pdfRowPrefix.length).split('\t');
         if (cols.length >= 6) {
-          final code = cols[0].trim();
-          final desc = cols[1].trim().replaceAll(RegExp(r'\s+'), ' ');
+          var code = cols[0].trim();
+          var desc = cols[1].trim().replaceAll(RegExp(r'\s+'), ' ');
           final qty = _parseDouble(cols[2]) ?? 0.0;
           final uom = normalizeUom(cols[3]);
           final unitPrice = _parseDouble(cols[4]) ?? 0.0;
           final totalAmount = _parseDouble(cols[5]) ?? 0.0;
 
-          if (code.isNotEmpty || desc.isNotEmpty) {
+          // Defensive fallback: if a sub-UOM line arrived without a code,
+          // inherit the preceding item's code (and description if empty) so
+          // multi-UOM rows are never dropped or left unresolvable.
+          if (code.isEmpty && rawItems.isNotEmpty && (qty > 0 || totalAmount > 0)) {
+            final prevUomRank = InvoicePaginator.uomSortOrder(rawItems.last.uom);
+            final currUomRank = InvoicePaginator.uomSortOrder(uom);
+            if (desc.isEmpty || currUomRank > prevUomRank) {
+              code = rawItems.last.code;
+              if (desc.isEmpty) {
+                desc = rawItems.last.description;
+              }
+            }
+          }
+
+          if (code.isNotEmpty || desc.isNotEmpty || qty > 0 || totalAmount > 0) {
             rawItems.add(
               InvoiceLineItem(
                 sequence: rawItems.length + 1,
@@ -262,9 +278,13 @@ class SfaInvoiceParser {
           continue;
         }
 
-        // Handle wrapped address lines (before Invoice Code)
+        // Handle wrapped address or customer name lines
         if (activeHeaderKey == 'address') {
           address = address.isEmpty ? trimmed : '$address $trimmed';
+          continue;
+        }
+        if (activeHeaderKey == 'customer name') {
+          customerName = customerName.isEmpty ? trimmed : '$customerName $trimmed';
           continue;
         }
 
@@ -278,18 +298,25 @@ class SfaInvoiceParser {
 
       // 1. Standalone indented/bottom metrics line (thermal receipt 2nd line OR PDF OCR bottom line)
       final standaloneMatch = _standaloneMetricsPattern.firstMatch(line);
-      if (standaloneMatch != null && pendingCode != null) {
+      if (standaloneMatch != null &&
+          (pendingCode != null || lastCompletedCode != null)) {
         final qty = _parseDouble(standaloneMatch.group(1)) ?? 0.0;
         final uom = normalizeUom(standaloneMatch.group(2)!);
         final unitPrice = _parseDouble(standaloneMatch.group(3)) ?? 0.0;
         final totalAmount = _parseDouble(standaloneMatch.group(4)) ?? 0.0;
-        final description = pendingDescParts.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+        final itemCode = pendingCode ?? lastCompletedCode!;
+        final description = pendingCode != null
+            ? pendingDescParts
+                .join(' ')
+                .replaceAll(RegExp(r'\s+'), ' ')
+                .trim()
+            : lastCompletedDesc;
 
         rawItems.add(
           InvoiceLineItem(
             sequence: rawItems.length + 1,
             pageNo: 1,
-            code: pendingCode,
+            code: itemCode,
             description: description,
             qty: qty,
             uom: uom,
@@ -297,6 +324,8 @@ class SfaInvoiceParser {
             totalAmount: totalAmount,
           ),
         );
+        lastCompletedCode = itemCode;
+        lastCompletedDesc = description;
         pendingCode = null;
         pendingDescParts.clear();
         continue;
@@ -308,18 +337,22 @@ class SfaInvoiceParser {
         final prefix = trimmed.substring(0, trailingMatch.start).trim();
         final codeDescMatch = _thermalCodeDescPattern.firstMatch(prefix);
         if (codeDescMatch != null) {
+          final parsedCode = codeDescMatch.group(1)!.trim();
+          final parsedDesc = codeDescMatch.group(2)!.trim();
           rawItems.add(
             InvoiceLineItem(
               sequence: rawItems.length + 1,
               pageNo: 1,
-              code: codeDescMatch.group(1)!.trim(),
-              description: codeDescMatch.group(2)!.trim(),
+              code: parsedCode,
+              description: parsedDesc,
               qty: _parseDouble(trailingMatch.group(1)) ?? 0.0,
               uom: normalizeUom(trailingMatch.group(2)!),
               unitPrice: _parseDouble(trailingMatch.group(3)) ?? 0.0,
               totalAmount: _parseDouble(trailingMatch.group(4)) ?? 0.0,
             ),
           );
+          lastCompletedCode = parsedCode;
+          lastCompletedDesc = parsedDesc;
           continue;
         }
       }
@@ -343,6 +376,8 @@ class SfaInvoiceParser {
               totalAmount: _parseDouble(trailingMatch.group(4)) ?? 0.0,
             ),
           );
+          lastCompletedCode = pendingCode;
+          lastCompletedDesc = description;
           pendingCode = null;
           pendingDescParts.clear();
           continue;

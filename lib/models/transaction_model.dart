@@ -175,6 +175,11 @@ class RouteTransaction {
   final bool siConflict;
   final int siRevision;
 
+  // Manual transaction metadata (encoded by Encoder/Superuser on Web)
+  final bool isManual;
+  final String? createdBy;
+  final String? createdByName;
+
   // Local-only sync metadata
   final TransactionUploadStatus uploadStatus;
   final String? uploadedRouteId;
@@ -209,6 +214,9 @@ class RouteTransaction {
     this.voidedSiEntries = const [],
     this.siConflict = false,
     this.siRevision = 0,
+    this.isManual = false,
+    this.createdBy,
+    this.createdByName,
     this.uploadStatus = TransactionUploadStatus.uploaded,
     this.uploadedRouteId,
     this.needsRemoteUpdate = false,
@@ -288,6 +296,9 @@ class RouteTransaction {
     List<SiVoidEntry>? voidedSiEntries,
     bool? siConflict,
     int? siRevision,
+    bool? isManual,
+    String? createdBy,
+    String? createdByName,
     TransactionUploadStatus? uploadStatus,
     String? uploadedRouteId,
     bool? needsRemoteUpdate,
@@ -321,6 +332,9 @@ class RouteTransaction {
       voidedSiEntries: voidedSiEntries ?? this.voidedSiEntries,
       siConflict: siConflict ?? this.siConflict,
       siRevision: siRevision ?? this.siRevision,
+      isManual: isManual ?? this.isManual,
+      createdBy: createdBy ?? this.createdBy,
+      createdByName: createdByName ?? this.createdByName,
       uploadStatus: uploadStatus ?? this.uploadStatus,
       uploadedRouteId: uploadedRouteId ?? this.uploadedRouteId,
       needsRemoteUpdate: needsRemoteUpdate ?? this.needsRemoteUpdate,
@@ -389,6 +403,9 @@ class RouteTransaction {
       voidedSiEntries: voidedSiEntries,
       siConflict: data['siConflict'] as bool? ?? false,
       siRevision: (data['siRevision'] as num?)?.toInt() ?? 0,
+      isManual: data['isManual'] as bool? ?? false,
+      createdBy: (data['createdBy'] as String?)?.trim(),
+      createdByName: (data['createdByName'] as String?)?.trim(),
       uploadStatus: status,
       uploadedRouteId: data['uploadedRouteId'] as String?,
       needsRemoteUpdate: data['needsRemoteUpdate'] as bool? ?? false,
@@ -427,6 +444,10 @@ class RouteTransaction {
         'voidedSiEntries': voidedSiEntries.map((v) => v.toFirestoreMap()).toList(),
       if (siConflict) 'siConflict': true,
       if (siRevision > 0) 'siRevision': siRevision,
+      if (isManual) 'isManual': true,
+      if (createdBy != null && createdBy!.isNotEmpty) 'createdBy': createdBy,
+      if (createdByName != null && createdByName!.isNotEmpty)
+        'createdByName': createdByName,
     };
   }
 

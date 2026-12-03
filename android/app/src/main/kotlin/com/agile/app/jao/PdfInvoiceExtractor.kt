@@ -129,6 +129,31 @@ object PdfInvoiceExtractor {
         val leftGlyphs: List<Glyph>,
     )
 
+    private data class CodeBlock(
+        val y: Float,
+        val code: String,
+        val anchorIndices: MutableList<Int> = mutableListOf(),
+        val descLines: MutableList<Pair<Float, String>> = mutableListOf(),
+    )
+
+    private data class DescLineFragment(
+        val y: Float,
+        val text: String,
+    )
+
+    private data class LeftSplitLine(
+        val y: Float,
+        val anchorIdx: Int?,
+        val code: String,
+        val desc: String,
+    )
+
+    private data class PrevPageCarryover(
+        val code: String,
+        val desc: String,
+        val minUomRank: Int?,
+    )
+
     private class CoordinateTableStripper : PDFTextStripper() {
         private val glyphsByPage = mutableMapOf<Int, MutableList<Glyph>>()
         private var currentPage = 0
@@ -163,6 +188,7 @@ object PdfInvoiceExtractor {
             val footerLines = mutableListOf<String>()
             val structuredRows = mutableListOf<String>()
             var lastKnownBounds: TableColumnBounds? = null
+            var prevPageCarryover: PrevPageCarryover? = null
 
             val sortedPages = glyphsByPage.keys.sorted()
             for (pageIndex in sortedPages) {
@@ -214,8 +240,11 @@ object PdfInvoiceExtractor {
                     tableStartLineIdx.coerceAtMost(footerStartIdx),
                     footerStartIdx,
                 )
-                val rows = parseBodyRows(bodyLines, bounds)
+                val (rows, nextCarryover) = parseBodyRows(bodyLines, bounds, prevPageCarryover)
                 structuredRows.addAll(rows)
+                if (nextCarryover != null) {
+                    prevPageCarryover = nextCarryover
+                }
             }
 
             if (structuredRows.isEmpty()) {
@@ -322,7 +351,8 @@ object PdfInvoiceExtractor {
         private fun parseBodyRows(
             bodyLines: List<VisualLine>,
             bounds: TableColumnBounds,
-        ): List<String> {
+            prevPageCarryover: PrevPageCarryover?,
+        ): Pair<List<String>, PrevPageCarryover?> {
             val moneyRegex = Regex("""[\d,]+\.\d{2}""")
             val qtyRegex = Regex("""\d+(?:\.\d+)?""")
 
@@ -388,7 +418,7 @@ object PdfInvoiceExtractor {
                 }
             }
 
-            if (rawAnchors.isEmpty()) return emptyList()
+            if (rawAnchors.isEmpty()) return emptyList<String>() to prevPageCarryover
 
             // Pass 2: Compute data-driven Code/Description boundary (codeEndX) from actual body glyphs
             // instead of trusting centered "DESCRIPTION" header coordinates.
@@ -397,21 +427,6 @@ object PdfInvoiceExtractor {
                 rawNonAnchors.forEach { if (it.leftGlyphs.isNotEmpty()) add(it.leftGlyphs) }
             }
             val codeEndX = detectCodeEndX(allLeftGlyphLists, bounds)
-
-            // Split each line's leftGlyphs into Code vs Description using the data-driven codeEndX.
-            val descPartsByAnchor = Array(rawAnchors.size) { mutableListOf<Pair<Float, String>>() }
-            val codeByAnchor = Array(rawAnchors.size) { "" }
-
-            for (idx in rawAnchors.indices) {
-                val anchor = rawAnchors[idx]
-                val (codeStr, descStr) = splitCodeAndDescription(anchor.leftGlyphs, codeEndX)
-                if (codeStr.isNotEmpty()) {
-                    codeByAnchor[idx] = codeStr
-                }
-                if (descStr.isNotEmpty()) {
-                    descPartsByAnchor[idx].add(anchor.y to descStr)
-                }
-            }
 
             // Filter out stray non-anchor header/divider lines that might sit above the first item.
             fun isNoiseLine(codeStr: String, descStr: String): Boolean {
@@ -429,90 +444,205 @@ object PdfInvoiceExtractor {
                     combined.contains("12% TAX)")
             }
 
-            data class NonAnchorFragment(
-                val y: Float,
-                val code: String,
-                val desc: String,
-            )
+            fun uomHierarchyRank(rawUom: String): Int {
+                val cleaned = rawUom.trim().uppercase().replace(Regex("""[\s\-_]+"""), "")
+                return when (cleaned) {
+                    "CS", "CASE", "CASES" -> 3
+                    "SC", "SUBCASE", "SUBCASES" -> 2
+                    "PC", "PCS", "PIECE", "PIECES", "PCE" -> 1
+                    else -> 0
+                }
+            }
 
-            val nonAnchorFragments = mutableListOf<NonAnchorFragment>()
+            // Collect all left-side fragments (from both anchor and non-anchor lines)
+            // so we can identify every Product Code block (1 per product, vertically centered
+            // across 1..3 stacked UOM sub-rows in SFA PDFs).
+            val codeBlocks = mutableListOf<CodeBlock>()
+            val allDescFragments = mutableListOf<DescLineFragment>()
+            val anchorDirectBlock = IntArray(rawAnchors.size) { -1 }
+
+            // Collect code blocks from all lines sorted vertically (top -> bottom)
+            val splitLines = mutableListOf<LeftSplitLine>()
+            for (idx in rawAnchors.indices) {
+                val anchor = rawAnchors[idx]
+                val (codeStr, descStr) = splitCodeAndDescription(anchor.leftGlyphs, codeEndX)
+                splitLines.add(LeftSplitLine(anchor.y, idx, codeStr, descStr))
+            }
             for (nonAnchor in rawNonAnchors) {
                 val (codeStr, descStr) = splitCodeAndDescription(nonAnchor.leftGlyphs, codeEndX)
                 if (isNoiseLine(codeStr, descStr)) continue
                 if (codeStr.isNotEmpty() || descStr.isNotEmpty()) {
-                    nonAnchorFragments.add(NonAnchorFragment(nonAnchor.y, codeStr, descStr))
+                    splitLines.add(LeftSplitLine(nonAnchor.y, null, codeStr, descStr))
+                }
+            }
+            splitLines.sortBy { it.y }
+
+            for (sl in splitLines) {
+                if (sl.code.isNotEmpty() && !isNoiseLine(sl.code, "") && sl.code.any { it.isDigit() }) {
+                    // Merge adjacent fragments of the exact same code within 4pt just in case
+                    val existing = codeBlocks.lastOrNull()
+                    val blockIdx = if (existing != null && abs(existing.y - sl.y) <= 4f) {
+                        codeBlocks.lastIndex
+                    } else {
+                        codeBlocks.add(CodeBlock(y = sl.y, code = sl.code))
+                        codeBlocks.lastIndex
+                    }
+                    if (sl.anchorIdx != null) {
+                        anchorDirectBlock[sl.anchorIdx] = blockIdx
+                    }
+                }
+                if (sl.desc.isNotEmpty() && !isNoiseLine("", sl.desc)) {
+                    allDescFragments.add(DescLineFragment(y = sl.y, text = sl.desc))
                 }
             }
 
-            // Determine row alignment mode accurately:
-            // - Top-aligned: no fragments above first anchor -> every fragment belongs to preceding anchor
-            // - Bottom-aligned: fragments above first anchor AND none below last anchor -> belongs to following anchor
-            // - Vertically-centered: fragments both above first AND below last anchor -> use vertical gap
-            //   clustering + product-code boundary detection instead of naive nearest-anchor distance
-            //   (which previously mixed 3-line item descriptions into the next item).
-            val firstAnchorY = rawAnchors.first().y
-            val lastAnchorY = rawAnchors.last().y
-            val hasFragmentAboveFirst = nonAnchorFragments.any { it.y < firstAnchorY - 3.5f }
-            val hasFragmentBelowLast = nonAnchorFragments.any { it.y > lastAnchorY + 3.5f }
+            if (codeBlocks.isNotEmpty()) {
+                // Pass 3A: Assign every UOM anchor line to its Product Code block (or -2 for
+                // an orphaned multi-UOM continuation row carried over from the previous page).
+                // Multi-UOM products in SFA center the PRODUCT CODE vertically across their
+                // stacked UOM sub-rows (Case -> Subcase -> Piece). We combine direct code hits,
+                // UOM hierarchy monotonicity (higher rank cannot follow lower/equal rank in the
+                // same product), and vertical proximity to block.y.
+                val anchorToBlock = IntArray(rawAnchors.size) { -1 }
 
-            if (!hasFragmentAboveFirst) {
-                // Top-aligned table: each fragment belongs to the immediately preceding anchor,
-                // unless the fragment carries a new product code and precedes the next anchor closely.
-                for (frag in nonAnchorFragments) {
-                    val preceding = rawAnchors.indexOfLast { it.y <= frag.y + 3.5f }
-                    val targetIdx = if (preceding >= 0) preceding else 0
-                    if (frag.desc.isNotEmpty()) {
-                        descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
-                    }
-                    if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
-                        codeByAnchor[targetIdx] = frag.code
-                    }
-                }
-            } else if (!hasFragmentBelowLast) {
-                // Bottom-aligned table: each fragment belongs to the immediately following anchor.
-                for (frag in nonAnchorFragments) {
-                    val following = rawAnchors.indexOfFirst { it.y >= frag.y - 3.5f }
-                    val targetIdx = if (following >= 0) following else rawAnchors.lastIndex
-                    if (frag.desc.isNotEmpty()) {
-                        descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
-                    }
-                    if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
-                        codeByAnchor[targetIdx] = frag.code
-                    }
-                }
-            } else {
-                // Vertically-centered table: group consecutive lines between anchor[i] and anchor[i+1]
-                // by splitting at either (a) a fragment that carries a new product code, or
-                // (b) the largest vertical gap between adjacent lines in that band.
-                for (frag in nonAnchorFragments) {
-                    if (frag.y < firstAnchorY - 3.5f) {
-                        if (frag.desc.isNotEmpty()) descPartsByAnchor[0].add(frag.y to frag.desc)
-                        if (frag.code.isNotEmpty() && codeByAnchor[0].isEmpty()) codeByAnchor[0] = frag.code
-                    } else if (frag.y > lastAnchorY + 3.5f) {
-                        val lastIdx = rawAnchors.lastIndex
-                        if (frag.desc.isNotEmpty()) descPartsByAnchor[lastIdx].add(frag.y to frag.desc)
-                        if (frag.code.isNotEmpty() && codeByAnchor[lastIdx].isEmpty()) codeByAnchor[lastIdx] = frag.code
+                // Seed anchors whose own line explicitly carries the product code
+                for (i in rawAnchors.indices) {
+                    if (anchorDirectBlock[i] >= 0) {
+                        anchorToBlock[i] = anchorDirectBlock[i]
                     }
                 }
 
-                for (i in 0 until rawAnchors.size - 1) {
-                    val upperAnchor = rawAnchors[i]
-                    val lowerAnchor = rawAnchors[i + 1]
-                    val between = nonAnchorFragments
-                        .filter { it.y > upperAnchor.y + 3.5f && it.y < lowerAnchor.y - 3.5f }
-                        .sortedBy { it.y }
-                    if (between.isEmpty()) continue
+                // Helper: find nearest direct-coded anchor's UOM rank for a block
+                fun blockDirectRank(blockIdx: Int): Int? {
+                    for (i in rawAnchors.indices) {
+                        if (anchorDirectBlock[i] == blockIdx) {
+                            val r = uomHierarchyRank(rawAnchors[i].uom)
+                            if (r > 0) return r
+                        }
+                    }
+                    return null
+                }
 
-                    // Check if any fragment between the two anchors explicitly starts with a product code
-                    val explicitCodeSplit = between.indexOfFirst { it.code.isNotEmpty() }
-                    val splitAt: Int = if (explicitCodeSplit >= 0) {
-                        explicitCodeSplit
-                    } else {
-                        // Find the largest vertical gap across [upperAnchor, ...between, lowerAnchor]
+                for (i in rawAnchors.indices) {
+                    if (anchorToBlock[i] >= 0) continue
+                    val anchor = rawAnchors[i]
+                    val rank = uomHierarchyRank(anchor.uom)
+
+                    // Find the immediately preceding and immediately following code blocks in Y
+                    var prevBlock = -1
+                    var nextBlock = -1
+                    for (bi in codeBlocks.indices) {
+                        if (codeBlocks[bi].y <= anchor.y) {
+                            prevBlock = bi
+                        } else if (nextBlock == -1) {
+                            nextBlock = bi
+                        }
+                    }
+
+                    val chosenBlock = when {
+                        prevBlock == -1 -> {
+                            // Check if this top-of-page anchor is an orphaned lower-UOM continuation
+                            // of the last product on the previous PDF page.
+                            val nextIdx = nextBlock.coerceAtLeast(0)
+                            val nextDirectRank = blockDirectRank(nextIdx)
+                            val isCarryoverFromPrevPage = prevPageCarryover != null &&
+                                rank > 0 &&
+                                nextDirectRank != null &&
+                                rank <= nextDirectRank &&
+                                (prevPageCarryover.minUomRank == null || rank < prevPageCarryover.minUomRank)
+                            if (isCarryoverFromPrevPage) -2 else nextIdx
+                        }
+                        nextBlock == -1 -> prevBlock
+                        else -> {
+                            // Check UOM hierarchy constraints against neighboring blocks:
+                            // Within a single product, UOMs strictly descend: CS (3) > SC (2) > PC (1).
+                            val prevAssignedMaxLowest = (0 until i)
+                                .filter { anchorToBlock[it] == prevBlock }
+                                .map { uomHierarchyRank(rawAnchors[it].uom) }
+                                .filter { it > 0 }
+                                .minOrNull()
+                                ?: blockDirectRank(prevBlock)
+
+                            val nextDirectRank = blockDirectRank(nextBlock)
+
+                            val cannotBelongToPrev = rank > 0 &&
+                                prevAssignedMaxLowest != null &&
+                                rank >= prevAssignedMaxLowest
+                            val cannotBelongToNext = rank > 0 &&
+                                nextDirectRank != null &&
+                                rank <= nextDirectRank
+
+                            when {
+                                cannotBelongToPrev && !cannotBelongToNext -> nextBlock
+                                cannotBelongToNext && !cannotBelongToPrev -> prevBlock
+                                else -> {
+                                    val distPrev = abs(anchor.y - codeBlocks[prevBlock].y)
+                                    val distNext = abs(codeBlocks[nextBlock].y - anchor.y)
+                                    if (distPrev <= distNext) prevBlock else nextBlock
+                                }
+                            }
+                        }
+                    }
+
+                    anchorToBlock[i] = chosenBlock
+                }
+
+                // Pass 3B: Assign EVERY wrapped description fragment to exactly one Product Code
+                // block:
+                // 1) Fragments on the same visual line (+/- 3.5pt) as ANY codeBlock[bi] go
+                //    directly to that codeBlock (closest bi if ties).
+                // 2) Fragments strictly above first / strictly below last go to first / last.
+                // 3) Fragments strictly between consecutive codeBlocks[bi] and codeBlocks[bi+1]
+                //    are split at the largest vertical gap.
+                if (codeBlocks.size == 1) {
+                    for (df in allDescFragments) {
+                        codeBlocks[0].descLines.add(df.y to df.text)
+                    }
+                } else {
+                    val assignedFragment = BooleanArray(allDescFragments.size)
+
+                    for (fi in allDescFragments.indices) {
+                        val df = allDescFragments[fi]
+                        // Direct hit on ANY codeBlock's Y line (including middle blocks!)
+                        var directBlock = -1
+                        var bestDirectDist = Float.MAX_VALUE
+                        for (bi in codeBlocks.indices) {
+                            val d = abs(df.y - codeBlocks[bi].y)
+                            if (d <= 3.5f && d < bestDirectDist) {
+                                bestDirectDist = d
+                                directBlock = bi
+                            }
+                        }
+                        if (directBlock >= 0) {
+                            codeBlocks[directBlock].descLines.add(df.y to df.text)
+                            assignedFragment[fi] = true
+                        } else if (df.y < codeBlocks.first().y - 3.5f) {
+                            codeBlocks.first().descLines.add(df.y to df.text)
+                            assignedFragment[fi] = true
+                        } else if (df.y > codeBlocks.last().y + 3.5f) {
+                            codeBlocks.last().descLines.add(df.y to df.text)
+                            assignedFragment[fi] = true
+                        }
+                    }
+
+                    for (bi in 0 until codeBlocks.size - 1) {
+                        val upperY = codeBlocks[bi].y
+                        val lowerY = codeBlocks[bi + 1].y
+                        val between = allDescFragments.indices
+                            .filter { fi ->
+                                !assignedFragment[fi] &&
+                                    allDescFragments[fi].y > upperY &&
+                                    allDescFragments[fi].y < lowerY
+                            }
+                            .sortedBy { allDescFragments[it].y }
+                        if (between.isEmpty()) continue
+
+                        // Use the largest vertical gap in [upperY, ...between, lowerY] to cleanly
+                        // separate multi-line descriptions belonging to block[bi] vs block[bi+1].
                         val ys = buildList {
-                            add(upperAnchor.y)
-                            between.forEach { add(it.y) }
-                            add(lowerAnchor.y)
+                            add(upperY)
+                            between.forEach { add(allDescFragments[it].y) }
+                            add(lowerY)
                         }
                         var maxGap = -1f
                         var bestSplit = 0
@@ -520,38 +650,143 @@ object PdfInvoiceExtractor {
                             val gap = ys[gIdx + 1] - ys[gIdx]
                             if (gap > maxGap) {
                                 maxGap = gap
-                                bestSplit = gIdx // fragments 0..gIdx-1 go to upper, gIdx..end go to lower
+                                bestSplit = gIdx
                             }
                         }
-                        bestSplit
+
+                        for ((idxInBand, fi) in between.withIndex()) {
+                            val targetBlock = if (idxInBand < bestSplit) bi else (bi + 1)
+                            codeBlocks[targetBlock].descLines.add(
+                                allDescFragments[fi].y to allDescFragments[fi].text,
+                            )
+                            assignedFragment[fi] = true
+                        }
                     }
 
-                    for ((idxInBand, frag) in between.withIndex()) {
-                        val targetIdx = if (idxInBand < splitAt) i else (i + 1)
-                        if (frag.desc.isNotEmpty()) {
-                            descPartsByAnchor[targetIdx].add(frag.y to frag.desc)
+                    // Safety net: ensure zero fragments can ever remain unassigned
+                    for (fi in allDescFragments.indices) {
+                        if (assignedFragment[fi]) continue
+                        val df = allDescFragments[fi]
+                        var nearest = 0
+                        var nearestDist = Float.MAX_VALUE
+                        for (bi in codeBlocks.indices) {
+                            val d = abs(df.y - codeBlocks[bi].y)
+                            if (d < nearestDist) {
+                                nearestDist = d
+                                nearest = bi
+                            }
                         }
-                        if (frag.code.isNotEmpty() && codeByAnchor[targetIdx].isEmpty()) {
-                            codeByAnchor[targetIdx] = frag.code
-                        }
+                        codeBlocks[nearest].descLines.add(df.y to df.text)
                     }
+                }
+
+                // Emit one [PDF_TABLE_ROW] per UOM anchor, guaranteed to carry its product's
+                // code and full description so Item Masterdata lookup works for every UOM row.
+                val result = mutableListOf<String>()
+                var lastCode = ""
+                var lastDesc = ""
+                var lastBlockMinRank: Int? = null
+                for (i in rawAnchors.indices) {
+                    val anchor = rawAnchors[i]
+                    val assigned = anchorToBlock[i]
+                    val code: String
+                    val fullDesc: String
+                    if (assigned == -2 && prevPageCarryover != null) {
+                        code = prevPageCarryover.code
+                        fullDesc = prevPageCarryover.desc
+                    } else {
+                        val block = codeBlocks[assigned.coerceIn(0, codeBlocks.lastIndex)]
+                        fullDesc = block.descLines
+                            .sortedBy { it.first }
+                            .joinToString(" ") { it.second }
+                            .replace(Regex("""\s+"""), " ")
+                            .trim()
+                        code = block.code.trim()
+                    }
+                    result.add(
+                        "[PDF_TABLE_ROW]\t$code\t$fullDesc\t${anchor.qty}\t${anchor.uom}\t${anchor.price}\t${anchor.total}",
+                    )
+                    val r = uomHierarchyRank(anchor.uom)
+                    if (code != lastCode) {
+                        lastCode = code
+                        lastDesc = fullDesc
+                        lastBlockMinRank = if (r > 0) r else null
+                    } else if (r > 0) {
+                        lastBlockMinRank = if (lastBlockMinRank == null) r else minOf(lastBlockMinRank, r)
+                    }
+                }
+                val carryover = if (lastCode.isNotEmpty()) {
+                    PrevPageCarryover(code = lastCode, desc = lastDesc, minUomRank = lastBlockMinRank)
+                } else {
+                    prevPageCarryover
+                }
+                return result to carryover
+            }
+
+            // Fallback (when no left-column product codes exist at all on the page):
+            // attach non-anchor fragments to nearest UOM anchor, inheriting previous page carryover if any.
+            val descPartsByAnchor = Array(rawAnchors.size) { mutableListOf<Pair<Float, String>>() }
+            val codeByAnchor = Array(rawAnchors.size) { "" }
+
+            for (idx in rawAnchors.indices) {
+                val anchor = rawAnchors[idx]
+                val (codeStr, descStr) = splitCodeAndDescription(anchor.leftGlyphs, codeEndX)
+                if (codeStr.isNotEmpty() && codeStr.any { it.isDigit() }) codeByAnchor[idx] = codeStr
+                if (descStr.isNotEmpty()) descPartsByAnchor[idx].add(anchor.y to descStr)
+            }
+            for (nonAnchor in rawNonAnchors) {
+                val (codeStr, descStr) = splitCodeAndDescription(nonAnchor.leftGlyphs, codeEndX)
+                if (isNoiseLine(codeStr, descStr)) continue
+                if (descStr.isEmpty() && codeStr.isEmpty()) continue
+                var bestIdx = 0
+                var bestDist = Float.MAX_VALUE
+                for (i in rawAnchors.indices) {
+                    val d = abs(rawAnchors[i].y - nonAnchor.y)
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestIdx = i
+                    }
+                }
+                if (descStr.isNotEmpty()) descPartsByAnchor[bestIdx].add(nonAnchor.y to descStr)
+                if (codeStr.isNotEmpty() && codeStr.any { it.isDigit() } && codeByAnchor[bestIdx].isEmpty()) {
+                    codeByAnchor[bestIdx] = codeStr
                 }
             }
 
             val result = mutableListOf<String>()
+            var lastCode = prevPageCarryover?.code ?: ""
+            var lastDesc = prevPageCarryover?.desc ?: ""
+            var lastMinRank = prevPageCarryover?.minUomRank
             for (idx in rawAnchors.indices) {
                 val anchor = rawAnchors[idx]
-                val fullDesc = descPartsByAnchor[idx]
+                var fullDesc = descPartsByAnchor[idx]
                     .sortedBy { it.first }
                     .joinToString(" ") { it.second }
                     .replace(Regex("""\s+"""), " ")
                     .trim()
-                val code = codeByAnchor[idx].trim()
+                var code = codeByAnchor[idx].trim()
+                if (code.isEmpty() && lastCode.isNotEmpty()) {
+                    code = lastCode
+                    if (fullDesc.isEmpty()) fullDesc = lastDesc
+                }
                 result.add(
                     "[PDF_TABLE_ROW]\t$code\t$fullDesc\t${anchor.qty}\t${anchor.uom}\t${anchor.price}\t${anchor.total}",
                 )
+                val r = uomHierarchyRank(anchor.uom)
+                if (code.isNotEmpty()) {
+                    lastCode = code
+                    if (fullDesc.isNotEmpty()) lastDesc = fullDesc
+                    if (r > 0) {
+                        lastMinRank = if (lastMinRank == null) r else minOf(lastMinRank, r)
+                    }
+                }
             }
-            return result
+            val carryover = if (lastCode.isNotEmpty()) {
+                PrevPageCarryover(code = lastCode, desc = lastDesc, minUomRank = lastMinRank)
+            } else {
+                prevPageCarryover
+            }
+            return result to carryover
         }
 
         private fun detectCodeEndX(
@@ -576,9 +811,11 @@ object PdfInvoiceExtractor {
             val candidateCodeEnds = mutableListOf<Float>()
             val candidateDescStarts = mutableListOf<Float>()
 
+            val maxAllowedCodeStartX = (bounds.codeHeaderEndX ?: bounds.descHeaderStartX) - 2f
             for (tokens in tokenLines) {
                 val first = tokens.first()
-                val startsNearLeftMargin = first.startX <= minLineStartX + 20f
+                val startsNearLeftMargin = first.startX <= minLineStartX + 20f &&
+                    first.startX <= maxAllowedCodeStartX
                 val looksLikeProductCode = first.text.matches(codePattern) &&
                     first.text.any { it.isDigit() }
 

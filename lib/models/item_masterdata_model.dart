@@ -28,15 +28,79 @@ String? numericFallbackItemCode(String normalizedCode) {
 class ItemMasterEntry {
   final String code;
   final String description;
+  final double? csPrice;
+  final double? scPrice;
+  final double? pcPrice;
 
   const ItemMasterEntry({
     required this.code,
     required this.description,
+    this.csPrice,
+    this.scPrice,
+    this.pcPrice,
   });
 
   String get normalizedCode => normalizeItemMasterCode(code);
 
+  double? priceForUom(String uom) {
+    final cleaned = uom.trim().toUpperCase().replaceAll(RegExp(r'[\s\-_]+'), '');
+    final double? value;
+    switch (cleaned) {
+      case 'CS':
+      case 'CASE':
+      case 'CASES':
+        value = csPrice;
+        break;
+      case 'SC':
+      case 'SUBCASE':
+      case 'SUBCASES':
+        value = scPrice;
+        break;
+      case 'PC':
+      case 'PCS':
+      case 'PIECE':
+      case 'PIECES':
+      case 'PCE':
+        value = pcPrice;
+        break;
+      default:
+        value = null;
+    }
+    return (value != null && value > 0) ? value : null;
+  }
+
+  List<String> get availableUoms => [
+        if (csPrice != null && csPrice! > 0) 'CS',
+        if (scPrice != null && scPrice! > 0) 'SC',
+        if (pcPrice != null && pcPrice! > 0) 'PC',
+      ];
+
+  bool get hasAnyPrice => availableUoms.isNotEmpty;
+
+  static String _formatCompactPrice(double? price) {
+    if (price == null || price <= 0) return '';
+    return price.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  }
+
+  static double? parseOptionalPrice(String? raw) {
+    if (raw == null) return null;
+    var cleaned = raw
+        .trim()
+        .replaceAll('₱', '')
+        .replaceAll(RegExp(r'PHP', caseSensitive: false), '')
+        .replaceAll(',', '')
+        .trim();
+    if (cleaned.isEmpty || cleaned == '-' || cleaned == 'N/A' || cleaned == 'n/a') {
+      return null;
+    }
+    final parsed = double.tryParse(cleaned);
+    if (parsed == null || parsed <= 0 || !parsed.isFinite) return null;
+    return (parsed * 100.0).roundToDouble() / 100.0;
+  }
+
   /// Compact single-string serialization for storing inside a single Firestore array.
+  /// Backward-compatible with 2-column rows (`code\tdescription`) and extends to
+  /// 5-column rows (`code\tdescription\tcs\tsc\tpc`) when any UOM price is present.
   String toCompactRow() {
     final cleanCode = code.trim().replaceAll('\t', ' ').replaceAll('\n', ' ');
     final cleanDesc = description
@@ -44,16 +108,31 @@ class ItemMasterEntry {
         .replaceAll('\t', ' ')
         .replaceAll(RegExp(r'[\r\n]+'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ');
-    return '$cleanCode\t$cleanDesc';
+    if (!hasAnyPrice) {
+      return '$cleanCode\t$cleanDesc';
+    }
+    final cs = _formatCompactPrice(csPrice);
+    final sc = _formatCompactPrice(scPrice);
+    final pc = _formatCompactPrice(pcPrice);
+    return '$cleanCode\t$cleanDesc\t$cs\t$sc\t$pc';
   }
 
   static ItemMasterEntry? fromCompactRow(String raw) {
-    final tabIdx = raw.indexOf('\t');
-    if (tabIdx <= 0) return null;
-    final code = raw.substring(0, tabIdx).trim();
-    final desc = raw.substring(tabIdx + 1).trim();
+    final parts = raw.split('\t');
+    if (parts.length < 2) return null;
+    final code = parts[0].trim();
+    final desc = parts[1].trim();
     if (code.isEmpty || desc.isEmpty) return null;
-    return ItemMasterEntry(code: code, description: desc);
+    final cs = parts.length > 2 ? parseOptionalPrice(parts[2]) : null;
+    final sc = parts.length > 3 ? parseOptionalPrice(parts[3]) : null;
+    final pc = parts.length > 4 ? parseOptionalPrice(parts[4]) : null;
+    return ItemMasterEntry(
+      code: code,
+      description: desc,
+      csPrice: cs,
+      scPrice: sc,
+      pcPrice: pc,
+    );
   }
 }
 
@@ -175,7 +254,15 @@ class ItemMasterdata {
           final code = (raw['code'] as String? ?? '').trim();
           final desc = (raw['description'] as String? ?? '').trim();
           if (code.isNotEmpty && desc.isNotEmpty) {
-            parsedItems.add(ItemMasterEntry(code: code, description: desc));
+            parsedItems.add(
+              ItemMasterEntry(
+                code: code,
+                description: desc,
+                csPrice: (raw['csPrice'] as num?)?.toDouble(),
+                scPrice: (raw['scPrice'] as num?)?.toDouble(),
+                pcPrice: (raw['pcPrice'] as num?)?.toDouble(),
+              ),
+            );
           }
         }
       }
@@ -247,10 +334,25 @@ class ItemMasterdata {
 
     var startIdx = 0;
     var headerSkipped = false;
+    var csColIdx = 2;
+    var scColIdx = 3;
+    var pcColIdx = 4;
+
     final firstRow = rows.first;
     if (firstRow.length >= 2 && _looksLikeHeaderRow(firstRow[0], firstRow[1])) {
       startIdx = 1;
       headerSkipped = true;
+      // Detect CS, SC, PC header columns dynamically if present in any order.
+      for (var c = 2; c < firstRow.length; c++) {
+        final h = firstRow[c].trim().toLowerCase().replaceAll(RegExp(r'[\s\-_]+'), '');
+        if (h == 'cs' || h == 'case' || h == 'cases' || h.startsWith('csprice') || h.startsWith('caseprice')) {
+          csColIdx = c;
+        } else if (h == 'sc' || h == 'subcase' || h == 'subcases' || h.startsWith('scprice') || h.startsWith('subcaseprice')) {
+          scColIdx = c;
+        } else if (h == 'pc' || h == 'pcs' || h == 'piece' || h == 'pieces' || h.startsWith('pcprice') || h.startsWith('pieceprice')) {
+          pcColIdx = c;
+        }
+      }
     }
 
     final deduped = <String, ItemMasterEntry>{};
@@ -279,11 +381,27 @@ class ItemMasterdata {
         continue;
       }
 
+      final csPrice = csColIdx < row.length
+          ? ItemMasterEntry.parseOptionalPrice(row[csColIdx])
+          : null;
+      final scPrice = scColIdx < row.length
+          ? ItemMasterEntry.parseOptionalPrice(row[scColIdx])
+          : null;
+      final pcPrice = pcColIdx < row.length
+          ? ItemMasterEntry.parseOptionalPrice(row[pcColIdx])
+          : null;
+
       final key = normalizeItemMasterCode(code);
       if (deduped.containsKey(key)) {
         duplicates++;
       }
-      deduped[key] = ItemMasterEntry(code: code, description: desc);
+      deduped[key] = ItemMasterEntry(
+        code: code,
+        description: desc,
+        csPrice: csPrice,
+        scPrice: scPrice,
+        pcPrice: pcPrice,
+      );
     }
 
     if (deduped.isEmpty) {
@@ -310,7 +428,8 @@ class ItemMasterdata {
     );
   }
 
-  /// Generates a clean 2-column `.xlsx` template Superusers can fill in and upload.
+  /// Generates a clean 5-column `.xlsx` template (`Item Code`, `Item Description`, `CS`, `SC`, `PC`)
+  /// Superusers can fill in and upload.
   static List<int> buildTemplateWorkbookBytes() {
     final excel = Excel.createExcel();
     final defaultSheet = excel.getDefaultSheet();
@@ -322,10 +441,16 @@ class ItemMasterdata {
     sheet.appendRow([
       TextCellValue('Item Code'),
       TextCellValue('Item Description'),
+      TextCellValue('CS'),
+      TextCellValue('SC'),
+      TextCellValue('PC'),
     ]);
     sheet.appendRow([
       TextCellValue('10001'),
       TextCellValue('SAMPLE PRODUCT DESCRIPTION 100G X 24'),
+      const DoubleCellValue(612.90),
+      const DoubleCellValue(61.29),
+      const DoubleCellValue(6.13),
     ]);
     final encoded = excel.encode();
     if (encoded == null) {

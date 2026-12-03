@@ -829,7 +829,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                                 ),
                                 SizedBox(height: 2),
                                 Text(
-                                  'Upload a 2-column Excel (.xlsx) or CSV file (Item Code, Item Description) for your company. Salesman devices cache this single array locally and sync once per day to ensure accurate invoice item descriptions.',
+                                  'Upload a 5-column Excel (.xlsx) or CSV file (Item Code, Item Description, CS, SC, PC) for your company. Descriptions resolve SFA invoices cleanly and CS/SC/PC prices serve as the read-only price reference for manual transactions.',
                                   style: TextStyle(
                                     fontSize: 12.5,
                                     color: Colors.black54,
@@ -1112,7 +1112,7 @@ class _ItemMasterdataPreviewDialogState
                       dense: true,
                       visualDensity: VisualDensity.compact,
                       leading: SizedBox(
-                        width: 96,
+                        width: 90,
                         child: Text(
                           item.code,
                           maxLines: 1,
@@ -1128,6 +1128,12 @@ class _ItemMasterdataPreviewDialogState
                         item.description,
                         style: const TextStyle(fontSize: 12.5),
                       ),
+                      subtitle: item.hasAnyPrice
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 3),
+                              child: _MasterPriceRow(item: item),
+                            )
+                          : null,
                     );
                   },
                 ),
@@ -1225,7 +1231,7 @@ class _ItemMasterdataViewerDialogState
                           dense: true,
                           visualDensity: VisualDensity.compact,
                           leading: SizedBox(
-                            width: 100,
+                            width: 94,
                             child: Text(
                               item.code,
                               maxLines: 1,
@@ -1241,6 +1247,12 @@ class _ItemMasterdataViewerDialogState
                             item.description,
                             style: const TextStyle(fontSize: 12.5),
                           ),
+                          subtitle: item.hasAnyPrice
+                              ? Padding(
+                                  padding: const EdgeInsets.only(top: 3),
+                                  child: _MasterPriceRow(item: item),
+                                )
+                              : null,
                         );
                       },
                     ),
@@ -1254,6 +1266,45 @@ class _ItemMasterdataViewerDialogState
           child: const Text('Close'),
         ),
       ],
+    );
+  }
+}
+
+class _MasterPriceRow extends StatelessWidget {
+  final ItemMasterEntry item;
+  static final NumberFormat _fmt = NumberFormat('#,##0.00', 'en_US');
+
+  const _MasterPriceRow({required this.item});
+
+  @override
+  Widget build(BuildContext context) {
+    final chips = <Widget>[
+      if (item.csPrice != null && item.csPrice! > 0)
+        _priceTag('CS', _fmt.format(item.csPrice!), Colors.indigo),
+      if (item.scPrice != null && item.scPrice! > 0)
+        _priceTag('SC', _fmt.format(item.scPrice!), Colors.teal),
+      if (item.pcPrice != null && item.pcPrice! > 0)
+        _priceTag('PC', _fmt.format(item.pcPrice!), Colors.deepPurple),
+    ];
+    return Wrap(spacing: 6, runSpacing: 4, children: chips);
+  }
+
+  Widget _priceTag(String uom, String value, MaterialColor color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.shade50,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.shade200),
+      ),
+      child: Text(
+        '$uom: ₱$value',
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: color.shade900,
+        ),
+      ),
     );
   }
 }

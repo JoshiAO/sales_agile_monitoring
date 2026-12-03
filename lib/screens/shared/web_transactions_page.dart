@@ -13,6 +13,7 @@ import 'package:compact_sales_monitoring/widgets/encoder_bulk_si_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_cascade_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_overwrite_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dart';
+import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
 
@@ -973,32 +974,73 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
             color: Colors.teal.shade50.withValues(alpha: 0.45),
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                _SummaryBadge(
-                  label: 'Total Sales',
-                  value: '₱${_moneyFormat.format(totalSales)}',
-                  highlight: true,
+                Expanded(
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      _SummaryBadge(
+                        label: 'Total Sales',
+                        value: '₱${_moneyFormat.format(totalSales)}',
+                        highlight: true,
+                      ),
+                      _SummaryBadge(
+                        label: 'Invoices',
+                        value: '${txs.length}',
+                      ),
+                      _SummaryBadge(
+                        label: 'CS',
+                        value: formatQuantity(totalCs),
+                      ),
+                      _SummaryBadge(
+                        label: 'SC',
+                        value: formatQuantity(totalSc),
+                      ),
+                      _SummaryBadge(
+                        label: 'PC',
+                        value: formatQuantity(totalPc),
+                      ),
+                    ],
+                  ),
                 ),
-                _SummaryBadge(
-                  label: 'Invoices',
-                  value: '${txs.length}',
-                ),
-                _SummaryBadge(
-                  label: 'CS',
-                  value: formatQuantity(totalCs),
-                ),
-                _SummaryBadge(
-                  label: 'SC',
-                  value: formatQuantity(totalSc),
-                ),
-                _SummaryBadge(
-                  label: 'PC',
-                  value: formatQuantity(totalPc),
-                ),
+                if (canManageSiBooklets) ...[
+                  const SizedBox(width: 12),
+                  Tooltip(
+                    message: 'Add Manual Transaction',
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.teal.shade700,
+                        foregroundColor: Colors.white,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: () async {
+                        final saved = await showManualTransactionDialog(
+                          context,
+                          salesman: activeSalesman,
+                          actor: currentUser,
+                          salesmanRoutes: salesmanRoutes,
+                          allSalesmanTransactions: txs,
+                          initialDate: _endDate,
+                          minDate: _startDate,
+                          maxDate: _endDate,
+                        );
+                        if (saved && mounted) {
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add'),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1048,6 +1090,36 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           transaction: tx,
                           moneyFormat: _moneyFormat,
                           timeFormat: _timeFormat,
+                          onEditManual: (canManageSiBooklets && tx.isManual)
+                              ? () async {
+                                  final saved =
+                                      await showManualTransactionDialog(
+                                    context,
+                                    salesman: activeSalesman,
+                                    actor: currentUser,
+                                    salesmanRoutes: salesmanRoutes,
+                                    allSalesmanTransactions: txs,
+                                    initialDate:
+                                        DateTime.tryParse(tx.routeDate) ??
+                                            _endDate,
+                                    minDate: _startDate,
+                                    maxDate: _endDate,
+                                    existingTransaction: tx,
+                                  );
+                                  if (saved && mounted) {
+                                    await _loadData();
+                                  }
+                                }
+                              : null,
+                          onDeleteManual: (canManageSiBooklets && tx.isManual)
+                              ? () => _confirmDeleteManualTransaction(
+                                    salesman: activeSalesman,
+                                    salesmanRoutes: salesmanRoutes,
+                                    transaction: tx,
+                                    companyId: activeSalesman.companyId ??
+                                        currentUser.companyId,
+                                  )
+                              : null,
                           onTap: () => showFullscreenInvoiceLightbox(
                             context,
                             transaction: tx,
@@ -1124,6 +1196,87 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         ),
       ],
     );
+  }
+
+  Future<void> _confirmDeleteManualTransaction({
+    required AppUser salesman,
+    required List<SalesRoute> salesmanRoutes,
+    required RouteTransaction transaction,
+    String? companyId,
+  }) async {
+    String? routeId;
+    for (final r in salesmanRoutes) {
+      if (r.transactions.any(
+        (t) => t.transactionId == transaction.transactionId,
+      )) {
+        routeId = r.routeId;
+        break;
+      }
+    }
+    routeId ??= transaction.uploadedRouteId;
+    if (routeId == null || routeId.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Unable to locate route document for this transaction.'),
+        ),
+      );
+      return;
+    }
+
+    final siNote = transaction.hasAnySiAssigned
+        ? '\n\nAssigned SI (${transaction.formattedSiSeriesSummary}) will be released back to the salesman\'s booklet.'
+        : '';
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Delete Manual Transaction?'),
+        content: Text(
+          'Delete manual transaction for "${transaction.customerName}" '
+          '(${transaction.invoiceCode}, ₱${_moneyFormat.format(transaction.totalAmount)})?$siNote',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    try {
+      await _firestoreService.deleteManualTransactionAtomic(
+        salesman: salesman,
+        routeId: routeId,
+        transaction: transaction,
+        companyId: companyId,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Deleted manual transaction ${transaction.invoiceCode}.',
+          ),
+        ),
+      );
+      await _loadData();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to delete manual transaction: $e')),
+      );
+    }
   }
 
   @override
@@ -1324,6 +1477,8 @@ class _FullWidthTransactionCard extends StatelessWidget {
   final NumberFormat moneyFormat;
   final DateFormat timeFormat;
   final VoidCallback onTap;
+  final VoidCallback? onEditManual;
+  final VoidCallback? onDeleteManual;
 
   const _FullWidthTransactionCard({
     required this.index,
@@ -1331,6 +1486,8 @@ class _FullWidthTransactionCard extends StatelessWidget {
     required this.moneyFormat,
     required this.timeFormat,
     required this.onTap,
+    this.onEditManual,
+    this.onDeleteManual,
   });
 
   @override
@@ -1418,6 +1575,28 @@ class _FullWidthTransactionCard extends StatelessWidget {
                             color: Colors.grey.shade800,
                           ),
                         ),
+                        if (transaction.isManual)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.deepPurple.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: Colors.deepPurple.shade200,
+                              ),
+                            ),
+                            child: Text(
+                              'Manual',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.deepPurple.shade800,
+                              ),
+                            ),
+                          ),
                         if (transaction.formattedSiSeriesSummary.isNotEmpty)
                           Container(
                             padding: const EdgeInsets.symmetric(
@@ -1518,6 +1697,28 @@ class _FullWidthTransactionCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
+              if (onEditManual != null)
+                IconButton(
+                  tooltip: 'Edit Manual Transaction',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.edit_outlined,
+                    size: 19,
+                    color: Colors.indigo.shade700,
+                  ),
+                  onPressed: onEditManual,
+                ),
+              if (onDeleteManual != null)
+                IconButton(
+                  tooltip: 'Delete Manual Transaction',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.delete_outline,
+                    size: 19,
+                    color: Colors.red.shade700,
+                  ),
+                  onPressed: onDeleteManual,
+                ),
               Icon(Icons.receipt_outlined, color: Colors.teal.shade700),
             ],
           ),
