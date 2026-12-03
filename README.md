@@ -6,11 +6,11 @@ Sales Agile Monitoring is a multi-role Flutter + Firebase app for field sales op
 
 The app supports five roles across Android and Web:
 
-- **Salesman (Android)** — capture first and last calls with biometric selfie guidance, intercept/import SFA PDF invoices, track daily transactions with automatic Sales Invoice (SI) booklet series numbering and live page voiding, and submit daily Agile actuals.
+- **Salesman (Android)** — capture first and last calls with biometric selfie guidance, view Today's Target (Productive Calls & STT), intercept/import SFA PDF invoices with multi-UOM Item Masterdata lookup and active-call SI protection, track daily transactions with automatic Sales Invoice (SI) booklet series numbering and live page voiding, and submit daily Agile actuals.
 - **Supervisor (Web)** — monitor assigned salesmen, review routes on the map, inspect weekly calls grids, review transactions, set daily Agile targets, and compare targets vs actuals.
 - **Manager (Web)** — oversee company-wide teams, routes, transactions, and Agile summaries.
-- **Encoder (Web)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets per salesman, review assigned salesmen's transactions and itemized invoices, manage void/un-void cascades, and export Excel reports with SI series tracking.
-- **Superuser (Web)** — view all teams, manage users (including profile photos, classifications, assignments, and SI booklets), review global route activity, inspect Agile summaries, manage database/app versions, and archive route data.
+- **Encoder (Web)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets (including release/retrieval sub-ranges), review assigned salesmen's transactions and itemized invoices, manually encode transactions for unapproved/new customer accounts, perform Bulk Edit SI re-sequencing, SI overwrites, and void/un-void cascades, and export Excel reports with SI series tracking.
+- **Superuser (Web)** — view all teams, manage users (including profile photos, classifications, assignments, and SI booklets), encode manual transactions, upload 5-column Item Masterdata (`CS`, `SC`, `PC` pricing), review global route activity, inspect Agile summaries, manage database/app versions, and archive route data.
 
 Company-aware behavior is enforced across startup branding and user management:
 
@@ -24,10 +24,15 @@ Company-aware behavior is enforced across startup branding and user management:
 ### Salesman
 
 - Email/password authentication with Android-only role enforcement.
-- **Modern Field Dashboard (Calls tab)** for first-call and last-call capture, route progress, and salesman classification badges (`Booking`, `Van Ex-Truck`).
+- **Modern Field Dashboard (Calls tab)** for first-call and last-call capture, route progress, salesman classification badges (`Booking`, `Van Ex-Truck`), and **Today's Target** card showing daily Productive Calls & STT targets (with live actual vs target progress for Van Ex-Truck salesmen).
 - **Biometric Selfie Capture UI** with circular face alignment ring, sweeping auto-capture countdown arc, Screen Fill Light, and bottom shutter controls.
 - GPS-tagged photo capture with overlay details and QR map link.
-- **Transactions tab** with Android SFA PDF Invoice Interceptor, manual PDF import, itemized invoice parsing, automatic **Sales Invoice (SI) Booklet Series** numbering (offline-capable across multiple booklets from smallest to highest), live **Void Page** shifting, Daily PDF generation with `SI No.` headers, and Firestore/Storage sync.
+- **Transactions tab** with:
+  - Android SFA PDF Invoice Interceptor (`PdfInvoiceExtractor`) supporting multi-UOM products (`Case` / `Subcase` / `Piece`), wrapped descriptions, cross-page multi-UOM carryover, and company **Item Masterdata** description lookup (locally cached, max 1 read/day).
+  - **Active-Call Guard**: prevents SI number consumption when no active call exists and prompts the salesman to make a First Call first.
+  - **Manual PDF Import (Preview-Only Mode)** for safely inspecting SFA PDFs without consuming SI numbers.
+  - Automatic **Sales Invoice (SI) Booklet Series** numbering (offline-capable across multiple booklets from smallest to highest) and live **Void Page** shifting.
+  - Strictly **9-row BIR Sales Invoice layout** with vertically merged `Item Description` across consecutive UOM lines of the same product in both the in-app viewer and generated Daily PDFs.
 - Firebase Storage upload plus Firestore route persistence.
 - Checkpoint capture during the workday.
 - Retake request and approval flow for call images.
@@ -60,9 +65,11 @@ Company-aware behavior is enforced across startup branding and user management:
 
 - **Manager** — company-scoped dashboard for reviewing team summaries, maps, transactions, and Agile performance.
 - **Encoder** — dedicated Web Encoder Portal displaying assigned salesmen's transactions and itemized SFA invoices, plus:
-  - **SI Booklet Management**: Manually configure one or more Sales Invoice booklets (first page to last page, preserving leading zeros) per assigned salesman with atomic company-wide overlap prevention.
-  - **SI Preview & Void / Un-Void Cascades**: Inspect `SI No.` on every invoice page, mark voided pages or un-void mistakes with a Before → After chronological cascade diff preview.
-  - **Excel Export with SI Series**: Exports `SI Series` (e.g., `1223456-461` or `123456-458,123460-461`) and `Voided SI` in `Transactions Summary`, plus per-page `SI Series` in `Itemized Details`.
+  - **Manual Transactions (`+ Add`)**: Manually encode transactions for new/unapproved customer accounts with custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping (`CS → SC → PC`), manual SI booklet picker, and Edit/Delete (releasing assigned SI numbers atomically).
+  - **SI Booklet Management & Custody Sub-Ranges**: Configure one or more Sales Invoice booklets (first page to last page, preserving leading zeros) per assigned salesman with atomic company-wide overlap prevention, plus **Release / Retrieve / Re-Release** custody cycle tracking and **3-sheet SI Booklet Excel Export** (`Sub-Ranges`, `Booklet Summary`, `Voided SIs`).
+  - **Bulk Edit SI & SI Overwrites**: Re-sequence transactions oldest-to-newest across booklets with per-transaction voids, or remove/manually adjust SI numbers on individual transactions without cascading.
+  - **SI Preview & Void / Un-Void Cascades**: Inspect `SI No.` on every 9-row merged invoice page, mark voided pages or un-void mistakes with a Before → After chronological cascade diff preview.
+  - **Excel Export with SI Series**: Exports `SI Series` (e.g., `1223456-461` or `123456-458,123460-461`) and `Voided SI` in `Transactions Summary`, plus per-page `SI Series` in `Itemized Details` (kept unmerged per UOM line).
 
 ### Superuser
 
@@ -79,7 +86,8 @@ Company-aware behavior is enforced across startup branding and user management:
   - deleting accounts
   - updating authentication credentials via Cloud Functions
   - automatic `company_ID` inheritance for newly created users
-- **Database & App Version** management tools for data administration and force-update control.
+- **Database & App Version** management tools for data administration, force-update control, and **5-column Item Masterdata** (`Item Code`, `Item Description`, `CS`, `SC`, `PC`) Excel/CSV upload, downloadable `.xlsx` template, and live preview/viewer.
+- **Manual Transactions**: Full create, edit, and delete support for manual customer transactions alongside Encoders.
 - **Announcements tab** — full announcement management across all teams.
 - **Feeds tab** — global timeline with two-way heart toggle.
 
@@ -244,8 +252,9 @@ storage.rules
 | Collection | Description |
 |---|---|
 | `users` | User profiles, roles, and supervisor assignments |
-| `routes` | Daily route documents with call images, checkpoints, and captured transactions (including `pageSiNumbers` & `voidedSiEntries`) |
-| `si_booklets` | Per-salesman consolidated SI booklet series state (`si_booklets/{salesmanId}`), pointers, and recent void logs |
+| `routes` | Daily route documents with call images, checkpoints, and captured/manual transactions (including `pageSiNumbers`, `voidedSiEntries`, and lightweight `hasFirstCall: false` docs for manual transactions) |
+| `item_masterdata` | Consolidated per-company Item Masterdata (`item_masterdata/{companyId}`) storing `code`, `description`, and `CS`/`SC`/`PC` prices in a single compact document (1 Firestore read/day on mobile) |
+| `si_booklets` | Per-salesman consolidated SI booklet series state (`si_booklets/{salesmanId}`), pointers, custody sub-ranges, released gaps, and recent void logs |
 | `si_booklet_registry` | Lightweight per-company booklet range index (`si_booklet_registry/{companyId}`) for atomic overlap checks |
 | `agile_targets` | Daily supervisor-entered targets per salesman |
 | `agile_submissions` | Daily salesman-entered actuals and submission status |
@@ -256,6 +265,8 @@ storage.rules
 ## Security Model
 
 - Authenticated users can read only the data relevant to their role.
+- Transactions and routes are accessible to Superusers/Admins, Managers, Supervisors, and Encoders according to company and assignment scope.
+- Encoders can create lightweight transaction-only route documents (`hasFirstCall: false, hasLastCall: false`) and update `transactions` for their assigned salesmen without altering call check-in records.
 - Supervisors can manage targets for their own team.
 - Salesmen can submit only their own Agile actuals.
 - Superusers have full access for administration and archive workflows.
@@ -356,6 +367,33 @@ flutter build apk
 ```
 
 ## Changelog
+
+### v3.1.1 — December 3, 2026
+
+- **Multi-UOM SFA PDF Parsing Fix**:
+  - Refactored `PdfInvoiceExtractor.kt` to anchor on left-column `PRODUCT CODE` blocks + UOM hierarchy (`Case > Subcase > Piece`), ensuring multi-UOM items are never dropped or misaligned and every UOM sub-row carries its exact product code for Item Masterdata lookup.
+  - Fixed middle-row wrapped description handling, added cross-page multi-UOM carryover across SFA PDF page breaks, tightened code-column boundary detection, added wrapped `Customer Name` parsing, and added cold-start `company_ID` fallback in `ItemMasterdataService`.
+- **Merged 9-Row BIR Invoice Layout**:
+  - Updated `InvoicePaginator`, `SalesInvoiceViewer`, and `DailyInvoicePdfService` to visually merge ONLY the `Item Description` cell across consecutive UOM lines of the same product while strictly retaining 9 physical lines per page (`No.` 1–9, separate `QTY`, `U-Price`, `Amount`).
+  - Splits cleanly across page boundaries (re-displaying the item description on Page 2) while keeping Excel `Itemized Details` exports unmerged per UOM line.
+- **5-Column Item Masterdata Pricing (`CS`, `SC`, `PC`)**:
+  - Extended Item Masterdata Excel/CSV import, downloadable `.xlsx` template, compact single-document storage, and Database Management dialogs to support `CS`, `SC`, and `PC` unit prices (backward-compatible with 2-column files).
+- **Manual Transactions (Superuser & Encoder)**:
+  - Added `+ Add` button in the Transactions counter header to manually encode transactions for unapproved or new customer accounts (custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping `CS → SC → PC`, manual SI booklet picker, and Edit/Delete with atomic SI release).
+  - Updated `firestore.rules` to allow Encoders to create lightweight transaction-only route docs (`hasFirstCall: false, hasLastCall: false`) and edit/delete manual transactions safely.
+
+### v3.0.1 — December 2, 2026
+
+- **Today's Target Display for Salesmen**: Added `SalesmanDailyTargetCard` on the salesman dashboard showing daily Productive Calls & STT targets (plus live actual vs target progress for Van Ex-Truck salesmen).
+- **Item Masterdata Lookup**: Added company-scoped `item_masterdata/{companyId}` upload/template in Database Management and daily-cached description lookup during SFA invoice parsing.
+- **SI Booklet Overwrite, Bulk Edit & Custody Tracking**:
+  - Added **Bulk Edit SI** modal for oldest-to-newest re-sequencing across booklets with per-transaction voids.
+  - Added **Remove SI** and **Manual Adjust SI** overwrite controls without cascading.
+  - Added booklet **Release / Retrieval / Re-Release** sub-range tracking and **3-sheet SI Booklet Excel Export**.
+- **Active-Call Guard & Preview-Only PDF Import**:
+  - Blocked SI number consumption when no active call exists and added a clear prompt to make a First Call first.
+  - Added Preview-Only mode for manual PDF imports.
+- **Firestore Rules Fixes**: Fixed `routes` collection `whereIn` list query permissions for Encoders and Supervisors.
 
 ### v3.0.0 — November 25, 2026
 
