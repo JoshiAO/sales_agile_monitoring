@@ -65,7 +65,9 @@ Company-aware behavior is enforced across startup branding and user management:
 
 - **Manager** — company-scoped dashboard for reviewing team summaries, maps, transactions, and Agile performance.
 - **Encoder** — dedicated Web Encoder Portal displaying assigned salesmen's transactions and itemized SFA invoices, plus:
-  - **Manual Transactions (`+ Add`)**: Manually encode transactions for new/unapproved customer accounts with custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping (`CS → SC → PC`), manual SI booklet picker, and Edit/Delete (releasing assigned SI numbers atomically).
+  - **Manual Transactions (`+ Add`) & Excel Transaction Import (`Import Excel`)**:
+    - Manually encode transactions for new/unapproved customer accounts with custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping (`CS → SC → PC`), manual SI booklet picker, and Edit/Delete (releasing assigned SI numbers atomically).
+    - Bulk import raw SFA support ticket transactions per salesman via Excel/CSV with a downloadable 2-sheet `.xlsx` template (including sample multi-UOM rows and column guide), smart Item Masterdata description & `CS`/`SC`/`PC` price auto-fill, automatic duplicate Invoice Code skipping, optional `SI No.` booklet validation, pre-import preview, and `Imported` badge with Edit/Delete support.
   - **SI Booklet Management & Custody Sub-Ranges**: Configure one or more Sales Invoice booklets (first page to last page, preserving leading zeros) per assigned salesman with atomic company-wide overlap prevention, plus **Release / Retrieve / Re-Release** custody cycle tracking and **3-sheet SI Booklet Excel Export** (`Sub-Ranges`, `Booklet Summary`, `Voided SIs`).
   - **Bulk Edit SI & SI Overwrites**: Re-sequence transactions oldest-to-newest across booklets with per-transaction voids, or remove/manually adjust SI numbers on individual transactions without cascading.
   - **SI Preview & Void / Un-Void Cascades**: Inspect `SI No.` on every 9-row merged invoice page, mark voided pages or un-void mistakes with a Before → After chronological cascade diff preview.
@@ -87,7 +89,7 @@ Company-aware behavior is enforced across startup branding and user management:
   - updating authentication credentials via Cloud Functions
   - automatic `company_ID` inheritance for newly created users
 - **Database & App Version** management tools for data administration, force-update control, and **5-column Item Masterdata** (`Item Code`, `Item Description`, `CS`, `SC`, `PC`) Excel/CSV upload, downloadable `.xlsx` template, and live preview/viewer.
-- **Manual Transactions**: Full create, edit, and delete support for manual customer transactions alongside Encoders.
+- **Manual Transactions & Excel Import**: Full create, bulk Excel/CSV import (with downloadable `.xlsx` template), edit, and delete support for customer transactions alongside Encoders.
 - **Announcements tab** — full announcement management across all teams.
 - **Feeds tab** — global timeline with two-way heart toggle.
 
@@ -381,6 +383,10 @@ flutter build apk
 - **Manual Transactions (Superuser & Encoder)**:
   - Added `+ Add` button in the Transactions counter header to manually encode transactions for unapproved or new customer accounts (custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping `CS → SC → PC`, manual SI booklet picker, and Edit/Delete with atomic SI release).
   - Updated `firestore.rules` to allow Encoders to create lightweight transaction-only route docs (`hasFirstCall: false, hasLastCall: false`) and edit/delete manual transactions safely.
+- **Excel Transaction Import (Web — December 4, 2026)**:
+  - Added `Import Excel` button alongside `+ Add` in `WebTransactionsPage` for Superusers and Encoders with a downloadable 2-sheet `.xlsx` template (`Transactions Import` + `Instructions`).
+  - Supports `.xlsx` and `.csv` bulk import per selected salesman with Item Masterdata description/price auto-fill, exact SFA price/rounding preservation, multi-UOM grouping (`CS → SC → PC`), automatic duplicate skipping by `(routeDate, invoiceCode)`, optional `SI No.` booklet validation, pre-import preview, and `Imported` badge with Edit/Delete + atomic SI release.
+  - 100% backward-compatible with `v3.1.1` Android APKs (Web-only deployment, no APK reinstall required).
 
 ### v3.0.1 — December 2, 2026
 

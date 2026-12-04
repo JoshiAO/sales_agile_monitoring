@@ -465,7 +465,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
       setState(() => _saveError = 'Registered Name is required.');
       return;
     }
-    if (address.isEmpty) {
+    if (address.isEmpty && widget.existingTransaction?.isImported != true) {
       setState(() => _saveError = 'Address is required.');
       return;
     }
@@ -564,7 +564,8 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
       pageSiNumbers: widget.existingTransaction?.pageSiNumbers ?? const [],
       voidedSiEntries: widget.existingTransaction?.voidedSiEntries ?? const [],
       siRevision: widget.existingTransaction?.siRevision ?? 0,
-      isManual: true,
+      isManual: widget.existingTransaction?.isImported == true ? false : true,
+      isImported: widget.existingTransaction?.isImported ?? false,
       createdBy: widget.existingTransaction?.createdBy ?? widget.actor.uid,
       createdByName: widget.existingTransaction?.createdByName ??
           (widget.actor.name?.trim().isNotEmpty == true

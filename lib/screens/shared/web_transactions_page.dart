@@ -16,6 +16,7 @@ import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dar
 import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/transaction_import_dialog.dart';
 
 enum _SalesmanSortOption {
   nameAsc,
@@ -1010,6 +1011,50 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                 if (canManageSiBooklets) ...[
                   const SizedBox(width: 12),
                   Tooltip(
+                    message: 'Import Transactions from Excel / CSV',
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.indigo.shade800,
+                        side: BorderSide(color: Colors.indigo.shade300),
+                        backgroundColor: Colors.white,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: () async {
+                        final importedCount = await showTransactionImportDialog(
+                          context: context,
+                          salesman: activeSalesman,
+                          defaultRouteDate:
+                              DateFormat('yyyy-MM-dd').format(_endDate),
+                          companyId: activeSalesman.companyId ??
+                              currentUser.companyId,
+                          actorUid: currentUser.uid,
+                          actorName: (currentUser.name?.trim().isNotEmpty == true)
+                              ? currentUser.name!.trim()
+                              : currentUser.email,
+                        );
+                        if (importedCount != null &&
+                            importedCount > 0 &&
+                            mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Imported $importedCount transaction(s) for ${_displayName(activeSalesman)}.',
+                              ),
+                            ),
+                          );
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.upload_file_rounded, size: 17),
+                      label: const Text('Import Excel'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Tooltip(
                     message: 'Add Manual Transaction',
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
@@ -1090,36 +1135,38 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           transaction: tx,
                           moneyFormat: _moneyFormat,
                           timeFormat: _timeFormat,
-                          onEditManual: (canManageSiBooklets && tx.isManual)
-                              ? () async {
-                                  final saved =
-                                      await showManualTransactionDialog(
-                                    context,
-                                    salesman: activeSalesman,
-                                    actor: currentUser,
-                                    salesmanRoutes: salesmanRoutes,
-                                    allSalesmanTransactions: txs,
-                                    initialDate:
-                                        DateTime.tryParse(tx.routeDate) ??
-                                            _endDate,
-                                    minDate: _startDate,
-                                    maxDate: _endDate,
-                                    existingTransaction: tx,
-                                  );
-                                  if (saved && mounted) {
-                                    await _loadData();
-                                  }
-                                }
-                              : null,
-                          onDeleteManual: (canManageSiBooklets && tx.isManual)
-                              ? () => _confirmDeleteManualTransaction(
-                                    salesman: activeSalesman,
-                                    salesmanRoutes: salesmanRoutes,
-                                    transaction: tx,
-                                    companyId: activeSalesman.companyId ??
-                                        currentUser.companyId,
-                                  )
-                              : null,
+                          onEditManual:
+                              (canManageSiBooklets && tx.isEditableOnWeb)
+                                  ? () async {
+                                      final saved =
+                                          await showManualTransactionDialog(
+                                        context,
+                                        salesman: activeSalesman,
+                                        actor: currentUser,
+                                        salesmanRoutes: salesmanRoutes,
+                                        allSalesmanTransactions: txs,
+                                        initialDate:
+                                            DateTime.tryParse(tx.routeDate) ??
+                                                _endDate,
+                                        minDate: _startDate,
+                                        maxDate: _endDate,
+                                        existingTransaction: tx,
+                                      );
+                                      if (saved && mounted) {
+                                        await _loadData();
+                                      }
+                                    }
+                                  : null,
+                          onDeleteManual:
+                              (canManageSiBooklets && tx.isEditableOnWeb)
+                                  ? () => _confirmDeleteManualTransaction(
+                                        salesman: activeSalesman,
+                                        salesmanRoutes: salesmanRoutes,
+                                        transaction: tx,
+                                        companyId: activeSalesman.companyId ??
+                                            currentUser.companyId,
+                                      )
+                                  : null,
                           onTap: () => showFullscreenInvoiceLightbox(
                             context,
                             transaction: tx,
@@ -1228,12 +1275,14 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         ? '\n\nAssigned SI (${transaction.formattedSiSeriesSummary}) will be released back to the salesman\'s booklet.'
         : '';
 
+    final kindLabel =
+        transaction.isImported ? 'Imported' : 'Manual';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
-        title: const Text('Delete Manual Transaction?'),
+        title: Text('Delete $kindLabel Transaction?'),
         content: Text(
-          'Delete manual transaction for "${transaction.customerName}" '
+          'Delete ${kindLabel.toLowerCase()} transaction for "${transaction.customerName}" '
           '(${transaction.invoiceCode}, ₱${_moneyFormat.format(transaction.totalAmount)})?$siNote',
         ),
         actions: [
@@ -1594,6 +1643,28 @@ class _FullWidthTransactionCard extends StatelessWidget {
                                 fontSize: 11,
                                 fontWeight: FontWeight.w800,
                                 color: Colors.deepPurple.shade800,
+                              ),
+                            ),
+                          ),
+                        if (transaction.isImported)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.indigo.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: Colors.indigo.shade200,
+                              ),
+                            ),
+                            child: Text(
+                              'Imported',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.indigo.shade800,
                               ),
                             ),
                           ),

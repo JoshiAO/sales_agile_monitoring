@@ -175,8 +175,9 @@ class RouteTransaction {
   final bool siConflict;
   final int siRevision;
 
-  // Manual transaction metadata (encoded by Encoder/Superuser on Web)
+  // Manual / Excel-imported transaction metadata (encoded by Encoder/Superuser on Web)
   final bool isManual;
+  final bool isImported;
   final String? createdBy;
   final String? createdByName;
 
@@ -215,6 +216,7 @@ class RouteTransaction {
     this.siConflict = false,
     this.siRevision = 0,
     this.isManual = false,
+    this.isImported = false,
     this.createdBy,
     this.createdByName,
     this.uploadStatus = TransactionUploadStatus.uploaded,
@@ -223,6 +225,8 @@ class RouteTransaction {
   });
 
   bool get isUploaded => uploadStatus == TransactionUploadStatus.uploaded;
+
+  bool get isEditableOnWeb => isManual || isImported;
 
   bool get hasValidLocation => lat != 0.0 || lon != 0.0;
 
@@ -297,6 +301,7 @@ class RouteTransaction {
     bool? siConflict,
     int? siRevision,
     bool? isManual,
+    bool? isImported,
     String? createdBy,
     String? createdByName,
     TransactionUploadStatus? uploadStatus,
@@ -333,6 +338,7 @@ class RouteTransaction {
       siConflict: siConflict ?? this.siConflict,
       siRevision: siRevision ?? this.siRevision,
       isManual: isManual ?? this.isManual,
+      isImported: isImported ?? this.isImported,
       createdBy: createdBy ?? this.createdBy,
       createdByName: createdByName ?? this.createdByName,
       uploadStatus: uploadStatus ?? this.uploadStatus,
@@ -404,6 +410,7 @@ class RouteTransaction {
       siConflict: data['siConflict'] as bool? ?? false,
       siRevision: (data['siRevision'] as num?)?.toInt() ?? 0,
       isManual: data['isManual'] as bool? ?? false,
+      isImported: data['isImported'] as bool? ?? false,
       createdBy: (data['createdBy'] as String?)?.trim(),
       createdByName: (data['createdByName'] as String?)?.trim(),
       uploadStatus: status,
@@ -445,6 +452,7 @@ class RouteTransaction {
       if (siConflict) 'siConflict': true,
       if (siRevision > 0) 'siRevision': siRevision,
       if (isManual) 'isManual': true,
+      if (isImported) 'isImported': true,
       if (createdBy != null && createdBy!.isNotEmpty) 'createdBy': createdBy,
       if (createdByName != null && createdByName!.isNotEmpty)
         'createdByName': createdByName,
