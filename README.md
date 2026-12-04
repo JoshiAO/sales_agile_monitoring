@@ -68,7 +68,7 @@ Company-aware behavior is enforced across startup branding and user management:
   - **Manual Transactions (`+ Add`) & Excel Transaction Import (`Import Excel`)**:
     - Manually encode transactions for new/unapproved customer accounts with custom Registered Name, Address, optional TIN, dedicated Item Masterdata search with read-only `CS`/`SC`/`PC` pricing, auto-grouping (`CS → SC → PC`), manual SI booklet picker, and Edit/Delete (releasing assigned SI numbers atomically).
     - Bulk import raw SFA support ticket transactions per salesman via Excel/CSV with a downloadable 2-sheet `.xlsx` template (including sample multi-UOM rows and column guide), smart Item Masterdata description & `CS`/`SC`/`PC` price auto-fill, automatic duplicate Invoice Code skipping, optional `SI No.` booklet validation, pre-import preview, and `Imported` badge with Edit/Delete support.
-  - **SI Booklet Management & Custody Sub-Ranges**: Configure one or more Sales Invoice booklets (first page to last page, preserving leading zeros) per assigned salesman with atomic company-wide overlap prevention, plus **Release / Retrieve / Re-Release** custody cycle tracking and **3-sheet SI Booklet Excel Export** (`Sub-Ranges`, `Booklet Summary`, `Voided SIs`).
+  - **SI Booklet Management, Custody Sub-Ranges & Transfers**: Configure one or more Sales Invoice booklets (first page to last page, preserving leading zeros) per assigned salesman with atomic company-wide overlap prevention, **Release / Retrieve / Re-Release** custody cycle tracking, **Transfer / Reassign Booklet** (supporting unused direct moves, Full Reassign with wrong-SI stripping, and Custody Handoff of remaining unused pages), **Strip SIs & Delete** for typo/cross-encoder recovery, and **3-sheet SI Booklet Excel Export** (`Sub-Ranges`, `Booklet Summary`, `Voided SIs`).
   - **Bulk Edit SI & SI Overwrites**: Re-sequence transactions oldest-to-newest across booklets with per-transaction voids, or remove/manually adjust SI numbers on individual transactions without cascading.
   - **SI Preview & Void / Un-Void Cascades**: Inspect `SI No.` on every 9-row merged invoice page, mark voided pages or un-void mistakes with a Before → After chronological cascade diff preview.
   - **Excel Export with SI Series**: Exports `SI Series` (e.g., `1223456-461` or `123456-458,123460-461`) and `Voided SI` in `Transactions Summary`, plus per-page `SI Series` in `Itemized Details` (kept unmerged per UOM line).
@@ -387,6 +387,11 @@ flutter build apk
   - Added `Import Excel` button alongside `+ Add` in `WebTransactionsPage` for Superusers and Encoders with a downloadable 2-sheet `.xlsx` template (`Transactions Import` + `Instructions`).
   - Supports `.xlsx` and `.csv` bulk import per selected salesman with Item Masterdata description/price auto-fill, exact SFA price/rounding preservation, multi-UOM grouping (`CS → SC → PC`), automatic duplicate skipping by `(routeDate, invoiceCode)`, optional `SI No.` booklet validation, pre-import preview, and `Imported` badge with Edit/Delete + atomic SI release.
   - 100% backward-compatible with `v3.1.1` Android APKs (Web-only deployment, no APK reinstall required).
+
+- **SI Booklet Transfer / Reassign & Strip-and-Delete (Web — December 4, 2026)**:
+  - Added **Transfer / Reassign Booklet** inside `SiBookletManagerDialog` supporting unused direct transfer, **Full Reassign (Misassigned by Mistake)** with cross-date affected-transactions preview & wrong-SI stripping, and **Transfer Remaining Pages (Custody Handoff)** capping the source booklet while moving unused pages to the target salesman.
+  - Added guarded **Strip SIs & Delete** for used/typo or cross-encoder misassigned booklets with full preview before atomic commit.
+  - 100% Web-only & backward-compatible with `v3.1.1` Android APKs (revisions bump automatically on both salesmen's booklets).
 
 ### v3.0.1 — December 2, 2026
 

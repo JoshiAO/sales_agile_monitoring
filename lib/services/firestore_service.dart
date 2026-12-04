@@ -2916,5 +2916,258 @@ class FirestoreService {
     await batch.commit().timeout(const Duration(seconds: 20));
     return writtenCount;
   }
+
+  /// Loads all routes containing transactions for [salesmanId] so booklet
+  /// transfer / force-delete previews find every affected transaction across dates.
+  Future<Map<String, List<RouteTransaction>>>
+      loadAllTransactionsByRouteForSalesman(String salesmanId) async {
+    if (salesmanId.trim().isEmpty) return const {};
+    final db = _firebaseService.firestore;
+    final snap = await db
+        .collection('routes')
+        .where('salesmanId', isEqualTo: salesmanId.trim())
+        .get();
+    final map = <String, List<RouteTransaction>>{};
+    for (final doc in snap.docs) {
+      final route = SalesRoute.fromMap(doc.data(), routeId: doc.id);
+      if (route.transactions.isNotEmpty) {
+        map[route.routeId] = route.transactions;
+      }
+    }
+    return map;
+  }
+
+  /// Atomically transfers an SI booklet from [sourceSalesman] to [targetSalesman]
+  /// (supporting unused direct transfer, full reassign with wrong-SI stripping,
+  /// and custody handoff of remaining unused pages) in one atomic `WriteBatch`.
+  Future<BookletTransferResult> transferSiBookletAtomic({
+    required AppUser sourceSalesman,
+    required AppUser targetSalesman,
+    required String companyId,
+    required String bookletId,
+    required SiBookletTransferMode mode,
+    DateTime? transferDate,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+  }) async {
+    final db = _firebaseService.firestore;
+    final effectiveCompanyId = companyId.trim().isNotEmpty
+        ? companyId.trim()
+        : (sourceSalesman.companyId?.trim() ?? '');
+    final sourceLabel = (sourceSalesman.name?.trim().isNotEmpty == true)
+        ? sourceSalesman.name!.trim()
+        : sourceSalesman.email;
+    final targetLabel = (targetSalesman.name?.trim().isNotEmpty == true)
+        ? targetSalesman.name!.trim()
+        : targetSalesman.email;
+
+    final sourceState = await getSalesmanSiBooklets(
+      sourceSalesman.uid,
+      fallbackCompanyId: effectiveCompanyId,
+    );
+    final targetState = await getSalesmanSiBooklets(
+      targetSalesman.uid,
+      fallbackCompanyId: effectiveCompanyId,
+    );
+
+    final sourceTxByRoute = (mode == SiBookletTransferMode.fullReassign)
+        ? await loadAllTransactionsByRouteForSalesman(sourceSalesman.uid)
+        : const <String, List<RouteTransaction>>{};
+
+    const uuid = Uuid();
+    final plan = SiSeriesEngine.planBookletTransfer(
+      sourceState: sourceState,
+      targetState: targetState,
+      bookletId: bookletId,
+      mode: mode,
+      sourceTransactionsByRouteId: sourceTxByRoute,
+      sourceSalesmanLabel: sourceLabel,
+      targetSalesmanLabel: targetLabel,
+      newBookletId: uuid.v4(),
+      newSubRangeId: uuid.v4(),
+      transferDate: transferDate,
+      actorUid: actorUid,
+      actorName: actorName,
+      notes: notes,
+    );
+
+    final batch = db.batch();
+    batch.set(
+      db.collection('si_booklets').doc(sourceSalesman.uid),
+      plan.updatedSourceState.toFirestoreMap(),
+    );
+    if (plan.updatedTargetState != null) {
+      batch.set(
+        db.collection('si_booklets').doc(targetSalesman.uid),
+        plan.updatedTargetState!.toFirestoreMap(),
+      );
+    }
+
+    // Update company-wide booklet registry atomically
+    if (effectiveCompanyId.isNotEmpty) {
+      final registryRef =
+          db.collection('si_booklet_registry').doc(effectiveCompanyId);
+      final regSnap = await registryRef.get();
+      final currentRegistry = (regSnap.exists && regSnap.data() != null)
+          ? CompanySiRegistry.fromMap(
+              regSnap.data()!,
+              companyId: effectiveCompanyId,
+            )
+          : CompanySiRegistry(companyId: effectiveCompanyId);
+
+      final updatedEntries = Map<String, SiRegistryEntry>.from(
+        currentRegistry.entries,
+      );
+
+      if (plan.removedSourceBookletId != null) {
+        updatedEntries.remove(plan.removedSourceBookletId);
+      }
+      if (plan.cappedSourceBooklet != null) {
+        final b = plan.cappedSourceBooklet!;
+        updatedEntries[b.id] = SiRegistryEntry(
+          bookletId: b.id,
+          salesmanId: sourceSalesman.uid,
+          salesmanName: sourceLabel,
+          startNumber: b.startNumber,
+          endNumber: b.endNumber,
+          padWidth: b.padWidth,
+          nextNumber: b.nextNumber,
+          isRetrieved: b.isRetrieved,
+        );
+      }
+      if (plan.movedBooklet != null) {
+        final b = plan.movedBooklet!;
+        updatedEntries[b.id] = SiRegistryEntry(
+          bookletId: b.id,
+          salesmanId: targetSalesman.uid,
+          salesmanName: targetLabel,
+          startNumber: b.startNumber,
+          endNumber: b.endNumber,
+          padWidth: b.padWidth,
+          nextNumber: b.nextNumber,
+          isRetrieved: b.isRetrieved,
+        );
+      }
+
+      batch.set(
+        registryRef,
+        CompanySiRegistry(
+          companyId: effectiveCompanyId,
+          entries: updatedEntries,
+        ).toFirestoreMap(),
+      );
+    }
+
+    // Apply stripped SI updates to every affected source route doc
+    await _stageStrippedTransactionsToBatch(
+      db: db,
+      batch: batch,
+      strippedTransactions: plan.strippedTransactions,
+    );
+
+    await batch.commit().timeout(const Duration(seconds: 20));
+    return plan;
+  }
+
+  /// Atomically strips wrong SI numbers & voids belonging to [bookletId] from
+  /// [sourceSalesman]'s affected transactions and deletes the booklet from both
+  /// `si_booklets/{salesmanId}` and `si_booklet_registry/{companyId}`.
+  Future<BookletTransferResult> forceDeleteSiBookletAtomic({
+    required AppUser sourceSalesman,
+    required String companyId,
+    required String bookletId,
+  }) async {
+    final db = _firebaseService.firestore;
+    final effectiveCompanyId = companyId.trim().isNotEmpty
+        ? companyId.trim()
+        : (sourceSalesman.companyId?.trim() ?? '');
+    final sourceState = await getSalesmanSiBooklets(
+      sourceSalesman.uid,
+      fallbackCompanyId: effectiveCompanyId,
+    );
+    final sourceTxByRoute =
+        await loadAllTransactionsByRouteForSalesman(sourceSalesman.uid);
+
+    final plan = SiSeriesEngine.planBookletForceDelete(
+      sourceState: sourceState,
+      bookletId: bookletId,
+      sourceTransactionsByRouteId: sourceTxByRoute,
+    );
+
+    final batch = db.batch();
+    batch.set(
+      db.collection('si_booklets').doc(sourceSalesman.uid),
+      plan.updatedSourceState.toFirestoreMap(),
+    );
+
+    if (effectiveCompanyId.isNotEmpty && plan.removedSourceBookletId != null) {
+      final registryRef =
+          db.collection('si_booklet_registry').doc(effectiveCompanyId);
+      final regSnap = await registryRef.get();
+      if (regSnap.exists && regSnap.data() != null) {
+        final currentRegistry = CompanySiRegistry.fromMap(
+          regSnap.data()!,
+          companyId: effectiveCompanyId,
+        );
+        final updatedEntries =
+            Map<String, SiRegistryEntry>.from(currentRegistry.entries)
+              ..remove(plan.removedSourceBookletId);
+        batch.set(
+          registryRef,
+          CompanySiRegistry(
+            companyId: effectiveCompanyId,
+            entries: updatedEntries,
+          ).toFirestoreMap(),
+        );
+      }
+    }
+
+    await _stageStrippedTransactionsToBatch(
+      db: db,
+      batch: batch,
+      strippedTransactions: plan.strippedTransactions,
+    );
+
+    await batch.commit().timeout(const Duration(seconds: 20));
+    return plan;
+  }
+
+  Future<void> _stageStrippedTransactionsToBatch({
+    required FirebaseFirestore db,
+    required WriteBatch batch,
+    required List<StrippedTransactionSummary> strippedTransactions,
+  }) async {
+    if (strippedTransactions.isEmpty) return;
+    final byRoute = <String, Map<String, RouteTransaction>>{};
+    for (final s in strippedTransactions) {
+      byRoute.putIfAbsent(s.routeId, () => <String, RouteTransaction>{})[
+          s.after.transactionId] = s.after;
+    }
+
+    for (final entry in byRoute.entries) {
+      final routeRef = db.collection('routes').doc(entry.key);
+      final snap = await routeRef.get();
+      if (!snap.exists || snap.data() == null) continue;
+      final rawList = List<dynamic>.from(
+        (snap.data()!['transactions'] as List<dynamic>?) ?? const [],
+      );
+      var modified = false;
+      for (var i = 0; i < rawList.length; i++) {
+        final item = rawList[i];
+        if (item is Map<String, dynamic>) {
+          final txId = (item['transactionId'] as String?)?.trim() ?? '';
+          final replacement = entry.value[txId];
+          if (replacement != null) {
+            rawList[i] = replacement.toFirestoreMap();
+            modified = true;
+          }
+        }
+      }
+      if (modified) {
+        batch.update(routeRef, {'transactions': rawList});
+      }
+    }
+  }
 }
 // roleToString is defined in user_model.dart and imported above.

@@ -885,8 +885,11 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           salesman: activeSalesman,
                           actor: currentUser,
                           hasActiveRouteToday: txs.any(
-                            (t) => t.routeDate == _dateFormat.format(DateTime.now()),
+                            (t) =>
+                                t.routeDate ==
+                                _dateFormat.format(DateTime.now()),
                           ),
+                          eligibleTransferTargets: _coveredSalesmen,
                         );
                         if (changed && mounted) {
                           _loadData();

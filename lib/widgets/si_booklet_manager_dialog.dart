@@ -13,6 +13,7 @@ Future<bool> showSiBookletManagerDialog(
   required AppUser salesman,
   required AppUser actor,
   bool hasActiveRouteToday = false,
+  List<AppUser>? eligibleTransferTargets,
 }) async {
   final result = await showDialog<bool>(
     context: context,
@@ -20,6 +21,7 @@ Future<bool> showSiBookletManagerDialog(
       salesman: salesman,
       actor: actor,
       hasActiveRouteToday: hasActiveRouteToday,
+      eligibleTransferTargets: eligibleTransferTargets,
     ),
   );
   return result == true;
@@ -29,12 +31,14 @@ class SiBookletManagerDialog extends StatefulWidget {
   final AppUser salesman;
   final AppUser actor;
   final bool hasActiveRouteToday;
+  final List<AppUser>? eligibleTransferTargets;
 
   const SiBookletManagerDialog({
     super.key,
     required this.salesman,
     required this.actor,
     this.hasActiveRouteToday = false,
+    this.eligibleTransferTargets,
   });
 
   @override
@@ -346,6 +350,61 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
     }
   }
 
+  Future<void> _openTransferDialog(SiBooklet booklet) async {
+    final result = await showDialog<BookletTransferResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _TransferBookletDialog(
+        sourceSalesman: widget.salesman,
+        actor: widget.actor,
+        companyId: _companyId,
+        booklet: booklet,
+        eligibleTransferTargets: widget.eligibleTransferTargets,
+      ),
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _state = result.updatedSourceState;
+      _didChange = true;
+      _error = null;
+    });
+    final movedLabel = result.movedBooklet?.rangeLabel ?? booklet.rangeLabel;
+    final strippedNote = result.strippedTransactions.isNotEmpty
+        ? ' (${result.strippedTransactions.length} transaction(s) had wrong SIs cleared)'
+        : '';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Transferred SI booklet $movedLabel$strippedNote.'),
+      ),
+    );
+  }
+
+  Future<void> _openForceDeleteDialog(SiBooklet booklet) async {
+    final result = await showDialog<BookletTransferResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _ForceDeleteBookletDialog(
+        sourceSalesman: widget.salesman,
+        companyId: _companyId,
+        booklet: booklet,
+      ),
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _state = result.updatedSourceState;
+      _didChange = true;
+      _error = null;
+    });
+    final strippedNote = result.strippedTransactions.isNotEmpty
+        ? ' (${result.strippedTransactions.length} transaction(s) had SIs cleared)'
+        : '';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Deleted booklet ${booklet.rangeLabel}$strippedNote.'),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = _state;
@@ -651,6 +710,16 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
                       ),
                     ),
                     const SizedBox(width: 4),
+                    IconButton(
+                      tooltip: 'Transfer / Reassign Booklet',
+                      icon: Icon(
+                        Icons.swap_horiz_rounded,
+                        size: 20,
+                        color: Colors.indigo.shade700,
+                      ),
+                      onPressed:
+                          _isSaving ? null : () => _openTransferDialog(b),
+                    ),
                     if (!b.isExhausted)
                       IconButton(
                         tooltip: b.isUnused
@@ -661,17 +730,21 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
                             ? null
                             : () => _openBookletFormDialog(existing: b),
                       ),
-                    if (b.isUnused)
-                      IconButton(
-                        tooltip: 'Delete Unused Booklet',
-                        icon: Icon(
-                          Icons.delete_outline,
-                          size: 19,
-                          color: Colors.red.shade700,
-                        ),
-                        onPressed:
-                            _isSaving ? null : () => _deleteBooklet(b),
+                    IconButton(
+                      tooltip: b.isUnused
+                          ? 'Delete Unused Booklet'
+                          : 'Strip SIs & Delete Booklet',
+                      icon: Icon(
+                        Icons.delete_outline,
+                        size: 19,
+                        color: Colors.red.shade700,
                       ),
+                      onPressed: _isSaving
+                          ? null
+                          : () => b.isUnused
+                              ? _deleteBooklet(b)
+                              : _openForceDeleteDialog(b),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -1716,6 +1789,871 @@ class _StatChip extends StatelessWidget {
               fontWeight: FontWeight.w800,
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TransferBookletDialog extends StatefulWidget {
+  final AppUser sourceSalesman;
+  final AppUser actor;
+  final String companyId;
+  final SiBooklet booklet;
+  final List<AppUser>? eligibleTransferTargets;
+
+  const _TransferBookletDialog({
+    required this.sourceSalesman,
+    required this.actor,
+    required this.companyId,
+    required this.booklet,
+    this.eligibleTransferTargets,
+  });
+
+  @override
+  State<_TransferBookletDialog> createState() => _TransferBookletDialogState();
+}
+
+class _TransferBookletDialogState extends State<_TransferBookletDialog> {
+  static final DateFormat _dateOnlyFmt = DateFormat('MMM d, yyyy');
+
+  final FirestoreService _firestore = FirestoreService();
+  final TextEditingController _notesCtrl = TextEditingController();
+
+  bool _isLoading = true;
+  bool _isCommitting = false;
+  String? _error;
+
+  List<AppUser> _targets = const [];
+  AppUser? _selectedTarget;
+  late SiBookletTransferMode _mode;
+  DateTime _transferDate = DateTime.now();
+  List<StrippedTransactionSummary> _affectedTxs = const [];
+
+  bool get _hasUsedPages =>
+      widget.booklet.usedPages > 0 ||
+      widget.booklet.nextNumber > widget.booklet.startNumber;
+
+  bool get _canRemainingHandoff =>
+      _hasUsedPages &&
+      !widget.booklet.isExhausted &&
+      widget.booklet.nextNumber <= widget.booklet.endNumber;
+
+  String _userLabel(AppUser u) {
+    final n = u.name?.trim();
+    return (n != null && n.isNotEmpty) ? n : u.email;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _mode = SiBookletTransferMode.fullReassign;
+    _loadData();
+  }
+
+  @override
+  void dispose() {
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadData() async {
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+
+    try {
+      List<AppUser> candidates;
+      if (widget.eligibleTransferTargets != null) {
+        candidates = widget.eligibleTransferTargets!;
+      } else if (widget.actor.role == UserRole.encoder) {
+        candidates = await _firestore.getSalesmenByEncoder(widget.actor.uid);
+      } else if (widget.companyId.isNotEmpty) {
+        candidates = await _firestore.getUsersByRoleAndCompany(
+          UserRole.salesman,
+          widget.companyId,
+        );
+      } else {
+        candidates = await _firestore.getUsersByRole(UserRole.salesman);
+      }
+
+      final filtered = candidates
+          .where(
+            (u) =>
+                u.uid != widget.sourceSalesman.uid &&
+                u.role == UserRole.salesman &&
+                u.isVanExTruck &&
+                u.active,
+          )
+          .toList()
+        ..sort(
+          (a, b) =>
+              _userLabel(a).toLowerCase().compareTo(_userLabel(b).toLowerCase()),
+        );
+
+      var affected = const <StrippedTransactionSummary>[];
+      if (_hasUsedPages) {
+        final txByRoute = await _firestore
+            .loadAllTransactionsByRouteForSalesman(widget.sourceSalesman.uid);
+        affected = SiSeriesEngine.previewBookletStrip(
+          booklet: widget.booklet,
+          transactionsByRouteId: txByRoute,
+        );
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _targets = filtered;
+        _affectedTxs = affected;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Failed to load transfer details: $e';
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _pickTransferDate() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _transferDate,
+      firstDate: DateTime(2024, 1, 1),
+      lastDate: DateTime.now().add(const Duration(days: 30)),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _transferDate = DateTime(picked.year, picked.month, picked.day);
+      });
+    }
+  }
+
+  Future<void> _handleConfirm() async {
+    final target = _selectedTarget;
+    if (target == null || _isCommitting) return;
+
+    setState(() {
+      _isCommitting = true;
+      _error = null;
+    });
+
+    try {
+      final result = await _firestore.transferSiBookletAtomic(
+        sourceSalesman: widget.sourceSalesman,
+        targetSalesman: target,
+        companyId: widget.companyId,
+        bookletId: widget.booklet.id,
+        mode: _hasUsedPages ? _mode : SiBookletTransferMode.fullReassign,
+        transferDate: _transferDate,
+        actorUid: widget.actor.uid,
+        actorName: widget.actor.name ?? widget.actor.email,
+        notes: _notesCtrl.text.trim().isEmpty ? null : _notesCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString().replaceFirst('Bad state: ', '');
+        _isCommitting = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final b = widget.booklet;
+    final sourceLabel = _userLabel(widget.sourceSalesman);
+    final splitEndStr = b.nextNumber > b.startNumber
+        ? b.formatValue(b.nextNumber - 1)
+        : b.startFormatted;
+    final remainingRangeStr = b.nextNumber <= b.endNumber
+        ? '${b.formatValue(b.nextNumber)}–${b.endFormatted}'
+        : 'None';
+
+    return Dialog(
+      insetPadding: const EdgeInsets.all(20),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 620, maxHeight: 680),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Header
+            Container(
+              padding: const EdgeInsets.fromLTRB(18, 14, 10, 14),
+              decoration: BoxDecoration(
+                color: Colors.indigo.shade700,
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(14)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.swap_horiz_rounded, color: Colors.white),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Transfer / Reassign SI Booklet',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Text(
+                          'Booklet ${b.rangeLabel}  •  From: $sourceLabel',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: _isCommitting
+                        ? null
+                        : () => Navigator.of(context).pop(null),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                  ),
+                ],
+              ),
+            ),
+
+            // Body
+            Flexible(
+              child: _isLoading
+                  ? const Padding(
+                      padding: EdgeInsets.all(40),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  : SingleChildScrollView(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_error != null) ...[
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: Colors.red.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.red.shade200),
+                              ),
+                              child: Text(
+                                _error!,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.red.shade900,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+
+                          // Destination Salesman picker
+                          if (_targets.isEmpty)
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.amber.shade300),
+                              ),
+                              child: Text(
+                                'No other assigned Van Ex-Truck salesmen available as transfer destinations. '
+                                'If this booklet belongs to a salesman under another Encoder, use '
+                                '"Strip SIs & Delete" instead so the other Encoder can add it.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.amber.shade900,
+                                ),
+                              ),
+                            )
+                          else
+                            DropdownButtonFormField<AppUser>(
+                              initialValue: _selectedTarget,
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                labelText: 'Destination Salesman *',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                              hint: const Text('Select destination salesman...'),
+                              items: _targets
+                                  .map(
+                                    (u) => DropdownMenuItem<AppUser>(
+                                      value: u,
+                                      child: Text(
+                                        '${_userLabel(u)}  (${u.email})',
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: _isCommitting
+                                  ? null
+                                  : (val) =>
+                                      setState(() => _selectedTarget = val),
+                            ),
+
+                          const SizedBox(height: 14),
+
+                          // Transfer Mode selection (shown whenever pages were already used)
+                          if (_hasUsedPages) ...[
+                            const Text(
+                              'Transfer Mode',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            _TransferModeTile(
+                              selected:
+                                  _mode == SiBookletTransferMode.fullReassign,
+                              title: 'Full Reassign (Misassigned by Mistake)',
+                              subtitle:
+                                  'Strips wrong SIs & voids in ${b.rangeLabel} from $sourceLabel\'s '
+                                  'transactions and moves the entire fresh booklet (${b.rangeLabel}) '
+                                  'to the destination salesman.',
+                              accent: Colors.red.shade700,
+                              onTap: _isCommitting
+                                  ? null
+                                  : () => setState(
+                                        () => _mode =
+                                            SiBookletTransferMode.fullReassign,
+                                      ),
+                            ),
+                            const SizedBox(height: 8),
+                            _TransferModeTile(
+                              selected: _mode ==
+                                  SiBookletTransferMode.remainingHandoff,
+                              enabled: _canRemainingHandoff,
+                              title:
+                                  'Transfer Remaining Pages (Custody Handoff)',
+                              subtitle: _canRemainingHandoff
+                                  ? 'Keeps used pages (${b.startFormatted}–$splitEndStr) on '
+                                      '$sourceLabel (zero transactions touched) and transfers remaining '
+                                      'unused pages ($remainingRangeStr, ${b.upcomingRemainingPages} pg) '
+                                      'to the destination salesman.'
+                                  : 'Unavailable: no sequential remaining pages left on this booklet.',
+                              accent: Colors.teal.shade700,
+                              onTap: (_isCommitting || !_canRemainingHandoff)
+                                  ? null
+                                  : () => setState(
+                                        () => _mode = SiBookletTransferMode
+                                            .remainingHandoff,
+                                      ),
+                            ),
+                            const SizedBox(height: 14),
+                          ],
+
+                          // Date & Notes
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 2,
+                                child: InkWell(
+                                  onTap:
+                                      _isCommitting ? null : _pickTransferDate,
+                                  child: InputDecorator(
+                                    decoration: const InputDecoration(
+                                      labelText: 'Transfer Date',
+                                      border: OutlineInputBorder(),
+                                      isDense: true,
+                                      suffixIcon:
+                                          Icon(Icons.calendar_today, size: 17),
+                                    ),
+                                    child: Text(
+                                      _dateOnlyFmt.format(_transferDate),
+                                      style: const TextStyle(fontSize: 13),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                flex: 3,
+                                child: TextField(
+                                  controller: _notesCtrl,
+                                  enabled: !_isCommitting,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Notes (optional)',
+                                    hintText: 'e.g. Misassigned booklet',
+                                    border: OutlineInputBorder(),
+                                    isDense: true,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 14),
+
+                          // Live Impact Preview
+                          if (!_hasUsedPages)
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Colors.teal.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.teal.shade200),
+                              ),
+                              child: Text(
+                                'This booklet is unused (0 used pages). All ${b.totalPages} pages '
+                                '(${b.rangeLabel}) will move cleanly with zero transactions affected.',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.teal.shade900,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            )
+                          else if (_mode ==
+                              SiBookletTransferMode.remainingHandoff)
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Colors.teal.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.teal.shade200),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Custody Split Preview (0 transactions modified)',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.teal.shade900,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '• $sourceLabel keeps: ${b.startFormatted}–$splitEndStr (closed)',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.teal.shade900,
+                                    ),
+                                  ),
+                                  Text(
+                                    '• ${_selectedTarget != null ? _userLabel(_selectedTarget!) : 'Destination'} receives: '
+                                    '$remainingRangeStr (${b.upcomingRemainingPages} unused pages)',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.teal.shade900,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          else
+                            _AffectedTransactionsPreviewBox(
+                              affected: _affectedTxs,
+                              sourceLabel: sourceLabel,
+                              bookletRange: b.rangeLabel,
+                            ),
+                        ],
+                      ),
+                    ),
+            ),
+
+            // Footer
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade50,
+                borderRadius:
+                    const BorderRadius.vertical(bottom: Radius.circular(14)),
+                border: Border(top: BorderSide(color: Colors.grey.shade200)),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: _isCommitting
+                        ? null
+                        : () => Navigator.of(context).pop(null),
+                    child: const Text('Cancel'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: (_hasUsedPages &&
+                              _mode == SiBookletTransferMode.fullReassign &&
+                              _affectedTxs.isNotEmpty)
+                          ? Colors.red.shade700
+                          : Colors.indigo.shade700,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: (_isLoading ||
+                            _isCommitting ||
+                            _selectedTarget == null)
+                        ? null
+                        : _handleConfirm,
+                    icon: _isCommitting
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.swap_horiz_rounded, size: 18),
+                    label: Text(
+                      (_hasUsedPages &&
+                              _mode == SiBookletTransferMode.fullReassign &&
+                              _affectedTxs.isNotEmpty)
+                          ? 'Strip SIs & Reassign Booklet'
+                          : 'Confirm Transfer',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ForceDeleteBookletDialog extends StatefulWidget {
+  final AppUser sourceSalesman;
+  final String companyId;
+  final SiBooklet booklet;
+
+  const _ForceDeleteBookletDialog({
+    required this.sourceSalesman,
+    required this.companyId,
+    required this.booklet,
+  });
+
+  @override
+  State<_ForceDeleteBookletDialog> createState() =>
+      _ForceDeleteBookletDialogState();
+}
+
+class _ForceDeleteBookletDialogState extends State<_ForceDeleteBookletDialog> {
+  final FirestoreService _firestore = FirestoreService();
+
+  bool _isLoading = true;
+  bool _isCommitting = false;
+  String? _error;
+  List<StrippedTransactionSummary> _affected = const [];
+
+  String get _sourceLabel {
+    final n = widget.sourceSalesman.name?.trim();
+    return (n != null && n.isNotEmpty) ? n : widget.sourceSalesman.email;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAffected();
+  }
+
+  Future<void> _loadAffected() async {
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+    try {
+      final txByRoute = await _firestore
+          .loadAllTransactionsByRouteForSalesman(widget.sourceSalesman.uid);
+      final affected = SiSeriesEngine.previewBookletStrip(
+        booklet: widget.booklet,
+        transactionsByRouteId: txByRoute,
+      );
+      if (!mounted) return;
+      setState(() {
+        _affected = affected;
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Failed to check affected transactions: $e';
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _handleConfirmDelete() async {
+    if (_isCommitting) return;
+    setState(() {
+      _isCommitting = true;
+      _error = null;
+    });
+    try {
+      final result = await _firestore.forceDeleteSiBookletAtomic(
+        sourceSalesman: widget.sourceSalesman,
+        companyId: widget.companyId,
+        bookletId: widget.booklet.id,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString().replaceFirst('Bad state: ', '');
+        _isCommitting = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final b = widget.booklet;
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, color: Colors.red.shade700),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              'Strip SIs & Delete Booklet?',
+              style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520, maxHeight: 420),
+        child: _isLoading
+            ? const SizedBox(
+                height: 100,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            : SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_error != null) ...[
+                      Text(
+                        _error!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.red.shade800,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    Text(
+                      'This will permanently remove booklet ${b.rangeLabel} from $_sourceLabel '
+                      'and free the SI range in the company registry (so another Encoder or '
+                      'Superuser can re-add it to the correct salesman).',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    _AffectedTransactionsPreviewBox(
+                      affected: _affected,
+                      sourceLabel: _sourceLabel,
+                      bookletRange: b.rangeLabel,
+                    ),
+                  ],
+                ),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed:
+              _isCommitting ? null : () => Navigator.of(context).pop(null),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.red.shade700,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: (_isLoading || _isCommitting) ? null : _handleConfirmDelete,
+          child: _isCommitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text('Strip SIs & Delete'),
+        ),
+      ],
+    );
+  }
+}
+
+class _TransferModeTile extends StatelessWidget {
+  final bool selected;
+  final bool enabled;
+  final String title;
+  final String subtitle;
+  final Color accent;
+  final VoidCallback? onTap;
+
+  const _TransferModeTile({
+    required this.selected,
+    this.enabled = true,
+    required this.title,
+    required this.subtitle,
+    required this.accent,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: enabled ? onTap : null,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.55,
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: selected ? accent.withValues(alpha: 0.08) : Colors.white,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? accent : Colors.grey.shade300,
+              width: selected ? 1.6 : 1.0,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                selected
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                size: 20,
+                color: selected ? accent : Colors.grey.shade600,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: selected ? accent : Colors.grey.shade900,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Colors.grey.shade700,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AffectedTransactionsPreviewBox extends StatelessWidget {
+  final List<StrippedTransactionSummary> affected;
+  final String sourceLabel;
+  final String bookletRange;
+
+  const _AffectedTransactionsPreviewBox({
+    required this.affected,
+    required this.sourceLabel,
+    required this.bookletRange,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (affected.isEmpty) {
+      return Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.blueGrey.shade50,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.blueGrey.shade200),
+        ),
+        child: Text(
+          'No transactions on $sourceLabel currently reference SI numbers from '
+          '$bookletRange. Safe to proceed.',
+          style: TextStyle(
+            fontSize: 12,
+            color: Colors.blueGrey.shade900,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.red.shade200),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${affected.length} Transaction(s) on $sourceLabel will have SI numbers cleared:',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: Colors.red.shade900,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'The transactions themselves stay intact — only the wrong SI numbers from '
+            '$bookletRange are cleared so you can re-assign the correct SI via Bulk Edit SI.',
+            style: TextStyle(fontSize: 11.5, color: Colors.red.shade900),
+          ),
+          const SizedBox(height: 8),
+          for (final item in affected.take(20))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(
+                '• ${item.routeDate}  |  ${item.before.customerName}  (${item.before.invoiceCode})  —  '
+                'Clear SI: ${[...item.removedSiNumbers, ...item.removedVoidedSiNumbers.map((v) => 'Void $v')].join(', ')}',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.red.shade900,
+                ),
+              ),
+            ),
+          if (affected.length > 20)
+            Text(
+              '...and ${affected.length - 20} more transaction(s).',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontStyle: FontStyle.italic,
+                color: Colors.red.shade800,
+              ),
+            ),
         ],
       ),
     );

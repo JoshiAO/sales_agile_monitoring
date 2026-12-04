@@ -105,6 +105,54 @@ class EncoderSiOverwriteResult {
   });
 }
 
+enum SiBookletTransferMode {
+  /// Misassigned by mistake: strip all wrong SIs & voids from the source
+  /// salesman's affected transactions and move the entire reset booklet to the
+  /// target salesman.
+  fullReassign,
+
+  /// Custody handoff: keep all legitimately used pages on the source salesman
+  /// (capping their booklet at `lastUsedNumber`) and transfer only the remaining
+  /// unused pages (`nextNumber..endNumber`) to the target salesman.
+  remainingHandoff,
+}
+
+class StrippedTransactionSummary {
+  final String routeId;
+  final String routeDate;
+  final RouteTransaction before;
+  final RouteTransaction after;
+  final List<String> removedSiNumbers;
+  final List<String> removedVoidedSiNumbers;
+
+  const StrippedTransactionSummary({
+    required this.routeId,
+    required this.routeDate,
+    required this.before,
+    required this.after,
+    required this.removedSiNumbers,
+    required this.removedVoidedSiNumbers,
+  });
+}
+
+class BookletTransferResult {
+  final SalesmanSiBookletState updatedSourceState;
+  final SalesmanSiBookletState? updatedTargetState;
+  final SiBooklet? movedBooklet;
+  final SiBooklet? cappedSourceBooklet;
+  final String? removedSourceBookletId;
+  final List<StrippedTransactionSummary> strippedTransactions;
+
+  const BookletTransferResult({
+    required this.updatedSourceState,
+    this.updatedTargetState,
+    this.movedBooklet,
+    this.cappedSourceBooklet,
+    this.removedSourceBookletId,
+    this.strippedTransactions = const [],
+  });
+}
+
 /// Specifies a physical voided sheet attached to [pageNo] (1-based) of a
 /// transaction during Bulk SI Re-Sequencing.
 class BulkVoidSpec {
@@ -1775,6 +1823,360 @@ class SiSeriesEngine {
       }
     }
     return false;
+  }
+
+  /// Scans all [transactionsByRouteId] on a source salesman and produces a
+  /// preview of every transaction whose `pageSiNumbers` or `voidedSiEntries`
+  /// fall inside [booklet]'s numeric range (`startNumber..endNumber`).
+  static List<StrippedTransactionSummary> previewBookletStrip({
+    required SiBooklet booklet,
+    required Map<String, List<RouteTransaction>> transactionsByRouteId,
+  }) {
+    final affected = <StrippedTransactionSummary>[];
+
+    for (final entry in transactionsByRouteId.entries) {
+      final routeId = entry.key;
+      for (final tx in entry.value) {
+        final currentPages = _normalizedPageList(tx);
+        final updatedPages = List<String?>.from(currentPages);
+        final removedSis = <String>[];
+        var changed = false;
+
+        for (var i = 0; i < currentPages.length; i++) {
+          final raw = currentPages[i]?.trim() ?? '';
+          if (raw.isEmpty) continue;
+          final n = int.tryParse(raw);
+          if (n != null && booklet.containsNumber(n)) {
+            updatedPages[i] = null;
+            removedSis.add(raw);
+            changed = true;
+          }
+        }
+
+        final retainedVoids = <SiVoidEntry>[];
+        final removedVoids = <String>[];
+        for (final v in tx.voidedSiEntries) {
+          final matchesBooklet = (v.bookletId != null && v.bookletId == booklet.id) ||
+              (v.numericValue > 0 && booklet.containsNumber(v.numericValue));
+          if (matchesBooklet) {
+            removedVoids.add(v.siNumber);
+            changed = true;
+          } else {
+            retainedVoids.add(v);
+          }
+        }
+
+        if (!changed) continue;
+
+        final updatedTx = tx.copyWith(
+          pageSiNumbers: updatedPages,
+          voidedSiEntries: retainedVoids,
+          siRevision: tx.siRevision + 1,
+          siConflict: false,
+        );
+        affected.add(
+          StrippedTransactionSummary(
+            routeId: routeId,
+            routeDate: tx.routeDate,
+            before: tx,
+            after: updatedTx,
+            removedSiNumbers: removedSis,
+            removedVoidedSiNumbers: removedVoids,
+          ),
+        );
+      }
+    }
+
+    affected.sort((a, b) {
+      final dateCmp = a.routeDate.compareTo(b.routeDate);
+      if (dateCmp != 0) return dateCmp;
+      return a.before.capturedAt.compareTo(b.before.capturedAt);
+    });
+    return affected;
+  }
+
+  /// Plans an atomic SI booklet transfer from [sourceState] to [targetState]
+  /// supporting both:
+  /// - [SiBookletTransferMode.fullReassign]: strips wrong SIs & voids from
+  ///   affected source transactions and moves the entire reset booklet.
+  /// - [SiBookletTransferMode.remainingHandoff]: keeps legitimately used pages
+  ///   on the source salesman (capping their booklet at `nextNumber - 1`) and
+  ///   moves only the remaining unused range (`nextNumber..endNumber`).
+  static BookletTransferResult planBookletTransfer({
+    required SalesmanSiBookletState sourceState,
+    required SalesmanSiBookletState targetState,
+    required String bookletId,
+    required SiBookletTransferMode mode,
+    required Map<String, List<RouteTransaction>> sourceTransactionsByRouteId,
+    required String sourceSalesmanLabel,
+    required String targetSalesmanLabel,
+    required String newBookletId,
+    required String newSubRangeId,
+    DateTime? transferDate,
+    String? actorUid,
+    String? actorName,
+    String? notes,
+    DateTime? now,
+  }) {
+    if (sourceState.salesmanId == targetState.salesmanId) {
+      throw StateError('Source and destination salesman must be different.');
+    }
+    final timestamp = now ?? DateTime.now();
+    final effectiveTransferDate = transferDate ?? timestamp;
+    final trimmedNotes = notes?.trim() ?? '';
+
+    final sourceIdx = sourceState.booklets.indexWhere((b) => b.id == bookletId);
+    if (sourceIdx < 0) {
+      throw StateError('Selected booklet no longer exists on source salesman.');
+    }
+    final booklet = sourceState.booklets[sourceIdx];
+
+    // If the booklet is completely unused (0 used pages, never advanced),
+    // treat remainingHandoff identically to fullReassign so we don't leave a
+    // meaningless 0-page stub on the source salesman.
+    final effectiveMode =
+        (mode == SiBookletTransferMode.remainingHandoff &&
+                booklet.nextNumber <= booklet.startNumber &&
+                booklet.usedPages == 0)
+            ? SiBookletTransferMode.fullReassign
+            : mode;
+
+    if (effectiveMode == SiBookletTransferMode.fullReassign) {
+      for (final tb in targetState.booklets) {
+        if (tb.overlapsRange(booklet.startNumber, booklet.endNumber)) {
+          throw StateError(
+            'Range ${booklet.rangeLabel} overlaps with existing booklet '
+            '${tb.rangeLabel} on $targetSalesmanLabel.',
+          );
+        }
+      }
+
+      final stripped = previewBookletStrip(
+        booklet: booklet,
+        transactionsByRouteId: sourceTransactionsByRouteId,
+      );
+
+      final updatedSourceBooklets =
+          sourceState.booklets.where((b) => b.id != booklet.id).toList();
+      final retainedSourceVoids = sourceState.recentVoids.where((v) {
+        final match = (v.bookletId != null && v.bookletId == booklet.id) ||
+            (v.numericValue > 0 && booklet.containsNumber(v.numericValue));
+        return !match;
+      }).toList();
+
+      final updatedSourceState = sourceState.copyWith(
+        revision: sourceState.revision + 1,
+        booklets: updatedSourceBooklets,
+        recentVoids: retainedSourceVoids,
+        updatedAt: timestamp,
+        hasPendingSync: false,
+      );
+
+      final handoffNote = trimmedNotes.isNotEmpty
+          ? 'Reassigned from $sourceSalesmanLabel — $trimmedNotes'
+          : 'Reassigned from $sourceSalesmanLabel';
+
+      final movedBooklet = SiBooklet(
+        id: newBookletId,
+        startNumber: booklet.startNumber,
+        endNumber: booklet.endNumber,
+        padWidth: booklet.padWidth,
+        nextNumber: booklet.startNumber,
+        releasedNumbers: const [],
+        subRanges: [
+          SiBookletSubRange(
+            id: newSubRangeId,
+            startNumber: booklet.startNumber,
+            releasedDate: effectiveTransferDate,
+            releasedBy: actorUid,
+            releasedByName: actorName,
+            notes: handoffNote,
+          ),
+        ],
+        createdAt: timestamp,
+        createdBy: actorUid,
+        createdByName: actorName,
+        updatedAt: timestamp,
+      );
+
+      final updatedTargetState = targetState.copyWith(
+        revision: targetState.revision + 1,
+        booklets: [...targetState.booklets, movedBooklet]
+          ..sort((a, b) => a.startNumber.compareTo(b.startNumber)),
+        updatedAt: timestamp,
+        hasPendingSync: false,
+      );
+
+      return BookletTransferResult(
+        updatedSourceState: updatedSourceState,
+        updatedTargetState: updatedTargetState,
+        movedBooklet: movedBooklet,
+        removedSourceBookletId: booklet.id,
+        strippedTransactions: stripped,
+      );
+    }
+
+    // Mode 2: Custody handoff of remaining unused pages (nextNumber..endNumber)
+    if (booklet.isExhausted || booklet.nextNumber > booklet.endNumber) {
+      throw StateError(
+        'Booklet ${booklet.rangeLabel} has no remaining sequential pages left to hand off.',
+      );
+    }
+
+    final splitEndForSource = booklet.nextNumber - 1;
+    final newStartForTarget = booklet.nextNumber;
+    final movedRangeLabel =
+        '${formatSiNumber(newStartForTarget, booklet.padWidth)}–${booklet.endFormatted}';
+
+    for (final tb in targetState.booklets) {
+      if (tb.overlapsRange(newStartForTarget, booklet.endNumber)) {
+        throw StateError(
+          'Remaining range $movedRangeLabel overlaps with existing booklet '
+          '${tb.rangeLabel} on $targetSalesmanLabel.',
+        );
+      }
+    }
+
+    final sourceHandoffNote = trimmedNotes.isNotEmpty
+        ? 'Transferred remaining $movedRangeLabel to $targetSalesmanLabel — $trimmedNotes'
+        : 'Transferred remaining $movedRangeLabel to $targetSalesmanLabel';
+    final targetHandoffNote = trimmedNotes.isNotEmpty
+        ? 'Transferred from $sourceSalesmanLabel (orig. ${booklet.rangeLabel}) — $trimmedNotes'
+        : 'Transferred from $sourceSalesmanLabel (orig. ${booklet.rangeLabel})';
+
+    final updatedSubRanges = List<SiBookletSubRange>.from(booklet.subRanges);
+    if (updatedSubRanges.isEmpty) {
+      updatedSubRanges.add(
+        SiBookletSubRange(
+          id: 'handoff_close_${booklet.id}',
+          startNumber: booklet.startNumber,
+          endNumber: splitEndForSource,
+          releasedDate: booklet.createdAt,
+          retrievedDate: effectiveTransferDate,
+          releasedBy: booklet.createdBy,
+          releasedByName: booklet.createdByName,
+          retrievedBy: actorUid,
+          retrievedByName: actorName,
+          notes: sourceHandoffNote,
+        ),
+      );
+    } else if (updatedSubRanges.last.isOpen) {
+      final last = updatedSubRanges.last;
+      updatedSubRanges[updatedSubRanges.length - 1] = last.copyWith(
+        endNumber: splitEndForSource >= last.startNumber
+            ? splitEndForSource
+            : null,
+        clearEndNumber: splitEndForSource < last.startNumber,
+        retrievedDate: effectiveTransferDate,
+        retrievedBy: actorUid,
+        retrievedByName: actorName,
+        notes: sourceHandoffNote,
+      );
+    }
+
+    final cappedSourceBooklet = booklet.copyWith(
+      endNumber: splitEndForSource,
+      nextNumber: splitEndForSource + 1,
+      releasedNumbers: booklet.releasedNumbers
+          .where((n) => n >= booklet.startNumber && n <= splitEndForSource)
+          .toList()
+        ..sort(),
+      subRanges: updatedSubRanges,
+      updatedAt: timestamp,
+    );
+
+    final updatedSourceBooklets = List<SiBooklet>.from(sourceState.booklets);
+    updatedSourceBooklets[sourceIdx] = cappedSourceBooklet;
+
+    final updatedSourceState = sourceState.copyWith(
+      revision: sourceState.revision + 1,
+      booklets: updatedSourceBooklets,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    final movedBooklet = SiBooklet(
+      id: newBookletId,
+      startNumber: newStartForTarget,
+      endNumber: booklet.endNumber,
+      padWidth: booklet.padWidth,
+      nextNumber: newStartForTarget,
+      releasedNumbers: const [],
+      subRanges: [
+        SiBookletSubRange(
+          id: newSubRangeId,
+          startNumber: newStartForTarget,
+          releasedDate: effectiveTransferDate,
+          releasedBy: actorUid,
+          releasedByName: actorName,
+          notes: targetHandoffNote,
+        ),
+      ],
+      createdAt: timestamp,
+      createdBy: actorUid,
+      createdByName: actorName,
+      updatedAt: timestamp,
+    );
+
+    final updatedTargetState = targetState.copyWith(
+      revision: targetState.revision + 1,
+      booklets: [...targetState.booklets, movedBooklet]
+        ..sort((a, b) => a.startNumber.compareTo(b.startNumber)),
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    return BookletTransferResult(
+      updatedSourceState: updatedSourceState,
+      updatedTargetState: updatedTargetState,
+      movedBooklet: movedBooklet,
+      cappedSourceBooklet: cappedSourceBooklet,
+      strippedTransactions: const [],
+    );
+  }
+
+  /// Plans an atomic Strip-and-Delete of a misassigned or typo booklet: strips
+  /// all SI numbers and void entries belonging to [bookletId] from the source
+  /// salesman's affected transactions and deletes the booklet completely.
+  static BookletTransferResult planBookletForceDelete({
+    required SalesmanSiBookletState sourceState,
+    required String bookletId,
+    required Map<String, List<RouteTransaction>> sourceTransactionsByRouteId,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final sourceIdx = sourceState.booklets.indexWhere((b) => b.id == bookletId);
+    if (sourceIdx < 0) {
+      throw StateError('Selected booklet no longer exists.');
+    }
+    final booklet = sourceState.booklets[sourceIdx];
+
+    final stripped = previewBookletStrip(
+      booklet: booklet,
+      transactionsByRouteId: sourceTransactionsByRouteId,
+    );
+
+    final updatedSourceBooklets =
+        sourceState.booklets.where((b) => b.id != booklet.id).toList();
+    final retainedSourceVoids = sourceState.recentVoids.where((v) {
+      final match = (v.bookletId != null && v.bookletId == booklet.id) ||
+          (v.numericValue > 0 && booklet.containsNumber(v.numericValue));
+      return !match;
+    }).toList();
+
+    final updatedSourceState = sourceState.copyWith(
+      revision: sourceState.revision + 1,
+      booklets: updatedSourceBooklets,
+      recentVoids: retainedSourceVoids,
+      updatedAt: timestamp,
+      hasPendingSync: false,
+    );
+
+    return BookletTransferResult(
+      updatedSourceState: updatedSourceState,
+      removedSourceBookletId: booklet.id,
+      strippedTransactions: stripped,
+    );
   }
 
   static List<String?> _normalizedPageList(RouteTransaction tx) {
