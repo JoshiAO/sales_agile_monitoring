@@ -17,6 +17,7 @@ import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart'
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/transaction_import_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/transactions_analytics_view.dart';
 
 enum _SalesmanSortOption {
   nameAsc,
@@ -56,6 +57,8 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
   Map<String, List<RouteTransaction>> _transactionsBySalesman = {};
   Map<String, List<SalesRoute>> _routesBySalesman = {};
   String? _selectedSalesmanId;
+  bool _isAnalyticsMode = false;
+  int _analyticsRefreshNonce = 0;
   bool _isLoading = true;
   bool _isExporting = false;
   String? _errorMessage;
@@ -1394,6 +1397,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
       );
     }
 
+    final currentUser = context.watch<AuthProvider>().currentUser;
     final visibleSalesmen = _sortedFilteredSalesmen(
       _coveredSalesmen,
       query: _searchQuery,
@@ -1405,20 +1409,66 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Transactions'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: OutlinedButton.icon(
-              onPressed: _showDateSelectionDialog,
-              icon: const Icon(Icons.date_range, size: 18),
-              label: Text(_dateRangeLabel()),
+        title: Row(
+          children: [
+            Text(_isAnalyticsMode ? 'Transactions Analytics' : 'Transactions'),
+            const SizedBox(width: 16),
+            SegmentedButton<bool>(
+              showSelectedIcon: false,
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: WidgetStateProperty.all(
+                  const EdgeInsets.symmetric(horizontal: 10),
+                ),
+              ),
+              segments: const [
+                ButtonSegment<bool>(
+                  value: false,
+                  icon: Icon(Icons.receipt_long_outlined, size: 16),
+                  label: Text('Transactions', style: TextStyle(fontSize: 12.5)),
+                ),
+                ButtonSegment<bool>(
+                  value: true,
+                  icon: Icon(Icons.analytics_outlined, size: 16),
+                  label: Text('Analytics', style: TextStyle(fontSize: 12.5)),
+                ),
+              ],
+              selected: {_isAnalyticsMode},
+              onSelectionChanged: (sel) {
+                final next = sel.first;
+                if (next != _isAnalyticsMode) {
+                  setState(() => _isAnalyticsMode = next);
+                }
+              },
             ),
-          ),
-          const SizedBox(width: 8),
+          ],
+        ),
+        actions: [
+          if (!_isAnalyticsMode) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: OutlinedButton.icon(
+                onPressed: _showDateSelectionDialog,
+                icon: const Icon(Icons.date_range, size: 18),
+                label: Text(_dateRangeLabel()),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           IconButton(
-            tooltip: 'Refresh Transactions',
-            onPressed: _isLoading ? null : _loadData,
+            tooltip: _isAnalyticsMode
+                ? 'Refresh Analytics'
+                : 'Refresh Transactions',
+            onPressed: _isLoading
+                ? null
+                : () {
+                    if (_isAnalyticsMode) {
+                      setState(() => _analyticsRefreshNonce++);
+                    } else {
+                      _loadData();
+                    }
+                  },
             icon: const Icon(Icons.refresh),
           ),
           const SizedBox(width: 8),
@@ -1444,7 +1494,20 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                     ],
                   ),
                 )
-              : LayoutBuilder(
+              : (_isAnalyticsMode && currentUser != null)
+                  ? TransactionsAnalyticsView(
+                      currentUser: currentUser,
+                      coveredSalesmen: _coveredSalesmen,
+                      initialSalesmanId: _selectedSalesmanId,
+                      initialDate: _endDate,
+                      refreshNonce: _analyticsRefreshNonce,
+                      onSelectedSalesmanChanged: (uid) {
+                        if (uid != null && uid != _selectedSalesmanId) {
+                          setState(() => _selectedSalesmanId = uid);
+                        }
+                      },
+                    )
+                  : LayoutBuilder(
                   builder: (context, constraints) {
                     if (constraints.maxWidth < 760) {
                       return Column(

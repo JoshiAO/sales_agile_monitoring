@@ -1,0 +1,2222 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:intl/intl.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:compact_sales_monitoring/constants/app_constants.dart';
+import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/route_model.dart';
+import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
+import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/transactions_analytics_export_service.dart';
+import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
+
+enum _MapHighlightMode { sales, prodCalls }
+
+class _WeekCacheEntry {
+  final Set<String> loadedSalesmanIds = <String>{};
+  final List<SalesRoute> routes = <SalesRoute>[];
+  final List<AgileTarget> targets = <AgileTarget>[];
+}
+
+/// Full-width Weekly BI Analytics Dashboard embedded inside `WebTransactionsPage`
+/// when the header toggle is switched to **Analytics**.
+class TransactionsAnalyticsView extends StatefulWidget {
+  final AppUser currentUser;
+  final List<AppUser> coveredSalesmen;
+  final String? initialSalesmanId;
+  final DateTime initialDate;
+  final int refreshNonce;
+  final ValueChanged<String?>? onSelectedSalesmanChanged;
+
+  const TransactionsAnalyticsView({
+    super.key,
+    required this.currentUser,
+    required this.coveredSalesmen,
+    this.initialSalesmanId,
+    required this.initialDate,
+    this.refreshNonce = 0,
+    this.onSelectedSalesmanChanged,
+  });
+
+  @override
+  State<TransactionsAnalyticsView> createState() =>
+      _TransactionsAnalyticsViewState();
+}
+
+class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
+  static const String _allSalesmenSentinel = '__ALL_SALESMEN__';
+  static const String _allTeamsSentinel = '__ALL_TEAMS__';
+
+  static final DateFormat _dateKeyFmt = DateFormat('yyyy-MM-dd');
+  static final DateFormat _monthFmt = DateFormat('MMM yyyy');
+  static final DateFormat _dayHeaderFmt = DateFormat('EEE');
+  static final DateFormat _dayNumFmt = DateFormat('MMM d');
+  static final DateFormat _timeFmt = DateFormat('h:mm a');
+  static final NumberFormat _moneyFmt = NumberFormat('#,##0.00');
+  static final NumberFormat _compactMoneyFmt = NumberFormat('#,##0');
+
+  final FirestoreService _firestore = FirestoreService();
+  final MapController _mapController = MapController();
+
+  // In-memory per-week cache to avoid redundant Firestore reads on salesman/team switching
+  final Map<String, _WeekCacheEntry> _weekCache = {};
+  CompanySiRegistry? _bookletRegistry;
+  bool _registryLoaded = false;
+
+  // Supervisors map (for Managers & Superusers team selector when All Salesmen is chosen)
+  Map<String, String> _supervisorNames = const {};
+  bool _supervisorsLoaded = false;
+
+  late DateTime _selectedMonth;
+  late int _selectedWeek;
+  late String _selectedSalesmanKey; // salesman uid OR _allSalesmenSentinel
+  String _selectedTeamSupervisorId = _allTeamsSentinel;
+
+  _MapHighlightMode _mapMode = _MapHighlightMode.sales;
+  AnalyticsBarangayHotspot? _selectedHotspot;
+  AnalyticsTransactionPin? _selectedPin;
+
+  bool _isLoading = false;
+  String? _error;
+  TransactionsAnalyticsSnapshot? _snapshot;
+
+  bool get _canFilterByTeam =>
+      widget.currentUser.role == UserRole.superuser ||
+      widget.currentUser.role == UserRole.manager;
+
+  String get _effectiveCompanyId {
+    final c = widget.currentUser.companyId?.trim() ?? '';
+    if (c.isNotEmpty) return c;
+    for (final s in widget.coveredSalesmen) {
+      final sc = s.companyId?.trim() ?? '';
+      if (sc.isNotEmpty) return sc;
+    }
+    return '';
+  }
+
+  String _userLabel(AppUser u) {
+    final n = u.name?.trim();
+    return (n != null && n.isNotEmpty) ? n : u.email;
+  }
+
+  List<AppUser> get _sortedSalesmen {
+    final list = List<AppUser>.from(widget.coveredSalesmen)
+      ..sort(
+        (a, b) =>
+            _userLabel(a).toLowerCase().compareTo(_userLabel(b).toLowerCase()),
+      );
+    return list;
+  }
+
+  List<AppUser> get _activeScopeSalesmen {
+    if (_selectedSalesmanKey != _allSalesmenSentinel) {
+      return _sortedSalesmen
+          .where((s) => s.uid == _selectedSalesmanKey)
+          .toList();
+    }
+    if (_canFilterByTeam && _selectedTeamSupervisorId != _allTeamsSentinel) {
+      return _sortedSalesmen
+          .where((s) => (s.supervisorId ?? '').trim() == _selectedTeamSupervisorId)
+          .toList();
+    }
+    return _sortedSalesmen;
+  }
+
+  List<MapEntry<String, String>> get _availableTeams {
+    final supIds = <String>{};
+    for (final s in widget.coveredSalesmen) {
+      final sid = s.supervisorId?.trim() ?? '';
+      if (sid.isNotEmpty) supIds.add(sid);
+    }
+    final list = supIds
+        .map(
+          (id) => MapEntry<String, String>(
+            id,
+            _supervisorNames[id] ?? 'Team ($id)',
+          ),
+        )
+        .toList()
+      ..sort((a, b) => a.value.toLowerCase().compareTo(b.value.toLowerCase()));
+    return list;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedMonth = DateTime(widget.initialDate.year, widget.initialDate.month, 1);
+    _selectedWeek = TransactionsAnalyticsService.weekIndexForDate(
+      widget.initialDate,
+      _selectedMonth,
+    );
+    final initId = widget.initialSalesmanId;
+    if (initId != null &&
+        widget.coveredSalesmen.any((s) => s.uid == initId)) {
+      _selectedSalesmanKey = initId;
+    } else if (widget.coveredSalesmen.isNotEmpty) {
+      _selectedSalesmanKey = _sortedSalesmen.first.uid;
+    } else {
+      _selectedSalesmanKey = _allSalesmenSentinel;
+    }
+    _loadCurrentScope();
+  }
+
+  @override
+  void didUpdateWidget(covariant TransactionsAnalyticsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshNonce != widget.refreshNonce) {
+      _weekCache.clear();
+      _registryLoaded = false;
+      _loadCurrentScope(forceRefresh: true);
+    }
+  }
+
+  Future<void> _ensureSupervisorsLoaded() async {
+    if (!_canFilterByTeam || _supervisorsLoaded) return;
+    _supervisorsLoaded = true;
+    try {
+      final sups = _effectiveCompanyId.isNotEmpty
+          ? await _firestore.getUsersByRoleAndCompany(
+              UserRole.supervisor,
+              _effectiveCompanyId,
+            )
+          : await _firestore.getUsersByRole(UserRole.supervisor);
+      if (!mounted) return;
+      _supervisorNames = {
+        for (final u in sups) u.uid: _userLabel(u),
+      };
+    } catch (_) {
+      // Non-blocking fallback
+    }
+  }
+
+  Future<void> _ensureRegistryLoaded() async {
+    if (_registryLoaded) return;
+    _registryLoaded = true;
+    if (_effectiveCompanyId.isEmpty) return;
+    try {
+      _bookletRegistry =
+          await _firestore.getCompanySiRegistry(_effectiveCompanyId);
+    } catch (_) {
+      _bookletRegistry = null;
+    }
+  }
+
+  Future<void> _loadCurrentScope({bool forceRefresh = false}) async {
+    final scopeSalesmen = _activeScopeSalesmen;
+    final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
+      _selectedMonth,
+      _selectedWeek,
+    );
+    final startStr = _dateKeyFmt.format(weekDays.first);
+    final endStr = _dateKeyFmt.format(weekDays.last);
+    final weekKey = '${startStr}_$endStr';
+
+    setState(() {
+      _isLoading = true;
+      _error = null;
+      _selectedHotspot = null;
+      _selectedPin = null;
+    });
+
+    try {
+      await Future.wait([
+        _ensureRegistryLoaded(),
+        _ensureSupervisorsLoaded(),
+      ]);
+
+      final cache = forceRefresh
+          ? (_weekCache[weekKey] = _WeekCacheEntry())
+          : _weekCache.putIfAbsent(weekKey, () => _WeekCacheEntry());
+
+      final missingIds = scopeSalesmen
+          .map((s) => s.uid)
+          .where((id) => !cache.loadedSalesmanIds.contains(id))
+          .toList();
+
+      if (missingIds.isNotEmpty) {
+        final routesFuture = _firestore.getRoutesBySalesmenAndDateRange(
+          salesmanIds: missingIds,
+          startDate: startStr,
+          endDate: endStr,
+        );
+        final targetsFuture = _firestore
+            .getAgileTargetsForSalesmenRange(
+              salesmanIds: missingIds,
+              startDate: startStr,
+              endDate: endStr,
+            )
+            .catchError((_) => const <AgileTarget>[]);
+
+        final fetched = await Future.wait<Object>([
+          routesFuture,
+          targetsFuture,
+        ]);
+        final fetchedRoutes = fetched[0] as List<SalesRoute>;
+        final fetchedTargets = fetched[1] as List<AgileTarget>;
+
+        cache.routes.addAll(fetchedRoutes);
+        cache.targets.addAll(fetchedTargets);
+        cache.loadedSalesmanIds.addAll(missingIds);
+      }
+
+      if (!mounted) return;
+      _recomputeSnapshot(cache: cache, weekDays: weekDays);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Failed to load analytics: $e';
+        _isLoading = false;
+      });
+    }
+  }
+
+  void _recomputeSnapshot({
+    required _WeekCacheEntry cache,
+    required List<DateTime> weekDays,
+  }) {
+    final scopeSalesmen = _activeScopeSalesmen;
+    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+      _selectedMonth,
+      _selectedWeek,
+    );
+
+    String title;
+    String subtitle;
+    if (_selectedSalesmanKey != _allSalesmenSentinel &&
+        scopeSalesmen.length == 1) {
+      final s = scopeSalesmen.first;
+      title = _userLabel(s);
+      subtitle = '${s.email}  •  $weekLabel';
+    } else if (_canFilterByTeam &&
+        _selectedTeamSupervisorId != _allTeamsSentinel) {
+      final teamName =
+          _supervisorNames[_selectedTeamSupervisorId] ?? 'Selected Team';
+      title = 'All Salesmen — $teamName';
+      subtitle = '${scopeSalesmen.length} Van Ex-Truck salesman(s)  •  $weekLabel';
+    } else {
+      title = 'All Salesmen (${scopeSalesmen.length})';
+      subtitle = 'All Covered Teams  •  $weekLabel';
+    }
+
+    final snapshot = TransactionsAnalyticsService.compute(
+      salesmen: scopeSalesmen,
+      weekDays: weekDays,
+      routes: cache.routes,
+      targets: cache.targets,
+      bookletRegistry: _bookletRegistry,
+      scopeTitle: title,
+      scopeSubtitle: subtitle,
+    );
+
+    setState(() {
+      _snapshot = snapshot;
+      _isLoading = false;
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _fitMapToPins(snapshot);
+    });
+  }
+
+  void _fitMapToPins(TransactionsAnalyticsSnapshot snap) {
+    if (snap.geoPins.isEmpty) return;
+    double minLat = snap.geoPins.first.lat;
+    double maxLat = snap.geoPins.first.lat;
+    double minLon = snap.geoPins.first.lon;
+    double maxLon = snap.geoPins.first.lon;
+    for (final p in snap.geoPins) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+    try {
+      if ((maxLat - minLat).abs() < 0.0005 &&
+          (maxLon - minLon).abs() < 0.0005) {
+        _mapController.move(LatLng(minLat, minLon), 14.2);
+      } else {
+        _mapController.fitCamera(
+          CameraFit.bounds(
+            bounds: LatLngBounds(
+              LatLng(minLat, minLon),
+              LatLng(maxLat, maxLon),
+            ),
+            padding: const EdgeInsets.all(42),
+            maxZoom: 15.0,
+          ),
+        );
+      }
+    } catch (_) {
+      // Map not mounted yet on initial frame
+    }
+  }
+
+  void _handleExportExcel() {
+    final snap = _snapshot;
+    if (snap == null) return;
+    try {
+      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+        _selectedMonth,
+        _selectedWeek,
+      );
+      final fileName = TransactionsAnalyticsExportService.downloadAnalyticsExcel(
+        snapshot: snap,
+        weekLabel: weekLabel,
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Exported BI Analytics: $fileName')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to export analytics: $e')),
+      );
+    }
+  }
+
+  void _showRankingsModal({
+    required String title,
+    required List<({String name, String subtitle, double sales, int count, String countLabel})>
+        entries,
+  }) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+        content: SizedBox(
+          width: 480,
+          height: 420,
+          child: entries.isEmpty
+              ? const Center(child: Text('No data in selected week.'))
+              : ListView.separated(
+                  itemCount: entries.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final e = entries[idx];
+                    return ListTile(
+                      dense: true,
+                      leading: CircleAvatar(
+                        radius: 14,
+                        backgroundColor: idx == 0
+                            ? Colors.amber.shade100
+                            : Colors.teal.shade50,
+                        child: Text(
+                          '#${idx + 1}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: idx == 0
+                                ? Colors.amber.shade900
+                                : Colors.teal.shade800,
+                          ),
+                        ),
+                      ),
+                      title: Text(
+                        e.name,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13,
+                        ),
+                      ),
+                      subtitle: e.subtitle.isNotEmpty
+                          ? Text(e.subtitle, style: const TextStyle(fontSize: 11.5))
+                          : null,
+                      trailing: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            '₱${_moneyFmt.format(e.sales)}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 13,
+                              color: Colors.teal.shade800,
+                            ),
+                          ),
+                          Text(
+                            '${e.count} ${e.countLabel}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.grey.shade600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final months = TransactionsAnalyticsService.monthOptions(_selectedMonth);
+    final totalWeeks = TransactionsAnalyticsService.weeksInMonth(_selectedMonth);
+    final snap = _snapshot;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Top BI Control Bar (Salesman + Team selector on left; Month + Week + Export Excel on right)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+          ),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              // Left: Active Scope + Salesman & Team pickers
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        snap?.scopeTitle ?? 'Transactions Analytics',
+                        style: const TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        snap?.scopeSubtitle ??
+                            TransactionsAnalyticsService.formatWeekLabel(
+                              _selectedMonth,
+                              _selectedWeek,
+                            ),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey.shade600,
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(
+                    width: 230,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _selectedSalesmanKey,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Salesman',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 9,
+                        ),
+                      ),
+                      items: [
+                        DropdownMenuItem<String>(
+                          value: _allSalesmenSentinel,
+                          child: Text(
+                            'All Salesmen (${widget.coveredSalesmen.length})',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        for (final s in _sortedSalesmen)
+                          DropdownMenuItem<String>(
+                            value: s.uid,
+                            child: Text(
+                              _userLabel(s),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (val) {
+                        if (val == null || val == _selectedSalesmanKey) return;
+                        setState(() {
+                          _selectedSalesmanKey = val;
+                          if (val != _allSalesmenSentinel) {
+                            _selectedTeamSupervisorId = _allTeamsSentinel;
+                          }
+                        });
+                        widget.onSelectedSalesmanChanged?.call(
+                          val == _allSalesmenSentinel ? null : val,
+                        );
+                        _loadCurrentScope();
+                      },
+                    ),
+                  ),
+                  if (_selectedSalesmanKey == _allSalesmenSentinel &&
+                      _canFilterByTeam &&
+                      _availableTeams.isNotEmpty)
+                    SizedBox(
+                      width: 210,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _selectedTeamSupervisorId,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Team (Supervisor)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                        ),
+                        items: [
+                          const DropdownMenuItem<String>(
+                            value: _allTeamsSentinel,
+                            child: Text(
+                              'All Teams',
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          for (final team in _availableTeams)
+                            DropdownMenuItem<String>(
+                              value: team.key,
+                              child: Text(
+                                team.value,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: (val) {
+                          if (val == null || val == _selectedTeamSupervisorId) {
+                            return;
+                          }
+                          setState(() => _selectedTeamSupervisorId = val);
+                          _loadCurrentScope();
+                        },
+                      ),
+                    ),
+                ],
+              ),
+
+              // Right: Month + Week + Export Excel (exact Calls View style!)
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 138,
+                    child: DropdownButtonFormField<DateTime>(
+                      initialValue: _selectedMonth,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Month',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 9,
+                        ),
+                      ),
+                      items: months
+                          .map(
+                            (m) => DropdownMenuItem<DateTime>(
+                              value: m,
+                              child: Text(_monthFmt.format(m)),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (m) {
+                        if (m == null) return;
+                        setState(() {
+                          _selectedMonth = m;
+                          _selectedWeek = 1;
+                        });
+                        _loadCurrentScope();
+                      },
+                    ),
+                  ),
+                  SizedBox(
+                    width: 225,
+                    child: DropdownButtonFormField<int>(
+                      initialValue: _selectedWeek.clamp(1, totalWeeks),
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Week',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 9,
+                        ),
+                      ),
+                      items: List.generate(
+                        totalWeeks,
+                        (i) => DropdownMenuItem<int>(
+                          value: i + 1,
+                          child: Text(
+                            TransactionsAnalyticsService.formatWeekLabel(
+                              _selectedMonth,
+                              i + 1,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                      onChanged: (w) {
+                        if (w == null || w == _selectedWeek) return;
+                        setState(() => _selectedWeek = w);
+                        _loadCurrentScope();
+                      },
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: (snap == null || _isLoading)
+                        ? null
+                        : _handleExportExcel,
+                    icon: const Icon(Icons.download_rounded, size: 18),
+                    label: const Text('Export Excel'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+
+        // Main Scrollable BI Body
+        Expanded(
+          child: _isLoading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _error!,
+                            style: const TextStyle(color: Colors.red),
+                          ),
+                          const SizedBox(height: 10),
+                          FilledButton(
+                            onPressed: () =>
+                                _loadCurrentScope(forceRefresh: true),
+                            child: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    )
+                  : snap == null
+                      ? const Center(child: Text('No analytics data available.'))
+                      : SingleChildScrollView(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _buildTopThreeColumnBand(snap),
+                              const SizedBox(height: 18),
+                              _buildFirstLastCallGrid(snap),
+                              const SizedBox(height: 16),
+                              _buildSttWeeklyGrid(snap),
+                              const SizedBox(height: 16),
+                              _buildProdCallsWeeklyGrid(snap),
+                              const SizedBox(height: 12),
+                            ],
+                          ),
+                        ),
+        ),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Top 3-Column BI Band (Left 2x3 KPIs | Center Map Analysis | Right 2x3 Highs)
+  // ---------------------------------------------------------------------------
+  Widget _buildTopThreeColumnBand(TransactionsAnalyticsSnapshot snap) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 1080;
+        final leftGrid = _buildLeftKpiGrid(snap);
+        final mapPanel = _buildMapAnalysisPanel(snap, height: isWide ? 360 : 320);
+        final rightGrid = _buildRightHighlightGrid(snap);
+
+        if (isWide) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 30, child: leftGrid),
+              const SizedBox(width: 14),
+              Expanded(flex: 40, child: mapPanel),
+              const SizedBox(width: 14),
+              Expanded(flex: 30, child: rightGrid),
+            ],
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            leftGrid,
+            const SizedBox(height: 12),
+            mapPanel,
+            const SizedBox(height: 12),
+            rightGrid,
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildLeftKpiGrid(TransactionsAnalyticsSnapshot snap) {
+    final activeDaysNote = snap.activeSellingDays > 0
+        ? '${snap.activeSellingDays} active day(s)'
+        : 'No selling days';
+    final siPageSub = snap.voidedSiPages > 0
+        ? '${snap.assignedSiPages} used + ${snap.voidedSiPages} voided'
+        : '${snap.totalInvoices} invoice(s)';
+
+    return Column(
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Total Weekly Sales',
+                value: '₱${_moneyFmt.format(snap.totalWeeklySales)}',
+                subtitle: '${snap.totalInvoices} invoice(s)',
+                icon: Icons.payments_outlined,
+                accent: Colors.teal.shade700,
+                highlight: true,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Average Daily Sales',
+                value: '₱${_moneyFmt.format(snap.averageDailySales)}',
+                subtitle: activeDaysNote,
+                icon: Icons.show_chart_rounded,
+                accent: Colors.teal.shade800,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Total Weekly Customers',
+                value: '${snap.totalWeeklyCustomers}',
+                subtitle: 'Weekly Prod. Calls',
+                icon: Icons.storefront_outlined,
+                accent: Colors.indigo.shade700,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Average Daily Customers',
+                value: snap.averageDailyCustomers.toStringAsFixed(1),
+                subtitle: activeDaysNote,
+                icon: Icons.groups_outlined,
+                accent: Colors.indigo.shade800,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Total SI Booklet Used',
+                value: '${snap.totalSiBookletsUsed}',
+                subtitle: 'Distinct booklets',
+                icon: Icons.menu_book_outlined,
+                accent: Colors.deepPurple.shade700,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'Total Numbers of SI Page Used',
+                value: '${snap.totalSiPagesUsed}',
+                subtitle: siPageSub,
+                icon: Icons.receipt_long_outlined,
+                accent: Colors.red.shade700,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRightHighlightGrid(TransactionsAnalyticsSnapshot snap) {
+    final topCity = snap.highestCity;
+    final topBrgy = snap.highestBarangay;
+    final topCust = snap.highestCustomer;
+
+    void openCityRankings() => _showRankingsModal(
+          title: 'Top Cities — Weekly Sales',
+          entries: snap.cityRankings
+              .map(
+                (c) => (
+                  name: c.city,
+                  subtitle: '${c.productiveCalls} prod. call(s)',
+                  sales: c.totalSales,
+                  count: c.invoiceCount,
+                  countLabel: 'inv',
+                ),
+              )
+              .toList(),
+        );
+
+    void openBrgyRankings() => _showRankingsModal(
+          title: 'Top Barangays — Weekly Sales & Calls',
+          entries: snap.barangayHotspots
+              .map(
+                (b) => (
+                  name: b.barangay,
+                  subtitle: '${b.city}  •  ${b.productiveCalls} prod. call(s)',
+                  sales: b.totalSales,
+                  count: b.invoiceCount,
+                  countLabel: 'inv',
+                ),
+              )
+              .toList(),
+        );
+
+    void openCustomerRankings() => _showRankingsModal(
+          title: 'Top Customers — Weekly Sales',
+          entries: snap.customerRankings
+              .take(50)
+              .map(
+                (c) => (
+                  name: c.customerName,
+                  subtitle: '${c.barangay}, ${c.city}',
+                  sales: c.totalSales,
+                  count: c.invoiceCount,
+                  countLabel: 'inv',
+                ),
+              )
+              .toList(),
+        );
+
+    return Column(
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST CITY',
+                value: topCity?.city ?? '—',
+                subtitle: topCity != null
+                    ? '${topCity.productiveCalls} prod. call(s)'
+                    : 'No data',
+                icon: Icons.location_city_outlined,
+                accent: Colors.blue.shade800,
+                compactValue: true,
+                onTap: openCityRankings,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST CITY SALE',
+                value: topCity != null
+                    ? '₱${_moneyFmt.format(topCity.totalSales)}'
+                    : '₱0.00',
+                subtitle: 'Tap to rank cities',
+                icon: Icons.trending_up_rounded,
+                accent: Colors.blue.shade700,
+                onTap: openCityRankings,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST BARANGAY',
+                value: topBrgy?.barangay ?? '—',
+                subtitle: topBrgy != null
+                    ? '${topBrgy.city}  •  ${topBrgy.productiveCalls} calls'
+                    : 'No data',
+                icon: Icons.place_outlined,
+                accent: Colors.deepOrange.shade700,
+                compactValue: true,
+                onTap: openBrgyRankings,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST BRGY SALE',
+                value: topBrgy != null
+                    ? '₱${_moneyFmt.format(topBrgy.totalSales)}'
+                    : '₱0.00',
+                subtitle: 'Tap to rank barangays',
+                icon: Icons.local_fire_department_outlined,
+                accent: Colors.deepOrange.shade800,
+                onTap: openBrgyRankings,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST CUSTOMER',
+                value: topCust?.customerName ?? '—',
+                subtitle: topCust != null
+                    ? '${topCust.invoiceCount} invoice(s) • ${topCust.barangay}'
+                    : 'No data',
+                icon: Icons.emoji_events_outlined,
+                accent: Colors.amber.shade900,
+                compactValue: true,
+                onTap: openCustomerRankings,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _BiKpiCard(
+                title: 'HIGHEST CUSTOMER SALE',
+                value: topCust != null
+                    ? '₱${_moneyFmt.format(topCust.totalSales)}'
+                    : '₱0.00',
+                subtitle: 'Tap to rank customers',
+                icon: Icons.star_outline_rounded,
+                accent: Colors.amber.shade800,
+                onTap: openCustomerRankings,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Center Interactive Map Analysis (Geo Pins + Barangay Hotspots)
+  // ---------------------------------------------------------------------------
+  Widget _buildMapAnalysisPanel(
+    TransactionsAnalyticsSnapshot snap, {
+    required double height,
+  }) {
+    final hotspotsWithGeo =
+        snap.barangayHotspots.where((h) => h.hasCentroid).toList();
+    final maxSales = hotspotsWithGeo.isEmpty
+        ? 1.0
+        : hotspotsWithGeo.map((h) => h.totalSales).reduce(math.max);
+    final maxProd = hotspotsWithGeo.isEmpty
+        ? 1
+        : hotspotsWithGeo.map((h) => h.productiveCalls).reduce(math.max);
+
+    final sortedTop3 = List<AnalyticsBarangayHotspot>.from(hotspotsWithGeo)
+      ..sort((a, b) => _mapMode == _MapHighlightMode.sales
+          ? a.salesRank.compareTo(b.salesRank)
+          : a.prodCallsRank.compareTo(b.prodCallsRank));
+
+    // Default map center: Cabanatuan City, Nueva Ecija
+    final initialCenter = snap.geoPins.isNotEmpty
+        ? LatLng(snap.geoPins.first.lat, snap.geoPins.first.lon)
+        : const LatLng(15.4865, 120.9679);
+
+    return Container(
+      height: height,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade300),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.04),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          FlutterMap(
+            mapController: _mapController,
+            options: MapOptions(
+              initialCenter: initialCenter,
+              initialZoom: 11.5,
+              onTap: (_, _) {
+                if (_selectedHotspot != null || _selectedPin != null) {
+                  setState(() {
+                    _selectedHotspot = null;
+                    _selectedPin = null;
+                  });
+                }
+              },
+            ),
+            children: [
+              TileLayer(
+                urlTemplate: AppConstants.osmTileUrl,
+                userAgentPackageName: AppConstants.osmUserAgentPackage,
+              ),
+              // Glowing proportional Barangay Hotspot Circles
+              if (hotspotsWithGeo.isNotEmpty)
+                CircleLayer(
+                  circles: [
+                    for (final h in hotspotsWithGeo) ...[
+                      () {
+                        final ratio = _mapMode == _MapHighlightMode.sales
+                            ? (maxSales > 0 ? h.totalSales / maxSales : 0.0)
+                            : (maxProd > 0 ? h.productiveCalls / maxProd : 0.0);
+                        final rank = _mapMode == _MapHighlightMode.sales
+                            ? h.salesRank
+                            : h.prodCallsRank;
+                        final baseColor = rank == 1
+                            ? Colors.deepOrange.shade600
+                            : (rank <= 3
+                                ? Colors.amber.shade700
+                                : Colors.teal.shade600);
+                        final radiusPx = 18.0 + (ratio.clamp(0.0, 1.0) * 32.0);
+                        return CircleMarker(
+                          point: LatLng(h.centroidLat!, h.centroidLon!),
+                          radius: radiusPx,
+                          useRadiusInMeter: false,
+                          color: baseColor.withValues(alpha: 0.22 + ratio * 0.22),
+                          borderColor: baseColor.withValues(alpha: 0.85),
+                          borderStrokeWidth: rank == 1 ? 2.4 : 1.5,
+                        );
+                      }(),
+                    ],
+                  ],
+                ),
+              // Individual Transaction Geo-Pins
+              if (snap.geoPins.isNotEmpty)
+                MarkerLayer(
+                  markers: [
+                    for (final pin in snap.geoPins)
+                      Marker(
+                        point: LatLng(pin.lat, pin.lon),
+                        width: 18,
+                        height: 18,
+                        child: GestureDetector(
+                          onTap: () {
+                            setState(() {
+                              _selectedPin = pin;
+                              _selectedHotspot = null;
+                            });
+                          },
+                          child: Tooltip(
+                            message:
+                                '${pin.transaction.customerName} • ₱${_moneyFmt.format(pin.transaction.totalAmount)}',
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: Colors.teal.shade700,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 2,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.25),
+                                    blurRadius: 3,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              // Barangay Rank Badges (clickable to inspect Barangay breakdown)
+              if (hotspotsWithGeo.isNotEmpty)
+                MarkerLayer(
+                  markers: [
+                    for (final h in hotspotsWithGeo.take(12))
+                      () {
+                        final rank = _mapMode == _MapHighlightMode.sales
+                            ? h.salesRank
+                            : h.prodCallsRank;
+                        final badgeColor = rank == 1
+                            ? Colors.deepOrange.shade700
+                            : (rank <= 3
+                                ? Colors.amber.shade900
+                                : Colors.teal.shade800);
+                        return Marker(
+                          point: LatLng(h.centroidLat!, h.centroidLon!),
+                          width: 34,
+                          height: 22,
+                          child: GestureDetector(
+                            onTap: () {
+                              setState(() {
+                                _selectedHotspot = h;
+                                _selectedPin = null;
+                              });
+                            },
+                            child: Container(
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: badgeColor,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: Colors.white, width: 1.5),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.25),
+                                    blurRadius: 4,
+                                  ),
+                                ],
+                              ),
+                              child: Text(
+                                '#$rank',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      }(),
+                  ],
+                ),
+            ],
+          ),
+
+          // Top Floating Overlay Bar
+          Positioned(
+            top: 10,
+            left: 10,
+            right: 10,
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.94),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.grey.shade300),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.map_outlined,
+                        size: 16,
+                        color: Colors.teal.shade800,
+                      ),
+                      const SizedBox(width: 6),
+                      const Text(
+                        'MAP ANALYSIS',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${snap.geoPins.length} pin(s)',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.grey.shade700,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.94),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.grey.shade300),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _MapModePill(
+                        label: 'By Sales',
+                        selected: _mapMode == _MapHighlightMode.sales,
+                        onTap: () =>
+                            setState(() => _mapMode = _MapHighlightMode.sales),
+                      ),
+                      _MapModePill(
+                        label: 'By Prod. Calls',
+                        selected: _mapMode == _MapHighlightMode.prodCalls,
+                        onTap: () => setState(
+                          () => _mapMode = _MapHighlightMode.prodCalls,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Material(
+                  color: Colors.white.withValues(alpha: 0.94),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    side: BorderSide(color: Colors.grey.shade300),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => _fitMapToPins(snap),
+                    child: const Padding(
+                      padding: EdgeInsets.all(6),
+                      child: Tooltip(
+                        message: 'Fit All Pins',
+                        child: Icon(Icons.my_location_rounded, size: 16),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Empty geo-pins overlay notice
+          if (snap.geoPins.isEmpty)
+            Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.grey.shade300),
+                ),
+                child: Text(
+                  snap.totalInvoices == 0
+                      ? 'No transactions recorded in this week.'
+                      : 'Transactions in this week have no GPS coordinates (manual/imported).',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.grey.shade800,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+
+          // Interactive Popup Card for Selected Barangay Hotspot or Transaction Pin
+          if (_selectedHotspot != null)
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 44,
+              child: _buildHotspotPopup(_selectedHotspot!),
+            )
+          else if (_selectedPin != null)
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 44,
+              child: _buildPinPopup(_selectedPin!),
+            ),
+
+          // Bottom Floating Top-3 Barangay Legend Strip
+          if (sortedTop3.isNotEmpty)
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 8,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final h in sortedTop3.take(3)) ...[
+                      GestureDetector(
+                        onTap: () {
+                          setState(() {
+                            _selectedHotspot = h;
+                            _selectedPin = null;
+                          });
+                          if (h.hasCentroid) {
+                            _mapController.move(
+                              LatLng(h.centroidLat!, h.centroidLon!),
+                              14.0,
+                            );
+                          }
+                        },
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.95),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: (_mapMode == _MapHighlightMode.sales
+                                          ? h.salesRank
+                                          : h.prodCallsRank) ==
+                                      1
+                                  ? Colors.deepOrange.shade400
+                                  : Colors.teal.shade300,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '#${_mapMode == _MapHighlightMode.sales ? h.salesRank : h.prodCallsRank} ${h.barangay}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _mapMode == _MapHighlightMode.sales
+                                    ? '₱${_compactMoneyFmt.format(h.totalSales)}'
+                                    : '${h.productiveCalls} calls',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.teal.shade800,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHotspotPopup(AnalyticsBarangayHotspot h) {
+    return Material(
+      elevation: 4,
+      borderRadius: BorderRadius.circular(10),
+      color: Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.local_fire_department_rounded,
+                  size: 16,
+                  color: Colors.deepOrange.shade700,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${h.barangay} (${h.city})',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Text(
+                  'Sales #${h.salesRank} • Calls #${h.prodCallsRank}',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.deepOrange.shade800,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                InkWell(
+                  onTap: () => setState(() => _selectedHotspot = null),
+                  child: const Icon(Icons.close, size: 16),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Sales: ₱${_moneyFmt.format(h.totalSales)}  •  Prod. Calls: ${h.productiveCalls}  •  Invoices: ${h.invoiceCount}',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: Colors.teal.shade800,
+              ),
+            ),
+            if (h.topCustomers.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Top: ${h.topCustomers.take(3).map((c) => '${c.customerName} (₱${_compactMoneyFmt.format(c.totalSales)})').join(' · ')}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPinPopup(AnalyticsTransactionPin pin) {
+    final tx = pin.transaction;
+    return Material(
+      elevation: 4,
+      borderRadius: BorderRadius.circular(10),
+      color: Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Row(
+          children: [
+            Icon(Icons.storefront_rounded, size: 18, color: Colors.teal.shade700),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    tx.customerName,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    '${tx.routeDate} • ${tx.invoiceCode} • ${pin.barangay}, ${pin.city}',
+                    style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '₱${_moneyFmt.format(tx.totalAmount)}',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                color: Colors.teal.shade800,
+              ),
+            ),
+            const SizedBox(width: 6),
+            InkWell(
+              onTap: () => setState(() => _selectedPin = null),
+              child: const Icon(Icons.close, size: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bottom 3 Weekly Grids (First/Last Call, STT, Productive Calls)
+  // ---------------------------------------------------------------------------
+  Widget _buildFirstLastCallGrid(TransactionsAnalyticsSnapshot snap) {
+    return _BiWeeklyGridCard(
+      title: 'First Call and Last Call',
+      icon: Icons.access_time_filled_rounded,
+      accent: Colors.teal.shade700,
+      weekDays: snap.weekDays,
+      summaryHeader: 'Completed',
+      dayHeaderFmt: _dayHeaderFmt,
+      dayNumFmt: _dayNumFmt,
+      rows: [
+        for (final row in snap.salesmanRows)
+          _BiWeeklyGridRowData(
+            label: row.salesmanLabel,
+            dayCells: [
+              for (final cell in row.days) _buildCallStatusCell(cell),
+            ],
+            summaryCell: Container(
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              child: Text(
+                '${row.completedCallDays} / 7',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.teal.shade800,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildCallStatusCell(AnalyticsDayCell cell) {
+    Color bg;
+    Color fg;
+    String line1;
+    String line2;
+
+    if (cell.isFuture) {
+      bg = Colors.grey.shade100;
+      fg = Colors.grey.shade500;
+      line1 = '—';
+      line2 = '';
+    } else if (cell.hasFirstCall && cell.hasLastCall) {
+      bg = const Color(0xFFE6F4EA);
+      fg = const Color(0xFF137333);
+      line1 = cell.firstCallTime != null
+          ? 'FC ${_timeFmt.format(cell.firstCallTime!.toLocal())}'
+          : 'FC ✓';
+      line2 = cell.lastCallTime != null
+          ? 'LC ${_timeFmt.format(cell.lastCallTime!.toLocal())}'
+          : 'LC ✓';
+    } else if (cell.hasFirstCall) {
+      bg = const Color(0xFFFEF7E0);
+      fg = const Color(0xFFB06000);
+      line1 = cell.firstCallTime != null
+          ? 'FC ${_timeFmt.format(cell.firstCallTime!.toLocal())}'
+          : 'FC ✓';
+      line2 = 'LC Pending';
+    } else {
+      bg = const Color(0xFFFCE8E6);
+      fg = const Color(0xFFC5221F);
+      line1 = 'No Calls';
+      line2 = cell.invoiceCount > 0 ? '${cell.invoiceCount} inv' : '';
+    }
+
+    return Container(
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            line1,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+          if (line2.isNotEmpty)
+            Text(
+              line2,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+                color: fg.withValues(alpha: 0.9),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSttWeeklyGrid(TransactionsAnalyticsSnapshot snap) {
+    final rows = <_BiWeeklyGridRowData>[
+      for (final row in snap.salesmanRows)
+        _BiWeeklyGridRowData(
+          label: row.salesmanLabel,
+          dayCells: [
+            for (final cell in row.days) _buildSttDayCell(cell),
+          ],
+          summaryCell: _buildSttSummaryCell(
+            actual: row.totalActualStt,
+            target: row.totalTargetStt,
+            pct: row.weeklySttPct,
+          ),
+        ),
+    ];
+
+    if (snap.salesmanRows.length > 1) {
+      final grandPct = snap.grandTargetStt > 0
+          ? (snap.grandActualStt / snap.grandTargetStt) * 100.0
+          : null;
+      rows.add(
+        _BiWeeklyGridRowData(
+          label: 'TOTAL',
+          isTotalRow: true,
+          dayCells: [
+            for (final cell in snap.dailyTotals) _buildSttDayCell(cell, bold: true),
+          ],
+          summaryCell: _buildSttSummaryCell(
+            actual: snap.grandActualStt,
+            target: snap.grandTargetStt,
+            pct: grandPct,
+            bold: true,
+          ),
+        ),
+      );
+    }
+
+    return _BiWeeklyGridCard(
+      title: 'STT (Actual vs Target)',
+      icon: Icons.monetization_on_outlined,
+      accent: Colors.indigo.shade700,
+      weekDays: snap.weekDays,
+      summaryHeader: 'Weekly Total',
+      dayHeaderFmt: _dayHeaderFmt,
+      dayNumFmt: _dayNumFmt,
+      rows: rows,
+    );
+  }
+
+  Widget _buildSttDayCell(AnalyticsDayCell cell, {bool bold = false}) {
+    if (cell.isFuture) {
+      return Container(
+        color: Colors.grey.shade100,
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        alignment: Alignment.center,
+        child: Text('—', style: TextStyle(fontSize: 11, color: Colors.grey.shade500)),
+      );
+    }
+    final pct = cell.sttAchievementPct;
+    final bg = _achievementBg(pct, hasActivity: cell.actualStt > 0);
+    final fg = _achievementFg(pct, hasActivity: cell.actualStt > 0);
+
+    return Container(
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            cell.actualStt > 0 ? '₱${_compactMoneyFmt.format(cell.actualStt)}' : '₱0',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: bold ? FontWeight.w800 : FontWeight.w700,
+              color: fg,
+            ),
+          ),
+          if (cell.targetStt > 0)
+            Text(
+              'Tgt ₱${_compactMoneyFmt.format(cell.targetStt)} (${pct!.toStringAsFixed(0)}%)',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w600,
+                color: fg.withValues(alpha: 0.85),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSttSummaryCell({
+    required double actual,
+    required double target,
+    required double? pct,
+    bool bold = false,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            '₱${_moneyFmt.format(actual)}',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w800,
+              color: bold ? Colors.indigo.shade900 : Colors.teal.shade800,
+            ),
+          ),
+          if (target > 0)
+            Text(
+              'Tgt ₱${_compactMoneyFmt.format(target)} • ${pct!.toStringAsFixed(0)}%',
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: _achievementFg(pct, hasActivity: actual > 0),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProdCallsWeeklyGrid(TransactionsAnalyticsSnapshot snap) {
+    final rows = <_BiWeeklyGridRowData>[
+      for (final row in snap.salesmanRows)
+        _BiWeeklyGridRowData(
+          label: row.salesmanLabel,
+          dayCells: [
+            for (final cell in row.days) _buildProdDayCell(cell),
+          ],
+          summaryCell: _buildProdSummaryCell(
+            actual: row.totalActualProdCalls,
+            target: row.totalTargetProdCalls,
+            pct: row.weeklyProdCallsPct,
+          ),
+        ),
+    ];
+
+    if (snap.salesmanRows.length > 1) {
+      final grandPct = snap.grandTargetProdCalls > 0
+          ? (snap.grandActualProdCalls / snap.grandTargetProdCalls) * 100.0
+          : null;
+      rows.add(
+        _BiWeeklyGridRowData(
+          label: 'TOTAL',
+          isTotalRow: true,
+          dayCells: [
+            for (final cell in snap.dailyTotals)
+              _buildProdDayCell(cell, bold: true),
+          ],
+          summaryCell: _buildProdSummaryCell(
+            actual: snap.grandActualProdCalls,
+            target: snap.grandTargetProdCalls,
+            pct: grandPct,
+            bold: true,
+          ),
+        ),
+      );
+    }
+
+    return _BiWeeklyGridCard(
+      title: 'PRODUCTIVE CALLS (Actual vs Target)',
+      icon: Icons.storefront_rounded,
+      accent: Colors.deepOrange.shade700,
+      weekDays: snap.weekDays,
+      summaryHeader: 'Weekly Total',
+      dayHeaderFmt: _dayHeaderFmt,
+      dayNumFmt: _dayNumFmt,
+      rows: rows,
+    );
+  }
+
+  Widget _buildProdDayCell(AnalyticsDayCell cell, {bool bold = false}) {
+    if (cell.isFuture) {
+      return Container(
+        color: Colors.grey.shade100,
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        alignment: Alignment.center,
+        child: Text('—', style: TextStyle(fontSize: 11, color: Colors.grey.shade500)),
+      );
+    }
+    final pct = cell.prodCallsAchievementPct;
+    final bg = _achievementBg(pct, hasActivity: cell.actualProdCalls > 0);
+    final fg = _achievementFg(pct, hasActivity: cell.actualProdCalls > 0);
+
+    return Container(
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            '${cell.actualProdCalls}',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: bold ? FontWeight.w800 : FontWeight.w700,
+              color: fg,
+            ),
+          ),
+          if (cell.targetProdCalls > 0)
+            Text(
+              'Tgt ${cell.targetProdCalls} (${pct!.toStringAsFixed(0)}%)',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w600,
+                color: fg.withValues(alpha: 0.85),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProdSummaryCell({
+    required int actual,
+    required int target,
+    required double? pct,
+    bool bold = false,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            '$actual',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: bold ? Colors.deepOrange.shade900 : Colors.teal.shade800,
+            ),
+          ),
+          if (target > 0)
+            Text(
+              'Tgt $target • ${pct!.toStringAsFixed(0)}%',
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: _achievementFg(pct, hasActivity: actual > 0),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Color _achievementBg(double? pct, {required bool hasActivity}) {
+    if (pct != null) {
+      if (pct >= 100) return const Color(0xFFE6F4EA);
+      if (pct >= 75) return const Color(0xFFFEF7E0);
+      return const Color(0xFFFCE8E6);
+    }
+    return hasActivity ? Colors.teal.shade50.withValues(alpha: 0.5) : Colors.white;
+  }
+
+  Color _achievementFg(double? pct, {required bool hasActivity}) {
+    if (pct != null) {
+      if (pct >= 100) return const Color(0xFF137333);
+      if (pct >= 75) return const Color(0xFFB06000);
+      return const Color(0xFFC5221F);
+    }
+    return hasActivity ? Colors.teal.shade900 : Colors.grey.shade500;
+  }
+}
+
+class _BiKpiCard extends StatelessWidget {
+  final String title;
+  final String value;
+  final String subtitle;
+  final IconData icon;
+  final Color accent;
+  final bool highlight;
+  final bool compactValue;
+  final VoidCallback? onTap;
+
+  const _BiKpiCard({
+    required this.title,
+    required this.value,
+    required this.subtitle,
+    required this.icon,
+    required this.accent,
+    this.highlight = false,
+    this.compactValue = false,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = highlight ? accent : Colors.white;
+    final titleColor = highlight ? Colors.white70 : Colors.grey.shade700;
+    final valueColor = highlight ? Colors.white : Colors.grey.shade900;
+    final subColor = highlight ? Colors.white70 : Colors.grey.shade600;
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          height: 112,
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: highlight ? accent : Colors.grey.shade300,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: titleColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    icon,
+                    size: 16,
+                    color: highlight ? Colors.white70 : accent,
+                  ),
+                ],
+              ),
+              Text(
+                value,
+                maxLines: compactValue ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compactValue ? 15 : 19,
+                  fontWeight: FontWeight.w900,
+                  color: valueColor,
+                  height: 1.15,
+                ),
+              ),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: subColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MapModePill extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _MapModePill({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: selected ? Colors.teal.shade700 : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            color: selected ? Colors.white : Colors.grey.shade800,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BiWeeklyGridRowData {
+  final String label;
+  final List<Widget> dayCells;
+  final Widget summaryCell;
+  final bool isTotalRow;
+
+  const _BiWeeklyGridRowData({
+    required this.label,
+    required this.dayCells,
+    required this.summaryCell,
+    this.isTotalRow = false,
+  });
+}
+
+class _BiWeeklyGridCard extends StatelessWidget {
+  final String title;
+  final IconData icon;
+  final Color accent;
+  final List<DateTime> weekDays;
+  final String summaryHeader;
+  final DateFormat dayHeaderFmt;
+  final DateFormat dayNumFmt;
+  final List<_BiWeeklyGridRowData> rows;
+
+  const _BiWeeklyGridCard({
+    required this.title,
+    required this.icon,
+    required this.accent,
+    required this.weekDays,
+    required this.summaryHeader,
+    required this.dayHeaderFmt,
+    required this.dayNumFmt,
+    required this.rows,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade300),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.08),
+              border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: accent),
+                const SizedBox(width: 8),
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: accent,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const minTableWidth = 920.0;
+              final tableWidth = math.max(constraints.maxWidth, minTableWidth);
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: tableWidth,
+                  child: Table(
+                    border: TableBorder(
+                      horizontalInside: BorderSide(color: Colors.grey.shade200),
+                      verticalInside: BorderSide(color: Colors.grey.shade200),
+                    ),
+                    columnWidths: const {
+                      0: FlexColumnWidth(1.7),
+                      1: FlexColumnWidth(1.0),
+                      2: FlexColumnWidth(1.0),
+                      3: FlexColumnWidth(1.0),
+                      4: FlexColumnWidth(1.0),
+                      5: FlexColumnWidth(1.0),
+                      6: FlexColumnWidth(1.0),
+                      7: FlexColumnWidth(1.0),
+                      8: FlexColumnWidth(1.25),
+                    },
+                    children: [
+                      TableRow(
+                        decoration: BoxDecoration(color: Colors.grey.shade50),
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            child: Text(
+                              'Salesman',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          for (final d in weekDays)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 6,
+                              ),
+                              child: Column(
+                                children: [
+                                  Text(
+                                    dayHeaderFmt.format(d),
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  Text(
+                                    dayNumFmt.format(d),
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: Colors.grey.shade600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 8,
+                            ),
+                            child: Text(
+                              summaryHeader,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      for (final r in rows)
+                        TableRow(
+                          decoration: r.isTotalRow
+                              ? BoxDecoration(color: Colors.indigo.shade50.withValues(alpha: 0.45))
+                              : null,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              child: Text(
+                                r.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: r.isTotalRow
+                                      ? FontWeight.w900
+                                      : FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            ...r.dayCells,
+                            r.summaryCell,
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}

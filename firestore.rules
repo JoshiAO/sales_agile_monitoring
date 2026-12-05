@@ -279,7 +279,7 @@ service cloud.firestore {
     match /si_booklet_registry/{companyId} {
       allow read: if isActiveUser() && (
         isSuperuserOrManager() ||
-        (isEncoder() && myCompanyId() == companyId)
+        ((isEncoder() || isSupervisor()) && myCompanyId() == companyId)
       );
 
       allow create, update: if isActiveUser() && (
@@ -303,8 +303,9 @@ service cloud.firestore {
     match /agile_targets/{targetId} {
       allow read: if isActiveUser() && (
         isSuperuserOrManager() ||
-        isOwnedAgileDoc(targetId) ||
-        (isSupervisor() && resource != null && resource.data.supervisorId == request.auth.uid)
+        isEncoder() ||
+        isSupervisor() ||
+        isOwnedAgileDoc(targetId)
       );
 
       allow create: if isActiveUser() && (

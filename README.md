@@ -7,10 +7,10 @@ Sales Agile Monitoring is a multi-role Flutter + Firebase app for field sales op
 The app supports five roles across Android and Web:
 
 - **Salesman (Android)** — capture first and last calls with biometric selfie guidance, view Today's Target (Productive Calls & STT), intercept/import SFA PDF invoices with multi-UOM Item Masterdata lookup and active-call SI protection, track daily transactions with automatic Sales Invoice (SI) booklet series numbering and live page voiding, and submit daily Agile actuals.
-- **Supervisor (Web)** — monitor assigned salesmen, review routes on the map, inspect weekly calls grids, review transactions, set daily Agile targets, and compare targets vs actuals.
-- **Manager (Web)** — oversee company-wide teams, routes, transactions, and Agile summaries.
-- **Encoder (Web)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets (including release/retrieval sub-ranges), review assigned salesmen's transactions and itemized invoices, manually encode transactions for unapproved/new customer accounts, perform Bulk Edit SI re-sequencing, SI overwrites, and void/un-void cascades, and export Excel reports with SI series tracking.
-- **Superuser (Web)** — view all teams, manage users (including profile photos, classifications, assignments, and SI booklets), encode manual transactions, upload 5-column Item Masterdata (`CS`, `SC`, `PC` pricing), review global route activity, inspect Agile summaries, manage database/app versions, and archive route data.
+- **Supervisor (Web)** — monitor assigned salesmen, review routes on the map, inspect weekly calls grids, review transactions and weekly **Transactions BI Analytics**, set daily Agile targets, and compare targets vs actuals.
+- **Manager (Web)** — oversee company-wide teams, routes, transactions, weekly **Transactions BI Analytics**, and Agile summaries.
+- **Encoder (Web)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets (including release/retrieval sub-ranges), review assigned salesmen's transactions, weekly **Transactions BI Analytics**, and itemized invoices, manually encode transactions for unapproved/new customer accounts, perform Bulk Edit SI re-sequencing, SI overwrites, and void/un-void cascades, and export Excel reports with SI series tracking.
+- **Superuser (Web)** — view all teams, manage users (including profile photos, classifications, assignments, and SI booklets), encode manual transactions, inspect weekly **Transactions BI Analytics** across all teams or individual salesmen, upload 5-column Item Masterdata (`CS`, `SC`, `PC` pricing), review global route activity, inspect Agile summaries, manage database/app versions, and archive route data.
 
 Company-aware behavior is enforced across startup branding and user management:
 
@@ -51,7 +51,7 @@ Company-aware behavior is enforced across startup branding and user management:
 - Weekly tabular **Calls Grid** view with month/week filtering, sortable headers, and formatted Excel export.
 - Map tab with date-based filtering of team routes, interactive markers, and route/transaction detail previews.
 - Road-aware polylines with cached fallback behavior for offline or failed route resolution.
-- Transactions review with itemized invoice lightbox and daily PDF export.
+- Transactions review with itemized invoice lightbox, daily PDF export, and a **Transactions ↔ Analytics** BI view for weekly KPIs, Barangay hotspot maps, and per-salesman Call/STT/Productive Call grids.
 - Agile tab for daily target management per salesman:
   - productive calls target
   - STT target
@@ -392,6 +392,16 @@ flutter build apk
   - Added **Transfer / Reassign Booklet** inside `SiBookletManagerDialog` supporting unused direct transfer, **Full Reassign (Misassigned by Mistake)** with cross-date affected-transactions preview & wrong-SI stripping, and **Transfer Remaining Pages (Custody Handoff)** capping the source booklet while moving unused pages to the target salesman.
   - Added guarded **Strip SIs & Delete** for used/typo or cross-encoder misassigned booklets with full preview before atomic commit.
   - 100% Web-only & backward-compatible with `v3.1.1` Android APKs (revisions bump automatically on both salesmen's booklets).
+
+- **Transactions BI Analytics Page (Web — December 5, 2026)**:
+  - Added a `Transactions` ↔ `Analytics` header switch in `WebTransactionsPage` available to all Web roles (`Superuser`, `Manager`, `Supervisor`, `Encoder`), automatically scoped to each role's covered salesmen.
+  - Full-width Week-on-Week BI layout matching the Sun–Sat Calls View calendar:
+    - **Scope & Filters**: Searchable Salesman selector (`All Salesmen` + individual salesmen), conditional **Team (Supervisor)** dropdown for Superuser/Manager when viewing `All Salesmen`, Month & Week selectors, and **3-sheet BI Excel Export** (`BI Summary`, `Weekly Grids`, `Barangay Breakdown`).
+    - **Left 2×3 KPI Cards**: Total Weekly Sales, Average Daily Sales (per active selling day), Total Weekly Customers, Average Daily Customers, Total SI Booklet Used (via 1-doc `si_booklet_registry`), and Total Numbers of SI Page Used (assigned + voided).
+    - **Center Map Analysis (`flutter_map`)**: Individual clickable transaction geo-pins overlaid with proportional Barangay hotspot circles and ranked `#1, #2, #3...` badges (toggleable **By Sales** / **By Prod. Calls**), powered by an offline local Philippine address parser (`PhAddressParser`) with zero paid geocoding APIs.
+    - **Right 2×3 Highlight Cards**: Highest City / Sale, Highest Barangay / Sale, and Highest Customer / Sale — each clickable to open a full Top Rankings modal.
+    - **Bottom 3 Weekly Grids (Sun–Sat + Total)**: `First Call and Last Call`, `STT (Actual vs Target)`, and `PRODUCTIVE CALLS (Actual vs Target)` per active salesman (with Team Total rows in multi-salesman views).
+  - Spark Free-Tier optimized: 0 Firestore writes, in-memory per-week session caching (switching salesmen, teams, or map modes within the same week costs 0 additional reads), and 100% backward-compatible with `v3.1.1` Android APKs.
 
 ### v3.0.1 — December 2, 2026
 

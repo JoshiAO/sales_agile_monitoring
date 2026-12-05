@@ -3169,5 +3169,36 @@ class FirestoreService {
       }
     }
   }
+
+  /// Fetches `agile_targets` for [salesmanIds] across `[startDate..endDate]`
+  /// (`YYYY-MM-DD`) using the existing `(salesmanId, date)` composite index.
+  Future<List<AgileTarget>> getAgileTargetsForSalesmenRange({
+    required List<String> salesmanIds,
+    required String startDate,
+    required String endDate,
+  }) async {
+    final ids = salesmanIds
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList();
+    if (ids.isEmpty) return const [];
+
+    final db = _firebaseService.firestore;
+    final results = <AgileTarget>[];
+    for (var i = 0; i < ids.length; i += 30) {
+      final chunk = ids.sublist(i, (i + 30).clamp(0, ids.length));
+      final snap = await db
+          .collection('agile_targets')
+          .where('salesmanId', whereIn: chunk)
+          .where('date', isGreaterThanOrEqualTo: startDate)
+          .where('date', isLessThanOrEqualTo: endDate)
+          .get();
+      for (final doc in snap.docs) {
+        results.add(AgileTarget.fromMap(doc.data()));
+      }
+    }
+    return results;
+  }
 }
 // roleToString is defined in user_model.dart and imported above.
