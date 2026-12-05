@@ -459,6 +459,60 @@ class RouteTransaction {
     };
   }
 
+  /// Canonical deduplication key for a transaction on a salesman's route.
+  /// Prefers normalized `(routeDate, invoiceCode)` so duplicate copies of the
+  /// exact same SFA/manual invoice collapse cleanly even if `transactionId`
+  /// differs, falling back to `transactionId` when `invoiceCode` is blank.
+  String get dedupeKey {
+    final datePart = routeDate.trim();
+    final inv = invoiceCode.trim().toUpperCase();
+    if (inv.isNotEmpty) {
+      return '$datePart|INV:$inv';
+    }
+    return '$datePart|ID:${transactionId.trim().toUpperCase()}';
+  }
+
+  int get _assignedSiCount =>
+      pageSiNumbers.where((s) => s != null && s.trim().isNotEmpty).length;
+
+  /// Returns `true` if `this` should replace [existing] when deduplicating two
+  /// copies of the same invoice (prefers highest SI revision, most complete SI
+  /// assignment/void metadata, valid GPS, most line items, latest capture).
+  bool isBetterDuplicateThan(RouteTransaction existing) {
+    if (siRevision != existing.siRevision) {
+      return siRevision > existing.siRevision;
+    }
+    if (_assignedSiCount != existing._assignedSiCount) {
+      return _assignedSiCount > existing._assignedSiCount;
+    }
+    if (voidedSiEntries.length != existing.voidedSiEntries.length) {
+      return voidedSiEntries.length > existing.voidedSiEntries.length;
+    }
+    if (hasValidLocation != existing.hasValidLocation) {
+      return hasValidLocation;
+    }
+    if (items.length != existing.items.length) {
+      return items.length > existing.items.length;
+    }
+    return capturedAt.isAfter(existing.capturedAt);
+  }
+
+  /// Deduplicates a collection of transactions by [dedupeKey], keeping the most
+  /// authoritative copy for each invoice.
+  static List<RouteTransaction> deduplicate(
+    Iterable<RouteTransaction> transactions,
+  ) {
+    final map = <String, RouteTransaction>{};
+    for (final tx in transactions) {
+      final key = tx.dedupeKey;
+      final existing = map[key];
+      if (existing == null || tx.isBetterDuplicateThan(existing)) {
+        map[key] = tx;
+      }
+    }
+    return map.values.toList();
+  }
+
   /// Serializes all fields including local sync status for JSON file storage.
   Map<String, dynamic> toLocalJson() {
     final map = toFirestoreMap();

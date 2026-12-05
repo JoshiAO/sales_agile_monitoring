@@ -47,12 +47,13 @@ class SalesmanPerformanceHelper {
       var totalStt = 0.0;
       var txCount = 0;
 
-      for (final route in salesmanRoutes) {
-        for (final tx in route.transactions) {
-          txCount++;
-          uniqueCustomers.add(_customerUniquenessKey(tx));
-          totalStt += tx.totalAmount;
-        }
+      final dedupedTxs = RouteTransaction.deduplicate(
+        salesmanRoutes.expand((r) => r.transactions),
+      );
+      for (final tx in dedupedTxs) {
+        txCount++;
+        uniqueCustomers.add(_customerUniquenessKey(tx));
+        totalStt += tx.totalAmount;
       }
 
       return EffectiveActualMetrics(
@@ -115,10 +116,9 @@ class SalesmanPerformanceHelper {
       );
       if (metrics.hasData) {
         final hasLastCall = salesmanRoutes.any((r) => r.hasLastCall);
-        final totalTx = salesmanRoutes.fold<int>(
-          0,
-          (sum, r) => sum + r.transactions.length,
-        );
+        final totalTx = RouteTransaction.deduplicate(
+          salesmanRoutes.expand((r) => r.transactions),
+        ).length;
         result[salesman.uid] = AgileSubmission(
           salesmanId: salesman.uid,
           supervisorId: salesman.supervisorId ?? raw?.supervisorId ?? '',

@@ -641,7 +641,7 @@ class TransactionsAnalyticsService {
         var hasLast = false;
         DateTime? firstTime;
         DateTime? lastTime;
-        final dayTxs = <RouteTransaction>[];
+        final rawDayTxs = <RouteTransaction>[];
 
         for (final r in dayRoutes) {
           if (r.hasFirstCall) {
@@ -656,8 +656,10 @@ class TransactionsAnalyticsService {
               lastTime = r.last.timestamp;
             }
           }
-          dayTxs.addAll(r.transactions);
+          rawDayTxs.addAll(r.transactions);
         }
+
+        final dayTxs = RouteTransaction.deduplicate(rawDayTxs);
 
         if (hasFirst && hasLast) sCompletedDays++;
 

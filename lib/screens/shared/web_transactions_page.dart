@@ -56,11 +56,13 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
   List<AppUser> _coveredSalesmen = [];
   Map<String, List<RouteTransaction>> _transactionsBySalesman = {};
   Map<String, List<SalesRoute>> _routesBySalesman = {};
+  Map<String, int> _duplicateCountBySalesman = {};
   String? _selectedSalesmanId;
   bool _isAnalyticsMode = false;
   int _analyticsRefreshNonce = 0;
   bool _isLoading = true;
   bool _isExporting = false;
+  bool _isCleaningDuplicates = false;
   String? _errorMessage;
 
   static DateTime _normalizeDate(DateTime d) => DateTime(d.year, d.month, d.day);
@@ -204,12 +206,20 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
       final groupedRoutes = <String, List<SalesRoute>>{
         for (final s in vanSalesmen) s.uid: <SalesRoute>[],
       };
+      final duplicateCounts = <String, int>{
+        for (final s in vanSalesmen) s.uid: 0,
+      };
 
       for (final route in routes) {
         if (!allowedSet.contains(route.salesmanId)) continue;
         groupedRoutes
             .putIfAbsent(route.salesmanId, () => <SalesRoute>[])
             .add(route);
+        if (route.rawDuplicateTransactionCount > 0) {
+          duplicateCounts[route.salesmanId] =
+              (duplicateCounts[route.salesmanId] ?? 0) +
+              route.rawDuplicateTransactionCount;
+        }
         final list = grouped.putIfAbsent(
           route.salesmanId,
           () => <RouteTransaction>[],
@@ -217,8 +227,15 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         list.addAll(route.transactions);
       }
 
-      for (final entry in grouped.entries) {
-        entry.value.sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
+      for (final key in grouped.keys.toList()) {
+        final rawList = grouped[key]!;
+        final deduped = RouteTransaction.deduplicate(rawList)
+          ..sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
+        final crossDocDups = rawList.length - deduped.length;
+        if (crossDocDups > 0) {
+          duplicateCounts[key] = (duplicateCounts[key] ?? 0) + crossDocDups;
+        }
+        grouped[key] = deduped;
       }
 
       if (!mounted) return;
@@ -226,6 +243,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         _coveredSalesmen = vanSalesmen;
         _transactionsBySalesman = grouped;
         _routesBySalesman = groupedRoutes;
+        _duplicateCountBySalesman = duplicateCounts;
         if (_selectedSalesmanId == null ||
             !vanSalesmen.any((u) => u.uid == _selectedSalesmanId)) {
           final sorted = _sortedFilteredSalesmen(
@@ -1092,6 +1110,91 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                     ),
                   ),
                 ],
+              ],
+            ),
+          ),
+        if (activeSalesman != null &&
+            canManageSiBooklets &&
+            (_duplicateCountBySalesman[activeSalesman.uid] ?? 0) > 0)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade50,
+              border: Border(
+                bottom: BorderSide(color: Colors.amber.shade300),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.content_copy_rounded,
+                  size: 18,
+                  color: Colors.amber.shade900,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${_duplicateCountBySalesman[activeSalesman.uid]} duplicate invoice record(s) found in Firestore for this period (automatically hidden from view & totals).',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.amber.shade900,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.amber.shade900,
+                    side: BorderSide(color: Colors.amber.shade700),
+                    backgroundColor: Colors.white,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: _isCleaningDuplicates
+                      ? null
+                      : () async {
+                          setState(() => _isCleaningDuplicates = true);
+                          try {
+                            final removed = await _firestoreService
+                                .deduplicateSalesmanRoutes(salesmanRoutes);
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  removed > 0
+                                      ? 'Cleaned $removed duplicate invoice record(s) in Firestore.'
+                                      : 'No remaining duplicates found in Firestore.',
+                                ),
+                              ),
+                            );
+                            await _loadData();
+                          } catch (e) {
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('Failed to clean duplicates: $e'),
+                              ),
+                            );
+                          } finally {
+                            if (mounted) {
+                              setState(() => _isCleaningDuplicates = false);
+                            }
+                          }
+                        },
+                  icon: _isCleaningDuplicates
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.cleaning_services_outlined, size: 16),
+                  label: Text(
+                    _isCleaningDuplicates
+                        ? 'Cleaning...'
+                        : 'Clean Up in Database',
+                  ),
+                ),
               ],
             ),
           ),

@@ -105,8 +105,9 @@ class _EncoderHomeScreenState extends State<EncoderHomeScreen> {
             .putIfAbsent(route.salesmanId, () => <RouteTransaction>[])
             .addAll(route.transactions);
       }
-      for (final list in grouped.values) {
-        list.sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
+      for (final key in grouped.keys.toList()) {
+        grouped[key] = RouteTransaction.deduplicate(grouped[key]!)
+          ..sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
       }
 
       if (!mounted) return;

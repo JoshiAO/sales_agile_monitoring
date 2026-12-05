@@ -654,9 +654,29 @@ class FirestoreService {
     }).timeout(const Duration(seconds: 12));
   }
 
-  /// Appends captured invoice transactions to `routes/{routeId}.transactions`.
-  /// Uses a direct update (0 reads) so missing route documents fail fast with
-  /// `not-found` and keep transactions safely queued until First Call creates the route.
+  /// Deduplicates a raw Firestore `transactions` list by `RouteTransaction.dedupeKey`,
+  /// keeping the highest-revision / most complete copy for each invoice.
+  static List<Map<String, dynamic>> _deduplicateRawTransactionMaps(
+    List<dynamic> rawList,
+  ) {
+    final bestByKey = <String, ({RouteTransaction tx, Map<String, dynamic> map})>{};
+    for (final item in rawList) {
+      if (item is! Map<String, dynamic>) continue;
+      final tx = RouteTransaction.fromMap(item);
+      final key = tx.dedupeKey;
+      final existing = bestByKey[key];
+      if (existing == null || tx.isBetterDuplicateThan(existing.tx)) {
+        bestByKey[key] = (tx: tx, map: item);
+      }
+    }
+    return bestByKey.values.map((e) => e.map).toList();
+  }
+
+  /// Appends captured invoice transactions to `routes/{routeId}.transactions`
+  /// using a dedupe-safe Firestore transaction so retries after an Encoder SI
+  /// edit NEVER duplicate an existing invoice and NEVER downgrade `siRevision`.
+  /// Throws `FirebaseException(code: 'not-found')` when the route doc does not
+  /// exist yet so offline queues wait safely for First Call.
   Future<void> appendRouteTransactionsBatch(
     String routeId,
     List<RouteTransaction> transactions, {
@@ -664,19 +684,64 @@ class FirestoreService {
   }) async {
     if (transactions.isEmpty) return;
 
-    final validTransactions = transactions.where((tx) {
-      if (expectedRouteDate == null || expectedRouteDate.isEmpty) return true;
-      return tx.routeDate == expectedRouteDate;
-    }).toList();
+    final validTransactions = RouteTransaction.deduplicate(
+      transactions.where((tx) {
+        if (expectedRouteDate == null || expectedRouteDate.isEmpty) return true;
+        return tx.routeDate == expectedRouteDate;
+      }),
+    );
 
     if (validTransactions.isEmpty) return;
 
-    final docRef = _firebaseService.firestore.collection('routes').doc(routeId);
+    final db = _firebaseService.firestore;
+    final docRef = db.collection('routes').doc(routeId);
 
-    await docRef.update({
-      'transactions': FieldValue.arrayUnion(
-        validTransactions.map((tx) => tx.toFirestoreMap()).toList(),
-      ),
+    await db.runTransaction<void>((tx) async {
+      final snap = await tx.get(docRef);
+      if (!snap.exists || snap.data() == null) {
+        throw FirebaseException(
+          plugin: 'cloud_firestore',
+          code: 'not-found',
+          message: 'Route document $routeId not found.',
+        );
+      }
+
+      final rawList = List<dynamic>.from(
+        (snap.data()!['transactions'] as List<dynamic>?) ?? const [],
+      );
+      final existingIndexByKey = <String, int>{};
+      final existingTxByKey = <String, RouteTransaction>{};
+      for (var i = 0; i < rawList.length; i++) {
+        final item = rawList[i];
+        if (item is Map<String, dynamic>) {
+          final parsed = RouteTransaction.fromMap(item);
+          existingIndexByKey.putIfAbsent(parsed.dedupeKey, () => i);
+          existingTxByKey.putIfAbsent(parsed.dedupeKey, () => parsed);
+        }
+      }
+
+      var changed = false;
+      for (final incoming in validTransactions) {
+        final key = incoming.dedupeKey;
+        final existingIdx = existingIndexByKey[key];
+        if (existingIdx == null) {
+          existingIndexByKey[key] = rawList.length;
+          existingTxByKey[key] = incoming;
+          rawList.add(incoming.toFirestoreMap());
+          changed = true;
+        } else {
+          final existingTx = existingTxByKey[key]!;
+          if (incoming.isBetterDuplicateThan(existingTx)) {
+            rawList[existingIdx] = incoming.toFirestoreMap();
+            existingTxByKey[key] = incoming;
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        tx.update(docRef, {'transactions': rawList});
+      }
     }).timeout(const Duration(seconds: 12));
   }
 
@@ -2292,7 +2357,9 @@ class FirestoreService {
         }
       }
       if (changed) {
-        batch.update(routeRef, {'transactions': rawList});
+        batch.update(routeRef, {
+          'transactions': _deduplicateRawTransactionMaps(rawList),
+        });
       }
     }
 
@@ -2371,7 +2438,9 @@ class FirestoreService {
     }
 
     final batch = db.batch();
-    batch.update(routeRef, {'transactions': rawList});
+    batch.update(routeRef, {
+      'transactions': _deduplicateRawTransactionMaps(rawList),
+    });
 
     final bookletRef = db.collection('si_booklets').doc(salesmanId);
     batch.set(bookletRef, result.updatedState.toFirestoreMap());
@@ -2455,7 +2524,9 @@ class FirestoreService {
         }
       }
       if (changed) {
-        batch.update(routeRef, {'transactions': rawList});
+        batch.update(routeRef, {
+          'transactions': _deduplicateRawTransactionMaps(rawList),
+        });
       }
     }
 
@@ -2600,7 +2671,9 @@ class FirestoreService {
       if (!replaced) {
         rawList.add(txMap);
       }
-      batch.update(routeRef, {'transactions': rawList});
+      batch.update(routeRef, {
+        'transactions': _deduplicateRawTransactionMaps(rawList),
+      });
     }
 
     if (updatedBookletState != null) {
@@ -2868,7 +2941,9 @@ class FirestoreService {
           writtenCount++;
         }
         if (addedForDate > 0) {
-          batch.update(routeRef, {'transactions': rawList});
+          batch.update(routeRef, {
+            'transactions': _deduplicateRawTransactionMaps(rawList),
+          });
         }
       }
     }
@@ -3165,9 +3240,74 @@ class FirestoreService {
         }
       }
       if (modified) {
-        batch.update(routeRef, {'transactions': rawList});
+        batch.update(routeRef, {
+          'transactions': _deduplicateRawTransactionMaps(rawList),
+        });
       }
     }
+  }
+
+  /// Permanently removes duplicate invoice entries stored inside the given
+  /// [routes] documents in Firestore (both within a single route doc and
+  /// across multiple route docs sharing the same `(salesmanId, date)`).
+  /// Returns the total number of duplicate transaction entries removed.
+  Future<int> deduplicateSalesmanRoutes(List<SalesRoute> routes) async {
+    if (routes.isEmpty) return 0;
+    final db = _firebaseService.firestore;
+
+    // Group routes by (salesmanId, date) so cross-doc duplicates are also cleaned
+    final bySalesmanDate = <String, List<SalesRoute>>{};
+    for (final r in routes) {
+      bySalesmanDate.putIfAbsent('${r.salesmanId}|${r.date}', () => []).add(r);
+    }
+
+    final batch = db.batch();
+    var removedTotal = 0;
+    var updatedDocs = 0;
+
+    for (final group in bySalesmanDate.values) {
+      // Prefer real route doc (hasFirstCall) as primary owner when multiple docs exist
+      final ordered = List<SalesRoute>.from(group)
+        ..sort((a, b) {
+          if (a.hasFirstCall != b.hasFirstCall) {
+            return a.hasFirstCall ? -1 : 1;
+          }
+          return a.routeId.compareTo(b.routeId);
+        });
+
+      final claimedKeys = <String>{};
+      for (final route in ordered) {
+        final routeRef = db.collection('routes').doc(route.routeId);
+        final snap = await routeRef.get();
+        if (!snap.exists || snap.data() == null) continue;
+
+        final rawList = List<dynamic>.from(
+          (snap.data()!['transactions'] as List<dynamic>?) ?? const [],
+        );
+        if (rawList.isEmpty) continue;
+
+        final deduped = _deduplicateRawTransactionMaps(rawList);
+        final filtered = <Map<String, dynamic>>[];
+        for (final m in deduped) {
+          final key = RouteTransaction.fromMap(m).dedupeKey;
+          if (claimedKeys.add(key)) {
+            filtered.add(m);
+          }
+        }
+
+        final removed = rawList.length - filtered.length;
+        if (removed > 0) {
+          batch.update(routeRef, {'transactions': filtered});
+          removedTotal += removed;
+          updatedDocs++;
+        }
+      }
+    }
+
+    if (updatedDocs > 0) {
+      await batch.commit();
+    }
+    return removedTotal;
   }
 
   /// Fetches `agile_targets` for [salesmanIds] across `[startDate..endDate]`

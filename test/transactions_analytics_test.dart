@@ -595,5 +595,124 @@ void main() {
         expect(jennie.geoSource, AnalyticsGeoSource.customerRef);
       },
     );
+
+    test(
+      'deduplicates identical invoices within a route doc and across duplicate route docs, preferring higher siRevision',
+      () {
+        final rawOld = RouteTransaction(
+          transactionId: '2026-12-02_CBINV1796196324395327',
+          routeDate: '2026-12-02',
+          salesRepName: 'Galo Tingson',
+          salesRepCode: 'kne0016',
+          customerName: 'J S STORE SJC',
+          customerCode: 'C100',
+          address: 'SANTO TOMAS SAN JOSE CITY NUEVA ECIJA',
+          invoiceCode: 'CBINV1796196324395327',
+          invoiceDate: '2026-12-02',
+          totalAmount: 513.18,
+          csQty: 0,
+          scQty: 1,
+          pcQty: 26,
+          pageCount: 1,
+          lat: 15.79,
+          lon: 120.99,
+          items: const [],
+          capturedAt: DateTime(2026, 12, 2, 15, 25),
+          pageSiNumbers: const [],
+          siRevision: 0,
+        );
+        final rawEdited = rawOld.copyWith(
+          pageSiNumbers: const ['166345'],
+          siRevision: 2,
+        );
+
+        // 1. Inside a single Firestore route doc
+        final routeFromFirestore = SalesRoute.fromMap(
+          {
+            'salesmanId': 's_galo',
+            'supervisorId': 'sup1',
+            'date': '2026-12-02',
+            'hasFirstCall': true,
+            'hasLastCall': true,
+            'first': {
+              'lat': 15.79,
+              'lon': 120.99,
+              'imageUrl': '',
+            },
+            'last': {
+              'lat': 15.79,
+              'lon': 120.99,
+              'imageUrl': '',
+            },
+            'transactions': [
+              rawOld.toFirestoreMap(),
+              rawEdited.toFirestoreMap(),
+              rawEdited.toFirestoreMap(),
+            ],
+          },
+          routeId: 'route_galo_1',
+        );
+
+        expect(routeFromFirestore.transactions.length, 1);
+        expect(routeFromFirestore.rawDuplicateTransactionCount, 2);
+        expect(
+          routeFromFirestore.transactions.first.pageSiNumbers,
+          ['166345'],
+        );
+
+        // 2. Across two separate route docs on the same date
+        final route2 = SalesRoute(
+          routeId: 'route_galo_2',
+          salesmanId: 's_galo',
+          supervisorId: 'sup1',
+          date: '2026-12-02',
+          hasFirstCall: false,
+          hasLastCall: false,
+          first: RoutePoint(
+            lat: 0,
+            lon: 0,
+            imageUrl: '',
+            timestamp: DateTime(2026, 12, 2, 15, 25),
+          ),
+          last: RoutePoint(
+            lat: 0,
+            lon: 0,
+            imageUrl: '',
+            timestamp: DateTime(2026, 12, 2, 15, 25),
+          ),
+          transactions: [rawEdited],
+        );
+
+        final galo = AppUser(
+          uid: 's_galo',
+          email: 'kne0016@kenea.com',
+          name: 'Galo Tingson',
+          role: UserRole.salesman,
+          salesmanClassification: SalesmanClassification.vanExTruck,
+          companyId: 'COMP1',
+          supervisorId: 'sup1',
+          active: true,
+          logoutRequestPending: false,
+          logoutRequestApproved: false,
+        );
+
+        final snap = TransactionsAnalyticsService.compute(
+          salesmen: [galo],
+          weekDays: TransactionsAnalyticsService.daysInSelectedWeek(
+            DateTime(2026, 12, 1),
+            1,
+          ),
+          routes: [routeFromFirestore, route2],
+          targets: const [],
+          scopeTitle: 'Galo Tingson',
+          scopeSubtitle: 'kne0016@kenea.com',
+          referenceToday: DateTime(2026, 12, 5),
+        );
+
+        expect(snap.totalInvoices, 1);
+        expect(snap.totalWeeklySales, closeTo(513.18, 0.01));
+        expect(snap.assignedSiPages, 1);
+      },
+    );
   });
 }

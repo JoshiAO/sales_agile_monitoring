@@ -179,6 +179,9 @@ class SalesRoute {
   final bool hasLastCall;
   final List<RouteCheckpoint> checkpoints;
   final List<RouteTransaction> transactions;
+  /// Number of duplicate entries collapsed when parsing `transactions` from
+  /// Firestore (0 when the underlying route document is clean).
+  final int rawDuplicateTransactionCount;
   final List<CachedPolylinePoint> cachedPolyline;
   final bool cachedPolylineApproximate;
   final bool hasCachedPolylineApproximateFlag;
@@ -199,6 +202,7 @@ class SalesRoute {
     this.hasLastCall = true,
     this.checkpoints = const [],
     this.transactions = const [],
+    this.rawDuplicateTransactionCount = 0,
     this.cachedPolyline = const [],
     this.cachedPolylineApproximate = false,
     this.hasCachedPolylineApproximateFlag = false,
@@ -213,11 +217,25 @@ class SalesRoute {
     Map<String, dynamic> data, {
     required String routeId,
   }) {
+    final routeDate = data['date'] as String? ?? '';
+    final parsedTransactions = ((data['transactions'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(RouteTransaction.fromMap)
+        .where((tx) {
+          if (routeDate.isEmpty || tx.routeDate.isEmpty) return true;
+          return tx.routeDate == routeDate;
+        })
+        .toList();
+    final dedupedTransactions = RouteTransaction.deduplicate(parsedTransactions)
+      ..sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
+    final duplicateCount =
+        (parsedTransactions.length - dedupedTransactions.length).clamp(0, 999999);
+
     return SalesRoute(
       routeId: routeId,
       salesmanId: data['salesmanId'] as String? ?? '',
       supervisorId: data['supervisorId'] as String? ?? '',
-      date: data['date'] as String? ?? '',
+      date: routeDate,
       first: RoutePoint.fromMap(data['first'] as Map<String, dynamic>? ?? {}),
       last: RoutePoint.fromMap(data['last'] as Map<String, dynamic>? ?? {}),
       hasFirstCall: data['hasFirstCall'] as bool? ?? true,
@@ -227,7 +245,6 @@ class SalesRoute {
               .whereType<Map<String, dynamic>>()
               .map(RouteCheckpoint.fromMap)
               .where((cp) {
-                final routeDate = data['date'] as String? ?? '';
                 if (routeDate.isEmpty) return true;
                 final cpDateStr =
                     "${cp.timestamp.year.toString().padLeft(4, '0')}-${cp.timestamp.month.toString().padLeft(2, '0')}-${cp.timestamp.day.toString().padLeft(2, '0')}";
@@ -235,17 +252,8 @@ class SalesRoute {
               })
               .toList()
             ..sort((a, b) => a.timestamp.compareTo(b.timestamp)),
-      transactions:
-          ((data['transactions'] as List?) ?? const [])
-              .whereType<Map<String, dynamic>>()
-              .map(RouteTransaction.fromMap)
-              .where((tx) {
-                final routeDate = data['date'] as String? ?? '';
-                if (routeDate.isEmpty || tx.routeDate.isEmpty) return true;
-                return tx.routeDate == routeDate;
-              })
-              .toList()
-            ..sort((a, b) => a.capturedAt.compareTo(b.capturedAt)),
+      transactions: dedupedTransactions,
+      rawDuplicateTransactionCount: duplicateCount,
       cachedPolyline: ((data['cachedPolyline'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(CachedPolylinePoint.fromMap)
