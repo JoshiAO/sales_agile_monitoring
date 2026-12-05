@@ -300,6 +300,26 @@ service cloud.firestore {
       allow create, update, delete: if isSuperuser();
     }
 
+    match /customer_masterdata/{docId} {
+      allow read: if isActiveUser() && (
+        isSuperuser() ||
+        myCompanyId() == docId ||
+        (resource != null && resource.data.company_ID == myCompanyId())
+      );
+
+      allow create, update, delete: if isSuperuser();
+    }
+
+    match /geo_hierarchy/{docId} {
+      allow read: if isActiveUser() && (
+        isSuperuser() ||
+        myCompanyId() == docId ||
+        (resource != null && resource.data.company_ID == myCompanyId())
+      );
+
+      allow create, update, delete: if isSuperuser();
+    }
+
     match /agile_targets/{targetId} {
       allow read: if isActiveUser() && (
         isSuperuserOrManager() ||

@@ -1,12 +1,26 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/customer_masterdata_model.dart';
+import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/ph_address_parser.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/invoice_paginator.dart';
+
+/// Indicates how a transaction's City/Barangay was resolved in BI Analytics.
+enum AnalyticsGeoSource {
+  /// Matched directly against uploaded Customer Reference Data.
+  customerRef,
+
+  /// Parsed against uploaded Geo Hierarchy Data (manual / unlisted customer).
+  geoRef,
+
+  /// Fallback built-in Philippine address heuristic parser.
+  parsed,
+}
 
 /// A geo-located transaction pin plotted on the BI Map Analysis panel.
 class AnalyticsTransactionPin {
@@ -30,18 +44,24 @@ class AnalyticsTransactionPin {
   double get lon => transaction.lon;
 }
 
-/// Aggregated City sales & call performance ranking.
+/// Aggregated City sales & call performance ranking (with nested Barangays & Customers).
 class AnalyticsCityStat {
   final String city;
+  final String province;
   final double totalSales;
   final int productiveCalls;
   final int invoiceCount;
+  final List<AnalyticsBarangayHotspot> barangays;
+  final List<AnalyticsCustomerStat> customers;
 
   const AnalyticsCityStat({
     required this.city,
+    this.province = '',
     required this.totalSales,
     required this.productiveCalls,
     required this.invoiceCount,
+    this.barangays = const [],
+    this.customers = const [],
   });
 }
 
@@ -50,6 +70,7 @@ class AnalyticsBarangayHotspot {
   final String barangayKey;
   final String barangay;
   final String city;
+  final String province;
   final double totalSales;
   final int productiveCalls;
   final int invoiceCount;
@@ -57,6 +78,7 @@ class AnalyticsBarangayHotspot {
   final double? centroidLon;
   final int geoPinCount;
   final List<AnalyticsCustomerStat> topCustomers;
+  final List<AnalyticsCustomerStat> customers;
   final int salesRank; // 1 = highest sales
   final int prodCallsRank; // 1 = highest productive calls
 
@@ -64,6 +86,7 @@ class AnalyticsBarangayHotspot {
     required this.barangayKey,
     required this.barangay,
     required this.city,
+    this.province = '',
     required this.totalSales,
     required this.productiveCalls,
     required this.invoiceCount,
@@ -71,6 +94,7 @@ class AnalyticsBarangayHotspot {
     this.centroidLon,
     required this.geoPinCount,
     required this.topCustomers,
+    this.customers = const [],
     required this.salesRank,
     required this.prodCallsRank,
   });
@@ -83,18 +107,30 @@ class AnalyticsBarangayHotspot {
 
 /// Aggregated Customer performance ranking.
 class AnalyticsCustomerStat {
+  final String customerCode;
   final String customerName;
   final String city;
   final String barangay;
+  final String province;
+  final String tin;
   final double totalSales;
   final int invoiceCount;
+  final int productiveCalls;
+  final List<String> salesmanNames;
+  final AnalyticsGeoSource geoSource;
 
   const AnalyticsCustomerStat({
+    this.customerCode = '',
     required this.customerName,
     required this.city,
     required this.barangay,
+    this.province = '',
+    this.tin = '',
     required this.totalSales,
     required this.invoiceCount,
+    this.productiveCalls = 0,
+    this.salesmanNames = const [],
+    this.geoSource = AnalyticsGeoSource.parsed,
   });
 }
 
@@ -335,10 +371,20 @@ class TransactionsAnalyticsService {
     required List<SalesRoute> routes,
     required List<AgileTarget> targets,
     CompanySiRegistry? bookletRegistry,
+    CustomerMasterdata? customerMasterdata,
+    GeoHierarchyData? geoHierarchy,
     required String scopeTitle,
     required String scopeSubtitle,
     DateTime? referenceToday,
   }) {
+    final customerLookup =
+        (customerMasterdata != null && customerMasterdata.isNotEmpty)
+            ? customerMasterdata.buildLookup()
+            : null;
+    final geoLookup =
+        (geoHierarchy != null && geoHierarchy.isNotEmpty)
+            ? geoHierarchy.buildLookup()
+            : null;
     final today = referenceToday ?? DateTime.now();
     final todayOnly = DateTime(today.year, today.month, today.day);
     final weekDateKeys = weekDays.map(_dateKeyFmt.format).toList();
@@ -391,12 +437,16 @@ class TransactionsAnalyticsService {
     // Aggregation accumulators
     final citySales = <String, double>{};
     final cityDisplay = <String, String>{};
+    final cityProvinceMap = <String, String>{};
     final cityInvoices = <String, int>{};
     final cityDailyCustomerKeys = <String, Set<String>>{};
+    final cityCustomerMap = <String, Map<String, _CustomerAccum>>{};
 
     final brgySales = <String, double>{};
     final brgyNameMap = <String, String>{};
     final brgyCityMap = <String, String>{};
+    final brgyCityKeyMap = <String, String>{};
+    final brgyProvinceMap = <String, String>{};
     final brgyInvoices = <String, int>{};
     final brgyDailyCustomerKeys = <String, Set<String>>{};
     final brgyLatSum = <String, double>{};
@@ -405,6 +455,141 @@ class TransactionsAnalyticsService {
     final brgyCustomerSales = <String, Map<String, _CustomerAccum>>{};
 
     final globalCustomers = <String, _CustomerAccum>{};
+
+    // Helper: resolves canonical City, Barangay, Province, and Customer metadata
+    // using priority: Customer Reference -> Geo Hierarchy -> PhAddressParser.
+    ({
+      String city,
+      String cityKey,
+      String barangay,
+      String barangayKey,
+      String province,
+      String customerCode,
+      String customerName,
+      String tin,
+      AnalyticsGeoSource source,
+    }) resolveTransactionGeo(RouteTransaction tx) {
+      final rawName = tx.customerName.trim().isEmpty
+          ? 'Unknown Customer'
+          : tx.customerName.trim();
+      final rawCode = tx.customerCode.trim();
+      final rawTin = (tx.tin ?? '').trim();
+
+      String city = '';
+      String barangay = '';
+      String province = '';
+      String resolvedCode = rawCode;
+      String resolvedName = rawName;
+      String resolvedTin = rawTin;
+      AnalyticsGeoSource source = AnalyticsGeoSource.parsed;
+
+      // 1. Existing Customer lookup (Customer Reference Data)
+      final ref = customerLookup?.find(
+        customerCode: rawCode,
+        customerName: rawName,
+      );
+      if (ref != null) {
+        source = AnalyticsGeoSource.customerRef;
+        if (resolvedCode.isEmpty && ref.customerCode.isNotEmpty) {
+          resolvedCode = ref.customerCode;
+        }
+        if (ref.customerName.isNotEmpty) {
+          resolvedName = ref.customerName;
+        }
+        if (resolvedTin.isEmpty && ref.tin.isNotEmpty) {
+          resolvedTin = ref.tin;
+        }
+        city = ref.city.trim();
+        barangay = ref.barangay.trim();
+        province = ref.province.trim();
+
+        // Canonicalize against Geo Hierarchy if uploaded for 100% uniformity
+        if (geoLookup != null && (city.isNotEmpty || barangay.isNotEmpty)) {
+          final canon = geoLookup.canonicalize(
+            barangay: barangay,
+            city: city,
+            province: province,
+          );
+          if (canon != null) {
+            if (canon.city.isNotEmpty) city = canon.city;
+            if (canon.barangay.isNotEmpty) barangay = canon.barangay;
+            if (canon.province.isNotEmpty) province = canon.province;
+          }
+        }
+
+        // Fill missing city/brgy from reference address or tx address if blank
+        if (city.isEmpty || barangay.isEmpty) {
+          final fallbackAddr =
+              ref.address.trim().isNotEmpty ? ref.address : tx.address;
+          final geoRes = geoLookup?.resolveAddress(fallbackAddr);
+          if (geoRes != null) {
+            if (city.isEmpty && geoRes.city.isNotEmpty) city = geoRes.city;
+            if (barangay.isEmpty && geoRes.barangay.isNotEmpty) {
+              barangay = geoRes.barangay;
+            }
+            if (province.isEmpty && geoRes.province.isNotEmpty) {
+              province = geoRes.province;
+            }
+          }
+        }
+      } else if (geoLookup != null) {
+        // 2. Manual / unlisted customer: parse against Geo Hierarchy Data
+        final geoRes = geoLookup.resolveAddress(tx.address);
+        if (geoRes != null) {
+          source = AnalyticsGeoSource.geoRef;
+          city = geoRes.city;
+          barangay = geoRes.barangay;
+          province = geoRes.province;
+        }
+      }
+
+      // 3. Fallback built-in PhAddressParser for any unresolved city/barangay
+      if (city.isEmpty || barangay.isEmpty || barangay == 'Unspecified') {
+        final parsed = PhAddressParser.parse(tx.address);
+        if (city.isEmpty) city = parsed.city;
+        if (barangay.isEmpty || barangay == 'Unspecified') {
+          barangay = parsed.barangay;
+        }
+        // Final canonicalization pass against Geo Hierarchy if we just found city/brgy
+        if (geoLookup != null &&
+            city != 'Unspecified' &&
+            barangay != 'Unspecified') {
+          final canon = geoLookup.canonicalize(
+            barangay: barangay,
+            city: city,
+            province: province,
+          );
+          if (canon != null) {
+            if (canon.city.isNotEmpty) city = canon.city;
+            if (canon.barangay.isNotEmpty) barangay = canon.barangay;
+            if (canon.province.isNotEmpty) province = canon.province;
+          }
+        }
+      }
+
+      if (city.trim().isEmpty) city = 'Unspecified';
+      if (barangay.trim().isEmpty) barangay = 'Unspecified';
+
+      final cKey = city == 'Unspecified'
+          ? 'unspecified'
+          : normalizeGeoToken(city).toLowerCase();
+      final bNorm = barangay == 'Unspecified'
+          ? 'unspecified'
+          : normalizeGeoToken(barangay).toLowerCase();
+      final bKey = '$cKey|$bNorm';
+
+      return (
+        city: city,
+        cityKey: cKey,
+        barangay: barangay,
+        barangayKey: bKey,
+        province: province,
+        customerCode: resolvedCode,
+        customerName: resolvedName,
+        tin: resolvedTin,
+        source: source,
+      );
+    }
 
     // Helper to match an SI numeric value to a booklet ID in registry
     void recordBookletForSi(String salesmanId, String? rawSi, {String? explicitBookletId}) {
@@ -509,23 +694,30 @@ class TransactionsAnalyticsService {
             }
           }
 
-          // Parse City & Barangay
-          final parsedAddr = PhAddressParser.parse(tx.address);
+          // Resolve City, Barangay, Province & Customer metadata
+          final resolved = resolveTransactionGeo(tx);
           final dailyCustToken = '${salesman.uid}|$dateKey|$custKey';
 
-          citySales[parsedAddr.cityKey] =
-              (citySales[parsedAddr.cityKey] ?? 0.0) + tx.totalAmount;
-          cityDisplay[parsedAddr.cityKey] = parsedAddr.city;
-          cityInvoices[parsedAddr.cityKey] =
-              (cityInvoices[parsedAddr.cityKey] ?? 0) + 1;
+          citySales[resolved.cityKey] =
+              (citySales[resolved.cityKey] ?? 0.0) + tx.totalAmount;
+          cityDisplay[resolved.cityKey] = resolved.city;
+          if (resolved.province.isNotEmpty) {
+            cityProvinceMap[resolved.cityKey] = resolved.province;
+          }
+          cityInvoices[resolved.cityKey] =
+              (cityInvoices[resolved.cityKey] ?? 0) + 1;
           cityDailyCustomerKeys
-              .putIfAbsent(parsedAddr.cityKey, () => <String>{})
+              .putIfAbsent(resolved.cityKey, () => <String>{})
               .add(dailyCustToken);
 
-          final bKey = parsedAddr.barangayKey;
+          final bKey = resolved.barangayKey;
           brgySales[bKey] = (brgySales[bKey] ?? 0.0) + tx.totalAmount;
-          brgyNameMap[bKey] = parsedAddr.barangay;
-          brgyCityMap[bKey] = parsedAddr.city;
+          brgyNameMap[bKey] = resolved.barangay;
+          brgyCityMap[bKey] = resolved.city;
+          brgyCityKeyMap[bKey] = resolved.cityKey;
+          if (resolved.province.isNotEmpty) {
+            brgyProvinceMap[bKey] = resolved.province;
+          }
           brgyInvoices[bKey] = (brgyInvoices[bKey] ?? 0) + 1;
           brgyDailyCustomerKeys
               .putIfAbsent(bKey, () => <String>{})
@@ -540,41 +732,50 @@ class TransactionsAnalyticsService {
                 transaction: tx,
                 salesmanId: salesman.uid,
                 salesmanName: sName,
-                city: parsedAddr.city,
-                barangay: parsedAddr.barangay,
+                city: resolved.city,
+                barangay: resolved.barangay,
                 barangayKey: bKey,
               ),
             );
           }
 
-          final custName = tx.customerName.trim().isEmpty
-              ? 'Unknown Customer'
-              : tx.customerName.trim();
-          final gCust = globalCustomers.putIfAbsent(
-            custKey,
-            () => _CustomerAccum(
-              name: custName,
-              city: parsedAddr.city,
-              barangay: parsedAddr.barangay,
-            ),
-          );
-          gCust.totalSales += tx.totalAmount;
-          gCust.invoiceCount++;
+          void accumulateCustomer(
+            Map<String, _CustomerAccum> bucket,
+            String key,
+          ) {
+            final acc = bucket.putIfAbsent(
+              key,
+              () => _CustomerAccum(
+                code: resolved.customerCode,
+                name: resolved.customerName,
+                city: resolved.city,
+                barangay: resolved.barangay,
+                province: resolved.province,
+                tin: resolved.tin,
+                geoSource: resolved.source,
+              ),
+            );
+            acc.totalSales += tx.totalAmount;
+            acc.invoiceCount++;
+            acc.dailyCallTokens.add(dailyCustToken);
+            acc.salesmanNames.add(sName);
+          }
 
-          final bCustMap = brgyCustomerSales.putIfAbsent(
-            bKey,
-            () => <String, _CustomerAccum>{},
-          );
-          final bCust = bCustMap.putIfAbsent(
-            custKey,
-            () => _CustomerAccum(
-              name: custName,
-              city: parsedAddr.city,
-              barangay: parsedAddr.barangay,
+          accumulateCustomer(globalCustomers, custKey);
+          accumulateCustomer(
+            cityCustomerMap.putIfAbsent(
+              resolved.cityKey,
+              () => <String, _CustomerAccum>{},
             ),
+            custKey,
           );
-          bCust.totalSales += tx.totalAmount;
-          bCust.invoiceCount++;
+          accumulateCustomer(
+            brgyCustomerSales.putIfAbsent(
+              bKey,
+              () => <String, _CustomerAccum>{},
+            ),
+            custKey,
+          );
         }
 
         final actualProd = dayUniqueCustomers.length;
@@ -672,49 +873,53 @@ class TransactionsAnalyticsService {
       );
     }
 
-    // Build City rankings (prefer real named cities over "Unspecified" for top highlight)
-    final cityList = citySales.keys.map((k) {
-      return AnalyticsCityStat(
-        city: cityDisplay[k] ?? k,
-        totalSales: InvoicePaginator.round2(citySales[k] ?? 0.0),
-        productiveCalls: cityDailyCustomerKeys[k]?.length ?? 0,
-        invoiceCount: cityInvoices[k] ?? 0,
-      );
-    }).toList()
-      ..sort((a, b) => b.totalSales.compareTo(a.totalSales));
-
-    final highestCity = cityList
-            .where((c) => c.city != 'Unspecified')
-            .firstOrNull ??
-        cityList.firstOrNull;
+    // Helper to convert accumulated customer buckets into sorted stats
+    List<AnalyticsCustomerStat> buildCustomerStats(
+      Iterable<_CustomerAccum> accums,
+    ) {
+      final list = accums
+          .map(
+            (c) => AnalyticsCustomerStat(
+              customerCode: c.code,
+              customerName: c.name,
+              city: c.city,
+              barangay: c.barangay,
+              province: c.province,
+              tin: c.tin,
+              totalSales: InvoicePaginator.round2(c.totalSales),
+              invoiceCount: c.invoiceCount,
+              productiveCalls: c.dailyCallTokens.length,
+              salesmanNames: List.unmodifiable(c.salesmanNames.toList()..sort()),
+              geoSource: c.geoSource,
+            ),
+          )
+          .toList()
+        ..sort((a, b) => b.totalSales.compareTo(a.totalSales));
+      return List.unmodifiable(list);
+    }
 
     // Build Barangay hotspots & dual rankings (by Sales & by Productive Calls)
     final rawBrgy = brgySales.keys.map((k) {
       final pinCnt = brgyPinCount[k] ?? 0;
-      final topCusts = (brgyCustomerSales[k]?.values.toList() ?? const [])
-        ..sort((a, b) => b.totalSales.compareTo(a.totalSales));
+      final allCusts = buildCustomerStats(
+        brgyCustomerSales[k]?.values ?? const [],
+      );
       return (
         key: k,
+        cityKey: brgyCityKeyMap[k] ?? 'unspecified',
         barangay: brgyNameMap[k] ?? 'Unspecified',
         city: brgyCityMap[k] ?? 'Unspecified',
+        province: brgyProvinceMap[k] ?? '',
         sales: InvoicePaginator.round2(brgySales[k] ?? 0.0),
         prodCalls: brgyDailyCustomerKeys[k]?.length ?? 0,
         invoices: brgyInvoices[k] ?? 0,
         lat: pinCnt > 0 ? (brgyLatSum[k]! / pinCnt) : null,
         lon: pinCnt > 0 ? (brgyLonSum[k]! / pinCnt) : null,
         pinCount: pinCnt,
-        topCustomers: topCusts
-            .take(5)
-            .map(
-              (c) => AnalyticsCustomerStat(
-                customerName: c.name,
-                city: c.city,
-                barangay: c.barangay,
-                totalSales: InvoicePaginator.round2(c.totalSales),
-                invoiceCount: c.invoiceCount,
-              ),
-            )
-            .toList(),
+        customers: allCusts,
+        topCustomers: List<AnalyticsCustomerStat>.unmodifiable(
+          allCusts.take(5),
+        ),
       );
     }).toList();
 
@@ -739,6 +944,7 @@ class TransactionsAnalyticsService {
             barangayKey: b.key,
             barangay: b.barangay,
             city: b.city,
+            province: b.province,
             totalSales: b.sales,
             productiveCalls: b.prodCalls,
             invoiceCount: b.invoices,
@@ -746,6 +952,7 @@ class TransactionsAnalyticsService {
             centroidLon: b.lon,
             geoPinCount: b.pinCount,
             topCustomers: b.topCustomers,
+            customers: b.customers,
             salesRank: salesRankMap[b.key] ?? 999,
             prodCallsRank: prodRankMap[b.key] ?? 999,
           ),
@@ -757,19 +964,34 @@ class TransactionsAnalyticsService {
             .firstOrNull ??
         barangayHotspots.firstOrNull;
 
-    // Build Customer rankings
-    final customerRankings = globalCustomers.values
-        .map(
-          (c) => AnalyticsCustomerStat(
-            customerName: c.name,
-            city: c.city,
-            barangay: c.barangay,
-            totalSales: InvoicePaginator.round2(c.totalSales),
-            invoiceCount: c.invoiceCount,
-          ),
-        )
-        .toList()
+    // Group Barangay hotspots by City key for instant City -> Barangay drill-down
+    final brgysByCityKey = <String, List<AnalyticsBarangayHotspot>>{};
+    for (final h in barangayHotspots) {
+      final ck = brgyCityKeyMap[h.barangayKey] ?? 'unspecified';
+      brgysByCityKey.putIfAbsent(ck, () => []).add(h);
+    }
+
+    // Build City rankings with nested Barangays & Customers
+    final cityList = citySales.keys.map((k) {
+      return AnalyticsCityStat(
+        city: cityDisplay[k] ?? k,
+        province: cityProvinceMap[k] ?? '',
+        totalSales: InvoicePaginator.round2(citySales[k] ?? 0.0),
+        productiveCalls: cityDailyCustomerKeys[k]?.length ?? 0,
+        invoiceCount: cityInvoices[k] ?? 0,
+        barangays: List.unmodifiable(brgysByCityKey[k] ?? const []),
+        customers: buildCustomerStats(cityCustomerMap[k]?.values ?? const []),
+      );
+    }).toList()
       ..sort((a, b) => b.totalSales.compareTo(a.totalSales));
+
+    final highestCity = cityList
+            .where((c) => c.city != 'Unspecified')
+            .firstOrNull ??
+        cityList.firstOrNull;
+
+    // Build Customer rankings
+    final customerRankings = buildCustomerStats(globalCustomers.values);
 
     final activeDays = activeSellingDateKeys.length;
     final workingDays = activeDays.clamp(0, maxWorkingDaysPerWeek);
@@ -816,16 +1038,26 @@ class TransactionsAnalyticsService {
 }
 
 class _CustomerAccum {
+  final String code;
   final String name;
   final String city;
   final String barangay;
+  final String province;
+  final String tin;
+  final AnalyticsGeoSource geoSource;
   double totalSales = 0.0;
   int invoiceCount = 0;
+  final Set<String> dailyCallTokens = <String>{};
+  final Set<String> salesmanNames = <String>{};
 
   _CustomerAccum({
+    required this.code,
     required this.name,
     required this.city,
     required this.barangay,
+    required this.province,
+    required this.tin,
+    required this.geoSource,
   });
 }
 

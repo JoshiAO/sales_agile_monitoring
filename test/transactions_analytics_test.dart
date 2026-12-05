@@ -1,6 +1,9 @@
+import 'dart:typed_data';
 import 'package:excel/excel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/customer_masterdata_model.dart';
+import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
@@ -397,6 +400,199 @@ void main() {
         expect(snap.averageDailySales, closeTo(700.0, 0.01));
         expect(snap.totalWeeklyCustomers, 7);
         expect(snap.averageDailyCustomers, closeTo(7 / 6, 0.01));
+      },
+    );
+
+    test(
+      'Customer Reference + Geo Hierarchy template round-trips and unifies dirty SFA/manual addresses into City->Barangay->Customer drill-down',
+      () {
+        // 1. Template round-trip for Customer Reference Data
+        final custTemplate = CustomerMasterdata.buildTemplateWorkbookBytes();
+        final custParsed = CustomerMasterdata.parseFileBytes(
+          bytes: Uint8List.fromList(custTemplate),
+          fileName: 'customer_masterdata_template.xlsx',
+        );
+        expect(custParsed.entries.length, 2);
+        expect(custParsed.entries.first.customerCode, 'CUST0001');
+        expect(custParsed.entries.first.barangay, 'San Isidro');
+        expect(custParsed.entries.first.city, 'Zaragoza');
+        expect(custParsed.entries.first.province, 'Nueva Ecija');
+        expect(custParsed.entries.first.tin, '123-456-789-000');
+
+        // 2. Template round-trip for Geo Hierarchy Data
+        final geoTemplate = GeoHierarchyData.buildTemplateWorkbookBytes();
+        final geoParsed = GeoHierarchyData.parseFileBytes(
+          bytes: Uint8List.fromList(geoTemplate),
+          fileName: 'geo_hierarchy_template.xlsx',
+        );
+        expect(geoParsed.entries.length, 3);
+        expect(geoParsed.entries[1].barangay, 'Soledad');
+        expect(geoParsed.entries[1].city, 'Santa Rosa');
+        expect(geoParsed.entries[1].zipCode, '3101');
+
+        final customerData = CustomerMasterdata(
+          companyId: 'COMP1',
+          version: 1,
+          updatedAt: DateTime(2026, 12, 5),
+          entries: custParsed.entries,
+        );
+        final geoData = GeoHierarchyData(
+          companyId: 'COMP1',
+          version: 1,
+          updatedAt: DateTime(2026, 12, 5),
+          entries: geoParsed.entries,
+        );
+
+        final s1 = AppUser(
+          uid: 's1',
+          email: 'kne0019@kenea.com',
+          name: 'Herminigildo Roniel Jr.',
+          role: UserRole.salesman,
+          salesmanClassification: SalesmanClassification.vanExTruck,
+          companyId: 'COMP1',
+          supervisorId: 'sup1',
+          active: true,
+          logoutRequestPending: false,
+          logoutRequestApproved: false,
+        );
+
+        final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
+          DateTime(2026, 12, 1),
+          1,
+        );
+
+        // Tx A: Existing customer matched by Customer Code -> resolves straight
+        // to San Isidro, Zaragoza (Nueva Ecija) + TIN even if raw address is blank!
+        final txExisting = RouteTransaction(
+          transactionId: '2026-12-01_INV10',
+          routeDate: '2026-12-01',
+          salesRepName: 'Herminigildo Roniel Jr.',
+          salesRepCode: 'kne0019',
+          customerName: 'JENNIE STORE',
+          customerCode: 'CUST0001',
+          address: 'MESSY RAW ADDRESS',
+          invoiceCode: 'INV10',
+          invoiceDate: '2026-12-01',
+          totalAmount: 4000.0,
+          csQty: 2,
+          scQty: 0,
+          pcQty: 0,
+          pageCount: 1,
+          lat: 15.44,
+          lon: 120.79,
+          items: const [],
+          capturedAt: DateTime(2026, 12, 1, 9, 0),
+        );
+
+        // Tx B: Manual customer with dirty "SITE SOLEDAD SANTA ROSA" address ->
+        // Geo Hierarchy normalizes it to canonical "Soledad, Santa Rosa"!
+        final txManualDirty = RouteTransaction(
+          transactionId: '2026-12-01_INV11',
+          routeDate: '2026-12-01',
+          salesRepName: 'Herminigildo Roniel Jr.',
+          salesRepCode: 'kne0019',
+          customerName: 'NEW WALKIN STORE',
+          customerCode: 'MANUAL',
+          address: 'SITE SOLEDAD SANTA ROSA N.E.',
+          invoiceCode: 'INV11',
+          invoiceDate: '2026-12-01',
+          totalAmount: 2500.0,
+          csQty: 1,
+          scQty: 0,
+          pcQty: 0,
+          pageCount: 1,
+          lat: 15.42,
+          lon: 120.94,
+          items: const [],
+          capturedAt: DateTime(2026, 12, 1, 10, 0),
+        );
+
+        // Tx C: Another manual customer in Soledad, Santa Rosa (via ZIP 3101!)
+        final txManualSoledad = RouteTransaction(
+          transactionId: '2026-12-01_INV12',
+          routeDate: '2026-12-01',
+          salesRepName: 'Herminigildo Roniel Jr.',
+          salesRepCode: 'kne0019',
+          customerName: 'SOLEDAD MINI MART',
+          customerCode: '',
+          address: 'PUROK 4 SOLEDAD 3101',
+          invoiceCode: 'INV12',
+          invoiceDate: '2026-12-01',
+          totalAmount: 1500.0,
+          csQty: 1,
+          scQty: 0,
+          pcQty: 0,
+          pageCount: 1,
+          lat: 15.421,
+          lon: 120.941,
+          items: const [],
+          capturedAt: DateTime(2026, 12, 1, 11, 0),
+        );
+
+        final route = SalesRoute(
+          routeId: 'r_ref',
+          salesmanId: 's1',
+          supervisorId: 'sup1',
+          date: '2026-12-01',
+          hasFirstCall: true,
+          hasLastCall: true,
+          first: RoutePoint(
+            lat: 15.44,
+            lon: 120.79,
+            imageUrl: '',
+            timestamp: DateTime(2026, 12, 1, 8, 0),
+          ),
+          last: RoutePoint(
+            lat: 15.42,
+            lon: 120.94,
+            imageUrl: '',
+            timestamp: DateTime(2026, 12, 1, 16, 0),
+          ),
+          transactions: [txExisting, txManualDirty, txManualSoledad],
+        );
+
+        final snap = TransactionsAnalyticsService.compute(
+          salesmen: [s1],
+          weekDays: weekDays,
+          routes: [route],
+          targets: const [],
+          customerMasterdata: customerData,
+          geoHierarchy: geoData,
+          scopeTitle: 'Herminigildo Roniel Jr.',
+          scopeSubtitle: 'kne0019@kenea.com',
+          referenceToday: DateTime(2026, 12, 5),
+        );
+
+        // Both Santa Rosa customers unified cleanly into a single "Soledad" barangay!
+        final santaRosa = snap.cityRankings.firstWhere(
+          (c) => c.city == 'Santa Rosa',
+        );
+        expect(santaRosa.province, 'Nueva Ecija');
+        expect(santaRosa.totalSales, closeTo(4000.0, 0.01));
+        expect(santaRosa.barangays.length, 1);
+        expect(santaRosa.barangays.first.barangay, 'Soledad');
+        expect(santaRosa.barangays.first.customers.length, 2);
+        expect(
+          santaRosa.barangays.first.customers.map((c) => c.customerName),
+          containsAll(['NEW WALKIN STORE', 'SOLEDAD MINI MART']),
+        );
+        expect(
+          santaRosa.barangays.first.customers.first.geoSource,
+          AnalyticsGeoSource.geoRef,
+        );
+
+        // Existing customer resolved straight from Customer Reference Data with TIN
+        final zaragoza = snap.cityRankings.firstWhere(
+          (c) => c.city == 'Zaragoza',
+        );
+        expect(zaragoza.customers.length, 1);
+        final jennie = zaragoza.customers.first;
+        expect(jennie.customerName, 'JENNIE STORE');
+        expect(jennie.customerCode, 'CUST0001');
+        expect(jennie.barangay, 'San Isidro');
+        expect(jennie.province, 'Nueva Ecija');
+        expect(jennie.tin, '123-456-789-000');
+        expect(jennie.geoSource, AnalyticsGeoSource.customerRef);
       },
     );
   });

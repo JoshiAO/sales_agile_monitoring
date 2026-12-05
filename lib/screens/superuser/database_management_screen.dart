@@ -4,10 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import 'package:compact_sales_monitoring/models/customer_masterdata_model.dart';
+import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/archive_service.dart';
+import 'package:compact_sales_monitoring/services/customer_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/file_picker_helper.dart';
+import 'package:compact_sales_monitoring/services/geo_hierarchy_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
@@ -25,6 +29,9 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
 
   final ArchiveService _archiveService = ArchiveService();
   final ItemMasterdataService _itemMasterdataService = ItemMasterdataService();
+  final CustomerMasterdataService _customerMasterdataService =
+      CustomerMasterdataService();
+  final GeoHierarchyService _geoHierarchyService = GeoHierarchyService();
 
   DateTime _startDate = _normalizeDate(DateTime.now());
   DateTime _endDate = _normalizeDate(DateTime.now());
@@ -41,6 +48,16 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
   bool _isUploadingMasterdata = false;
   String? _masterdataError;
 
+  CustomerMasterdata? _customerMasterdata;
+  bool _isLoadingCustomerData = false;
+  bool _isUploadingCustomerData = false;
+  String? _customerDataError;
+
+  GeoHierarchyData? _geoHierarchyData;
+  bool _isLoadingGeoData = false;
+  bool _isUploadingGeoData = false;
+  String? _geoDataError;
+
   static DateTime _normalizeDate(DateTime d) => DateTime(d.year, d.month, d.day);
 
   @override
@@ -48,6 +65,8 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
     super.initState();
     _loadPreview();
     _loadItemMasterdata();
+    _loadCustomerMasterdata();
+    _loadGeoHierarchy();
   }
 
   Future<void> _loadItemMasterdata() async {
@@ -201,6 +220,321 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
     await showDialog<void>(
       context: context,
       builder: (_) => _ItemMasterdataViewerDialog(masterdata: data),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Customer Reference Data (Card 4)
+  // ---------------------------------------------------------------------------
+  Future<void> _loadCustomerMasterdata() async {
+    final companyId = context.read<AuthProvider>().currentUser?.companyId?.trim();
+    if (companyId == null || companyId.isEmpty) return;
+
+    setState(() {
+      _isLoadingCustomerData = true;
+      _customerDataError = null;
+    });
+    try {
+      final data =
+          await _customerMasterdataService.getRemoteMasterdata(companyId);
+      if (!mounted) return;
+      setState(() {
+        _customerMasterdata = data;
+        _isLoadingCustomerData = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _customerDataError = 'Failed to load Customer Reference Data: $e';
+        _isLoadingCustomerData = false;
+      });
+    }
+  }
+
+  void _handleDownloadCustomerTemplate() {
+    if (!kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Template download is available on the Web portal.'),
+        ),
+      );
+      return;
+    }
+    try {
+      final bytes = CustomerMasterdata.buildTemplateWorkbookBytes();
+      downloadFile('customer_masterdata_template.xlsx', bytes);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to generate template: $e')),
+      );
+    }
+  }
+
+  Future<void> _handleUploadCustomerMasterdata() async {
+    if (_isUploadingCustomerData) return;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId?.trim() ?? '';
+    if (companyId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your Superuser account has no company ID assigned.'),
+        ),
+      );
+      return;
+    }
+
+    PickedFileData? picked;
+    try {
+      picked = await pickSpreadsheetFile();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to select file: $e')),
+      );
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    CustomerMasterParseResult parsed;
+    try {
+      parsed = CustomerMasterdata.parseFileBytes(
+        bytes: picked.bytes,
+        fileName: picked.name,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.error_outline, color: Colors.red),
+              SizedBox(width: 8),
+              Expanded(child: Text('Invalid Customer Reference File')),
+            ],
+          ),
+          content: Text(
+            e.toString().replaceFirst('FormatException: ', ''),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _CustomerMasterdataPreviewDialog(
+        fileName: picked!.name,
+        parseResult: parsed,
+        existingCount: _customerMasterdata?.customerCount ?? 0,
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _isUploadingCustomerData = true;
+      _customerDataError = null;
+    });
+    try {
+      final saved = await _customerMasterdataService.replaceMasterdata(
+        companyId: companyId,
+        entries: parsed.entries,
+        updatedBy: currentUser?.uid,
+        updatedByName: currentUser?.name ?? currentUser?.email,
+        sourceFileName: picked.name,
+      );
+      if (!mounted) return;
+      setState(() {
+        _customerMasterdata = saved;
+        _isUploadingCustomerData = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Customer Reference updated (v${saved.version}): ${saved.customerCount} customer(s) saved.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _customerDataError = 'Upload failed: $e';
+        _isUploadingCustomerData = false;
+      });
+    }
+  }
+
+  Future<void> _handleViewCustomerMasterdata() async {
+    final data = _customerMasterdata;
+    if (data == null || data.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _CustomerMasterdataViewerDialog(masterdata: data),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Geo Hierarchy Data (Card 5)
+  // ---------------------------------------------------------------------------
+  Future<void> _loadGeoHierarchy() async {
+    final companyId = context.read<AuthProvider>().currentUser?.companyId?.trim();
+    if (companyId == null || companyId.isEmpty) return;
+
+    setState(() {
+      _isLoadingGeoData = true;
+      _geoDataError = null;
+    });
+    try {
+      final data = await _geoHierarchyService.getRemoteGeoHierarchy(companyId);
+      if (!mounted) return;
+      setState(() {
+        _geoHierarchyData = data;
+        _isLoadingGeoData = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _geoDataError = 'Failed to load Geo Hierarchy Data: $e';
+        _isLoadingGeoData = false;
+      });
+    }
+  }
+
+  void _handleDownloadGeoTemplate() {
+    if (!kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Template download is available on the Web portal.'),
+        ),
+      );
+      return;
+    }
+    try {
+      final bytes = GeoHierarchyData.buildTemplateWorkbookBytes();
+      downloadFile('geo_hierarchy_template.xlsx', bytes);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to generate template: $e')),
+      );
+    }
+  }
+
+  Future<void> _handleUploadGeoHierarchy() async {
+    if (_isUploadingGeoData) return;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId?.trim() ?? '';
+    if (companyId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your Superuser account has no company ID assigned.'),
+        ),
+      );
+      return;
+    }
+
+    PickedFileData? picked;
+    try {
+      picked = await pickSpreadsheetFile();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to select file: $e')),
+      );
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    GeoHierarchyParseResult parsed;
+    try {
+      parsed = GeoHierarchyData.parseFileBytes(
+        bytes: picked.bytes,
+        fileName: picked.name,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.error_outline, color: Colors.red),
+              SizedBox(width: 8),
+              Expanded(child: Text('Invalid Geo Hierarchy File')),
+            ],
+          ),
+          content: Text(
+            e.toString().replaceFirst('FormatException: ', ''),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _GeoHierarchyPreviewDialog(
+        fileName: picked!.name,
+        parseResult: parsed,
+        existingCount: _geoHierarchyData?.entryCount ?? 0,
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _isUploadingGeoData = true;
+      _geoDataError = null;
+    });
+    try {
+      final saved = await _geoHierarchyService.replaceGeoHierarchy(
+        companyId: companyId,
+        entries: parsed.entries,
+        updatedBy: currentUser?.uid,
+        updatedByName: currentUser?.name ?? currentUser?.email,
+        sourceFileName: picked.name,
+      );
+      if (!mounted) return;
+      setState(() {
+        _geoHierarchyData = saved;
+        _isUploadingGeoData = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Geo Hierarchy updated (v${saved.version}): ${saved.entryCount} barangay(s) saved.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _geoDataError = 'Upload failed: $e';
+        _isUploadingGeoData = false;
+      });
+    }
+  }
+
+  Future<void> _handleViewGeoHierarchy() async {
+    final data = _geoHierarchyData;
+    if (data == null || data.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _GeoHierarchyViewerDialog(geoData: data),
     );
   }
 
@@ -971,6 +1305,373 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+
+              // Card 4: Customer Reference Data
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: Colors.teal.shade200),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: Colors.teal.shade50,
+                            child: Icon(
+                              Icons.storefront_outlined,
+                              color: Colors.teal.shade800,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '4. Customer Reference Data (Analytics Lookup)',
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Upload a 7-column Excel (.xlsx) or CSV file (Customer Code, Customer Name, Address, Barangay, City, Province, TIN). Existing SFA customers resolve directly to their exact Barangay, City, Province, and TIN in Transactions Analytics.',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh Customer Data',
+                            onPressed: (_isLoadingCustomerData ||
+                                    _isUploadingCustomerData)
+                                ? null
+                                : _loadCustomerMasterdata,
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (_isLoadingCustomerData)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: LinearProgressIndicator(),
+                        )
+                      else if (_customerDataError != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.red.shade200),
+                          ),
+                          child: Text(
+                            _customerDataError!,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.red.shade900,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      else
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          children: [
+                            _StatChip(
+                              icon: Icons.people_outline,
+                              label: 'Customers',
+                              value: '${_customerMasterdata?.customerCount ?? 0}',
+                              color: Colors.teal.shade700,
+                            ),
+                            _StatChip(
+                              icon: Icons.tag_outlined,
+                              label: 'Version',
+                              value: (_customerMasterdata?.version ?? 0) > 0
+                                  ? 'v${_customerMasterdata!.version}'
+                                  : 'Not uploaded',
+                              color: Colors.indigo,
+                            ),
+                            if (_customerMasterdata != null &&
+                                _customerMasterdata!.isNotEmpty)
+                              _StatChip(
+                                icon: Icons.schedule_outlined,
+                                label: 'Updated',
+                                value: _dateTimeFormat.format(
+                                  _customerMasterdata!.updatedAt.toLocal(),
+                                ),
+                                color: Colors.blueGrey.shade700,
+                              ),
+                          ],
+                        ),
+                      if (_customerMasterdata != null &&
+                          _customerMasterdata!.isNotEmpty &&
+                          (_customerMasterdata!.sourceFileName != null ||
+                              _customerMasterdata!.updatedByName != null)) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          'Source: ${_customerMasterdata!.sourceFileName ?? '-'}'
+                          '${_customerMasterdata!.updatedByName != null ? '  •  Uploaded by ${_customerMasterdata!.updatedByName}' : ''}'
+                          '${_customerMasterdata!.chunkCount > 1 ? '  •  ${_customerMasterdata!.chunkCount} buckets' : ''}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _isUploadingCustomerData
+                                ? null
+                                : _handleDownloadCustomerTemplate,
+                            icon: const Icon(Icons.download_outlined, size: 18),
+                            label: const Text('Download Template (.xlsx)'),
+                          ),
+                          if (_customerMasterdata != null &&
+                              _customerMasterdata!.isNotEmpty)
+                            OutlinedButton.icon(
+                              onPressed: _isUploadingCustomerData
+                                  ? null
+                                  : _handleViewCustomerMasterdata,
+                              icon: const Icon(Icons.search, size: 18),
+                              label: Text(
+                                'View Customers (${_customerMasterdata!.customerCount})',
+                              ),
+                            ),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.teal.shade700,
+                            ),
+                            onPressed: (_isUploadingCustomerData ||
+                                    _isLoadingCustomerData)
+                                ? null
+                                : _handleUploadCustomerMasterdata,
+                            icon: _isUploadingCustomerData
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.upload_file_outlined),
+                            label: Text(
+                              _isUploadingCustomerData
+                                  ? 'Uploading...'
+                                  : 'Upload Excel / CSV',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // Card 5: Geo Hierarchy Data
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: Colors.deepOrange.shade200),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: Colors.deepOrange.shade50,
+                            child: Icon(
+                              Icons.public_outlined,
+                              color: Colors.deepOrange.shade700,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '5. Geo Hierarchy Data (Official Locations)',
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Upload a 4-column Excel (.xlsx) or CSV file (Province, City, Barangay, ZIP Code). Standardizes City & Barangay names across Analytics and parses manual/unlisted customer addresses accurately.',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh Geo Hierarchy',
+                            onPressed:
+                                (_isLoadingGeoData || _isUploadingGeoData)
+                                    ? null
+                                    : _loadGeoHierarchy,
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (_isLoadingGeoData)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: LinearProgressIndicator(),
+                        )
+                      else if (_geoDataError != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.red.shade200),
+                          ),
+                          child: Text(
+                            _geoDataError!,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.red.shade900,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      else
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          children: [
+                            _StatChip(
+                              icon: Icons.location_city_outlined,
+                              label: 'Cities',
+                              value:
+                                  '${_geoHierarchyData?.distinctCityCount ?? 0}',
+                              color: Colors.deepOrange.shade700,
+                            ),
+                            _StatChip(
+                              icon: Icons.pin_drop_outlined,
+                              label: 'Barangays',
+                              value: '${_geoHierarchyData?.entryCount ?? 0}',
+                              color: Colors.amber.shade900,
+                            ),
+                            _StatChip(
+                              icon: Icons.tag_outlined,
+                              label: 'Version',
+                              value: (_geoHierarchyData?.version ?? 0) > 0
+                                  ? 'v${_geoHierarchyData!.version}'
+                                  : 'Not uploaded',
+                              color: Colors.teal.shade700,
+                            ),
+                            if (_geoHierarchyData != null &&
+                                _geoHierarchyData!.isNotEmpty)
+                              _StatChip(
+                                icon: Icons.schedule_outlined,
+                                label: 'Updated',
+                                value: _dateTimeFormat.format(
+                                  _geoHierarchyData!.updatedAt.toLocal(),
+                                ),
+                                color: Colors.blueGrey.shade700,
+                              ),
+                          ],
+                        ),
+                      if (_geoHierarchyData != null &&
+                          _geoHierarchyData!.isNotEmpty &&
+                          (_geoHierarchyData!.sourceFileName != null ||
+                              _geoHierarchyData!.updatedByName != null)) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          'Source: ${_geoHierarchyData!.sourceFileName ?? '-'}'
+                          '${_geoHierarchyData!.updatedByName != null ? '  •  Uploaded by ${_geoHierarchyData!.updatedByName}' : ''}'
+                          '${_geoHierarchyData!.chunkCount > 1 ? '  •  ${_geoHierarchyData!.chunkCount} buckets' : ''}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey.shade700,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.end,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _isUploadingGeoData
+                                ? null
+                                : _handleDownloadGeoTemplate,
+                            icon: const Icon(Icons.download_outlined, size: 18),
+                            label: const Text('Download Template (.xlsx)'),
+                          ),
+                          if (_geoHierarchyData != null &&
+                              _geoHierarchyData!.isNotEmpty)
+                            OutlinedButton.icon(
+                              onPressed: _isUploadingGeoData
+                                  ? null
+                                  : _handleViewGeoHierarchy,
+                              icon: const Icon(Icons.search, size: 18),
+                              label: Text(
+                                'View Locations (${_geoHierarchyData!.entryCount})',
+                              ),
+                            ),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.deepOrange.shade700,
+                            ),
+                            onPressed:
+                                (_isUploadingGeoData || _isLoadingGeoData)
+                                    ? null
+                                    : _handleUploadGeoHierarchy,
+                            icon: _isUploadingGeoData
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.upload_file_outlined),
+                            label: Text(
+                              _isUploadingGeoData
+                                  ? 'Uploading...'
+                                  : 'Upload Excel / CSV',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -1305,6 +2006,608 @@ class _MasterPriceRow extends StatelessWidget {
           color: color.shade900,
         ),
       ),
+    );
+  }
+}
+
+class _CustomerMasterdataPreviewDialog extends StatefulWidget {
+  final String fileName;
+  final CustomerMasterParseResult parseResult;
+  final int existingCount;
+
+  const _CustomerMasterdataPreviewDialog({
+    required this.fileName,
+    required this.parseResult,
+    required this.existingCount,
+  });
+
+  @override
+  State<_CustomerMasterdataPreviewDialog> createState() =>
+      _CustomerMasterdataPreviewDialogState();
+}
+
+class _CustomerMasterdataPreviewDialogState
+    extends State<_CustomerMasterdataPreviewDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final result = widget.parseResult;
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? result.entries
+        : result.entries
+            .where(
+              (e) =>
+                  e.customerCode.toLowerCase().contains(q) ||
+                  e.customerName.toLowerCase().contains(q) ||
+                  e.barangay.toLowerCase().contains(q) ||
+                  e.city.toLowerCase().contains(q) ||
+                  e.province.toLowerCase().contains(q),
+            )
+            .toList();
+    final previewItems = filtered.take(50).toList();
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.preview_outlined, color: Colors.teal.shade700),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Preview Customer Reference Upload')),
+        ],
+      ),
+      content: SizedBox(
+        width: 680,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'File: ${widget.fileName}',
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                _StatChip(
+                  icon: Icons.people_outline,
+                  label: 'Valid Customers',
+                  value: '${result.entries.length}',
+                  color: Colors.teal.shade700,
+                ),
+                if (result.duplicateCodesReplaced > 0)
+                  _StatChip(
+                    icon: Icons.find_replace,
+                    label: 'Duplicates Replaced',
+                    value: '${result.duplicateCodesReplaced}',
+                    color: Colors.orange.shade800,
+                  ),
+                if (result.skippedRows > 0)
+                  _StatChip(
+                    icon: Icons.skip_next_outlined,
+                    label: 'Skipped Rows',
+                    value: '${result.skippedRows}',
+                    color: Colors.red.shade700,
+                  ),
+              ],
+            ),
+            if (widget.existingCount > 0) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Uploading will replace the existing ${widget.existingCount} customer record(s) for your company.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.orange.shade900,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              decoration: const InputDecoration(
+                isDense: true,
+                prefixIcon: Icon(Icons.search, size: 18),
+                hintText: 'Filter preview by code, name, barangay, or city...',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Showing ${previewItems.length} of ${filtered.length} matching customer(s)',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              height: 290,
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: previewItems.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final c = previewItems[idx];
+                    final locParts = [
+                      if (c.barangay.isNotEmpty) c.barangay,
+                      if (c.city.isNotEmpty) c.city,
+                      if (c.province.isNotEmpty) c.province,
+                    ];
+                    return ListTile(
+                      dense: true,
+                      title: Text(
+                        c.customerName,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${c.customerCode.isNotEmpty ? '${c.customerCode}  •  ' : ''}${locParts.isNotEmpty ? locParts.join(', ') : c.address}${c.tin.isNotEmpty ? '  •  TIN: ${c.tin}' : ''}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(backgroundColor: Colors.teal.shade700),
+          onPressed: () => Navigator.pop(context, true),
+          icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+          label: Text('Save ${result.entries.length} Customer(s)'),
+        ),
+      ],
+    );
+  }
+}
+
+class _CustomerMasterdataViewerDialog extends StatefulWidget {
+  final CustomerMasterdata masterdata;
+
+  const _CustomerMasterdataViewerDialog({required this.masterdata});
+
+  @override
+  State<_CustomerMasterdataViewerDialog> createState() =>
+      _CustomerMasterdataViewerDialogState();
+}
+
+class _CustomerMasterdataViewerDialogState
+    extends State<_CustomerMasterdataViewerDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.masterdata.entries
+        : widget.masterdata.entries
+            .where(
+              (e) =>
+                  e.customerCode.toLowerCase().contains(q) ||
+                  e.customerName.toLowerCase().contains(q) ||
+                  e.barangay.toLowerCase().contains(q) ||
+                  e.city.toLowerCase().contains(q) ||
+                  e.province.toLowerCase().contains(q) ||
+                  e.tin.toLowerCase().contains(q),
+            )
+            .toList();
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.storefront_outlined, color: Colors.teal.shade700),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Customer Reference (v${widget.masterdata.version} • ${widget.masterdata.customerCount})',
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 720,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              decoration: const InputDecoration(
+                isDense: true,
+                prefixIcon: Icon(Icons.search, size: 18),
+                hintText: 'Search by code, name, barangay, city, province, or TIN...',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${filtered.length} matching customer(s)',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+            ),
+            const SizedBox(height: 6),
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final c = filtered[idx];
+                    final locParts = [
+                      if (c.barangay.isNotEmpty) c.barangay,
+                      if (c.city.isNotEmpty) c.city,
+                      if (c.province.isNotEmpty) c.province,
+                    ];
+                    return ListTile(
+                      dense: true,
+                      title: Row(
+                        children: [
+                          if (c.customerCode.isNotEmpty)
+                            Container(
+                              margin: const EdgeInsets.only(right: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.teal.shade50,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(color: Colors.teal.shade200),
+                              ),
+                              child: Text(
+                                c.customerCode,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.teal.shade900,
+                                ),
+                              ),
+                            ),
+                          Expanded(
+                            child: Text(
+                              c.customerName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                          if (c.tin.isNotEmpty)
+                            Text(
+                              'TIN: ${c.tin}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.grey.shade700,
+                              ),
+                            ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        '${locParts.isNotEmpty ? locParts.join(', ') : 'No Barangay/City'}${c.address.isNotEmpty ? '  —  ${c.address}' : ''}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+      ],
+    );
+  }
+}
+
+class _GeoHierarchyPreviewDialog extends StatefulWidget {
+  final String fileName;
+  final GeoHierarchyParseResult parseResult;
+  final int existingCount;
+
+  const _GeoHierarchyPreviewDialog({
+    required this.fileName,
+    required this.parseResult,
+    required this.existingCount,
+  });
+
+  @override
+  State<_GeoHierarchyPreviewDialog> createState() =>
+      _GeoHierarchyPreviewDialogState();
+}
+
+class _GeoHierarchyPreviewDialogState
+    extends State<_GeoHierarchyPreviewDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final result = widget.parseResult;
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? result.entries
+        : result.entries
+            .where(
+              (e) =>
+                  e.province.toLowerCase().contains(q) ||
+                  e.city.toLowerCase().contains(q) ||
+                  e.barangay.toLowerCase().contains(q) ||
+                  e.zipCode.toLowerCase().contains(q),
+            )
+            .toList();
+    final previewItems = filtered.take(50).toList();
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.preview_outlined, color: Colors.deepOrange.shade700),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Preview Geo Hierarchy Upload')),
+        ],
+      ),
+      content: SizedBox(
+        width: 640,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'File: ${widget.fileName}',
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                _StatChip(
+                  icon: Icons.pin_drop_outlined,
+                  label: 'Valid Locations',
+                  value: '${result.entries.length}',
+                  color: Colors.deepOrange.shade700,
+                ),
+                if (result.duplicatesReplaced > 0)
+                  _StatChip(
+                    icon: Icons.find_replace,
+                    label: 'Duplicates Replaced',
+                    value: '${result.duplicatesReplaced}',
+                    color: Colors.orange.shade800,
+                  ),
+                if (result.skippedRows > 0)
+                  _StatChip(
+                    icon: Icons.skip_next_outlined,
+                    label: 'Skipped Rows',
+                    value: '${result.skippedRows}',
+                    color: Colors.red.shade700,
+                  ),
+              ],
+            ),
+            if (widget.existingCount > 0) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Uploading will replace the existing ${widget.existingCount} Geo Hierarchy record(s) for your company.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.orange.shade900,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              decoration: const InputDecoration(
+                isDense: true,
+                prefixIcon: Icon(Icons.search, size: 18),
+                hintText: 'Filter preview by province, city, barangay, or ZIP...',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Showing ${previewItems.length} of ${filtered.length} matching location(s)',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              height: 280,
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: previewItems.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final g = previewItems[idx];
+                    return ListTile(
+                      dense: true,
+                      title: Text(
+                        '${g.barangay} — ${g.city}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${g.province.isNotEmpty ? g.province : 'No Province'}${g.zipCode.isNotEmpty ? '  •  ZIP ${g.zipCode}' : ''}',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.deepOrange.shade700,
+          ),
+          onPressed: () => Navigator.pop(context, true),
+          icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+          label: Text('Save ${result.entries.length} Location(s)'),
+        ),
+      ],
+    );
+  }
+}
+
+class _GeoHierarchyViewerDialog extends StatefulWidget {
+  final GeoHierarchyData geoData;
+
+  const _GeoHierarchyViewerDialog({required this.geoData});
+
+  @override
+  State<_GeoHierarchyViewerDialog> createState() =>
+      _GeoHierarchyViewerDialogState();
+}
+
+class _GeoHierarchyViewerDialogState extends State<_GeoHierarchyViewerDialog> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.geoData.entries
+        : widget.geoData.entries
+            .where(
+              (e) =>
+                  e.province.toLowerCase().contains(q) ||
+                  e.city.toLowerCase().contains(q) ||
+                  e.barangay.toLowerCase().contains(q) ||
+                  e.zipCode.toLowerCase().contains(q),
+            )
+            .toList();
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.public_outlined, color: Colors.deepOrange.shade700),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Geo Hierarchy (v${widget.geoData.version} • ${widget.geoData.entryCount} barangays)',
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 680,
+        height: 460,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              decoration: const InputDecoration(
+                isDense: true,
+                prefixIcon: Icon(Icons.search, size: 18),
+                hintText: 'Search by province, city, barangay, or ZIP code...',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (v) => setState(() => _query = v),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${filtered.length} matching location(s) across ${widget.geoData.distinctCityCount} city/cities',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+            ),
+            const SizedBox(height: 6),
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final g = filtered[idx];
+                    return ListTile(
+                      dense: true,
+                      title: Text(
+                        g.barangay,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${g.city}${g.province.isNotEmpty ? ', ${g.province}' : ''}',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      trailing: g.zipCode.isNotEmpty
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.deepOrange.shade50,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: Colors.deepOrange.shade200,
+                                ),
+                              ),
+                              child: Text(
+                                g.zipCode,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.deepOrange.shade900,
+                                ),
+                              ),
+                            )
+                          : null,
+                    );
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close'),
+        ),
+      ],
     );
   }
 }

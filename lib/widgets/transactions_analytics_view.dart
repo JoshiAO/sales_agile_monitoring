@@ -8,14 +8,19 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:compact_sales_monitoring/constants/app_constants.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/customer_masterdata_model.dart';
+import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/customer_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/geo_hierarchy_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_export_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
+import 'package:compact_sales_monitoring/widgets/analytics_hierarchy_explorer_dialog.dart';
 
 enum _MapHighlightMode { sales, prodCalls }
 enum _ExportFormat { png, pdf, excel }
@@ -65,6 +70,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   static final NumberFormat _compactMoneyFmt = NumberFormat('#,##0');
 
   final FirestoreService _firestore = FirestoreService();
+  final CustomerMasterdataService _customerMasterdataService =
+      CustomerMasterdataService();
+  final GeoHierarchyService _geoHierarchyService = GeoHierarchyService();
   final MapController _mapController = MapController();
   final GlobalKey _dashboardCaptureKey = GlobalKey();
   final GlobalKey _mapCaptureKey = GlobalKey();
@@ -73,6 +81,11 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   final Map<String, _WeekCacheEntry> _weekCache = {};
   CompanySiRegistry? _bookletRegistry;
   bool _registryLoaded = false;
+
+  // Company-level reference caches (1 read each per session)
+  CustomerMasterdata? _customerMasterdata;
+  GeoHierarchyData? _geoHierarchy;
+  bool _referencesLoaded = false;
 
   // Supervisors map (for Managers & Superusers team selector when All Salesmen is chosen)
   Map<String, String> _supervisorNames = const {};
@@ -202,8 +215,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     }
   }
 
-  Future<void> _ensureRegistryLoaded() async {
-    if (_registryLoaded) return;
+  Future<void> _ensureRegistryLoaded({bool forceRefresh = false}) async {
+    if (_registryLoaded && !forceRefresh) return;
     _registryLoaded = true;
     if (_effectiveCompanyId.isEmpty) return;
     try {
@@ -212,6 +225,30 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     } catch (_) {
       _bookletRegistry = null;
     }
+  }
+
+  Future<void> _ensureReferencesLoaded({bool forceRefresh = false}) async {
+    if (_referencesLoaded && !forceRefresh) return;
+    _referencesLoaded = true;
+    final cid = _effectiveCompanyId;
+    if (cid.isEmpty) return;
+    await Future.wait([
+      () async {
+        try {
+          _customerMasterdata =
+              await _customerMasterdataService.getRemoteMasterdata(cid);
+        } catch (_) {
+          _customerMasterdata = null;
+        }
+      }(),
+      () async {
+        try {
+          _geoHierarchy = await _geoHierarchyService.getRemoteGeoHierarchy(cid);
+        } catch (_) {
+          _geoHierarchy = null;
+        }
+      }(),
+    ]);
   }
 
   Future<void> _loadCurrentScope({bool forceRefresh = false}) async {
@@ -233,7 +270,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
 
     try {
       await Future.wait([
-        _ensureRegistryLoaded(),
+        _ensureRegistryLoaded(forceRefresh: forceRefresh),
+        _ensureReferencesLoaded(forceRefresh: forceRefresh),
         _ensureSupervisorsLoaded(),
       ]);
 
@@ -317,6 +355,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       routes: cache.routes,
       targets: cache.targets,
       bookletRegistry: _bookletRegistry,
+      customerMasterdata: _customerMasterdata,
+      geoHierarchy: _geoHierarchy,
       scopeTitle: title,
       scopeSubtitle: subtitle,
     );
@@ -544,85 +584,24 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     }
   }
 
-  void _showRankingsModal({
-    required String title,
-    required List<({String name, String subtitle, double sales, int count, String countLabel})>
-        entries,
+  void _openHierarchyExplorer({
+    AnalyticsExplorerTab initialTab = AnalyticsExplorerTab.cities,
+    String? initialCity,
+    String? initialBarangayKey,
   }) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
-        content: SizedBox(
-          width: 480,
-          height: 420,
-          child: entries.isEmpty
-              ? const Center(child: Text('No data in selected week.'))
-              : ListView.separated(
-                  itemCount: entries.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (_, idx) {
-                    final e = entries[idx];
-                    return ListTile(
-                      dense: true,
-                      leading: CircleAvatar(
-                        radius: 14,
-                        backgroundColor: idx == 0
-                            ? Colors.amber.shade100
-                            : Colors.teal.shade50,
-                        child: Text(
-                          '#${idx + 1}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
-                            color: idx == 0
-                                ? Colors.amber.shade900
-                                : Colors.teal.shade800,
-                          ),
-                        ),
-                      ),
-                      title: Text(
-                        e.name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                        ),
-                      ),
-                      subtitle: e.subtitle.isNotEmpty
-                          ? Text(e.subtitle, style: const TextStyle(fontSize: 11.5))
-                          : null,
-                      trailing: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            '₱${_moneyFmt.format(e.sales)}',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 13,
-                              color: Colors.teal.shade800,
-                            ),
-                          ),
-                          Text(
-                            '${e.count} ${e.countLabel}',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: Colors.grey.shade600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
+    final snap = _snapshot;
+    if (snap == null) return;
+    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+      _selectedMonth,
+      _selectedWeek,
+    );
+    showAnalyticsHierarchyExplorerDialog(
+      context,
+      snapshot: snap,
+      weekLabel: weekLabel,
+      initialTab: initialTab,
+      initialCity: initialCity,
+      initialBarangayKey: initialBarangayKey,
     );
   }
 
@@ -1326,50 +1305,18 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     final topBrgy = snap.highestBarangay;
     final topCust = snap.highestCustomer;
 
-    void openCityRankings() => _showRankingsModal(
-          title: 'Top Cities — Weekly Sales',
-          entries: snap.cityRankings
-              .map(
-                (c) => (
-                  name: c.city,
-                  subtitle: '${c.productiveCalls} prod. call(s)',
-                  sales: c.totalSales,
-                  count: c.invoiceCount,
-                  countLabel: 'inv',
-                ),
-              )
-              .toList(),
+    void openCityRankings() => _openHierarchyExplorer(
+          initialTab: AnalyticsExplorerTab.cities,
+          initialCity: topCity?.city,
         );
 
-    void openBrgyRankings() => _showRankingsModal(
-          title: 'Top Barangays — Weekly Sales & Calls',
-          entries: snap.barangayHotspots
-              .map(
-                (b) => (
-                  name: b.barangay,
-                  subtitle: '${b.city}  •  ${b.productiveCalls} prod. call(s)',
-                  sales: b.totalSales,
-                  count: b.invoiceCount,
-                  countLabel: 'inv',
-                ),
-              )
-              .toList(),
+    void openBrgyRankings() => _openHierarchyExplorer(
+          initialTab: AnalyticsExplorerTab.barangays,
+          initialBarangayKey: topBrgy?.barangayKey,
         );
 
-    void openCustomerRankings() => _showRankingsModal(
-          title: 'Top Customers — Weekly Sales',
-          entries: snap.customerRankings
-              .take(50)
-              .map(
-                (c) => (
-                  name: c.customerName,
-                  subtitle: '${c.barangay}, ${c.city}',
-                  sales: c.totalSales,
-                  count: c.invoiceCount,
-                  countLabel: 'inv',
-                ),
-              )
-              .toList(),
+    void openCustomerRankings() => _openHierarchyExplorer(
+          initialTab: AnalyticsExplorerTab.customers,
         );
 
     return Column(
@@ -1930,11 +1877,40 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             ),
             if (h.topCustomers.isNotEmpty) ...[
               const SizedBox(height: 4),
-              Text(
-                'Top: ${h.topCustomers.take(3).map((c) => '${c.customerName} (₱${_compactMoneyFmt.format(c.totalSales)})').join(' · ')}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Top: ${h.topCustomers.take(3).map((c) => '${c.customerName} (₱${_compactMoneyFmt.format(c.totalSales)})').join(' · ')}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => _openHierarchyExplorer(
+                      initialTab: AnalyticsExplorerTab.barangays,
+                      initialCity: h.city,
+                      initialBarangayKey: h.barangayKey,
+                    ),
+                    child: Text(
+                      'View all ${h.customers.length} →',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ],
