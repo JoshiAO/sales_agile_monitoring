@@ -181,6 +181,9 @@ class TransactionsAnalyticsSnapshot {
   final int totalWeeklyCustomers;
   final double averageDailyCustomers;
   final int activeSellingDays;
+  /// Effective working-day denominator (capped at 6 working days per week).
+  int get effectiveWorkingDays =>
+      activeSellingDays.clamp(0, TransactionsAnalyticsService.maxWorkingDaysPerWeek);
   final int totalSiBookletsUsed;
   final int totalSiPagesUsed;
   final int assignedSiPages;
@@ -245,6 +248,11 @@ class TransactionsAnalyticsSnapshot {
 
 /// Pure week-calendar helpers (matching Calls View) and BI Analytics aggregator.
 class TransactionsAnalyticsService {
+  /// Standard maximum working days per week (Mon–Sat = 6). Sunday overtime still
+  /// appears in the Sun–Sat grids, but completed-day targets and daily averages
+  /// are capped at 6 working days.
+  static const int maxWorkingDaysPerWeek = 6;
+
   static final DateFormat _dateKeyFmt = DateFormat('yyyy-MM-dd');
   static final DateFormat _shortDayFmt = DateFormat('MMM d');
 
@@ -764,11 +772,12 @@ class TransactionsAnalyticsService {
       ..sort((a, b) => b.totalSales.compareTo(a.totalSales));
 
     final activeDays = activeSellingDateKeys.length;
-    final avgDailySales = activeDays > 0
-        ? InvoicePaginator.round2(totalWeeklySales / activeDays)
+    final workingDays = activeDays.clamp(0, maxWorkingDaysPerWeek);
+    final avgDailySales = workingDays > 0
+        ? InvoicePaginator.round2(totalWeeklySales / workingDays)
         : 0.0;
-    final avgDailyCustomers = activeDays > 0
-        ? InvoicePaginator.round2(totalWeeklyCustomers / activeDays)
+    final avgDailyCustomers = workingDays > 0
+        ? InvoicePaginator.round2(totalWeeklyCustomers / workingDays)
         : 0.0;
 
     return TransactionsAnalyticsSnapshot(

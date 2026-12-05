@@ -394,13 +394,13 @@ flutter build apk
   - 100% Web-only & backward-compatible with `v3.1.1` Android APKs (revisions bump automatically on both salesmen's booklets).
 
 - **Transactions BI Analytics Page (Web — December 5, 2026)**:
-  - Added a `Transactions` ↔ `Analytics` header switch in `WebTransactionsPage` available to all Web roles (`Superuser`, `Manager`, `Supervisor`, `Encoder`), automatically scoped to each role's covered salesmen.
-  - Full-width Week-on-Week BI layout matching the Sun–Sat Calls View calendar:
-    - **Scope & Filters**: Searchable Salesman selector (`All Salesmen` + individual salesmen), conditional **Team (Supervisor)** dropdown for Superuser/Manager when viewing `All Salesmen`, Month & Week selectors, and **3-sheet BI Excel Export** (`BI Summary`, `Weekly Grids`, `Barangay Breakdown`).
-    - **Left 2×3 KPI Cards**: Total Weekly Sales, Average Daily Sales (per active selling day), Total Weekly Customers, Average Daily Customers, Total SI Booklet Used (via 1-doc `si_booklet_registry`), and Total Numbers of SI Page Used (assigned + voided).
+  - Added a single `Analytics` / `Transactions` header action button in `WebTransactionsPage` available to all Web roles (`Superuser`, `Manager`, `Supervisor`, `Encoder`), automatically scoped to each role's covered salesmen.
+  - Full-width Week-on-Week BI layout matching the Sun–Sat Calls View calendar (with working days capped at **6 / week** while still displaying Sunday overtime when logged):
+    - **Scope & Filters**: Searchable Salesman selector (`All Salesmen` + individual salesmen), conditional **Team (Supervisor)** dropdown for Superuser/Manager when viewing `All Salesmen`, Month & Week selectors, and unified **`Export ▾`** menu offering **GC-ready PNG Image**, **Landscape A4 Vector PDF** (with embedded live Map Analysis snapshot and auto-paginated grids), and **3-sheet BI Excel** (`BI Summary`, `Weekly Grids`, `Barangay Breakdown`).
+    - **Left 2×3 KPI Cards**: Total Weekly Sales, Average Daily Sales (capped at 6 working days), Total Weekly Customers, Average Daily Customers, Total SI Booklet Used (via 1-doc `si_booklet_registry`), and Total Numbers of SI Page Used (assigned + voided).
     - **Center Map Analysis (`flutter_map`)**: Individual clickable transaction geo-pins overlaid with proportional Barangay hotspot circles and ranked `#1, #2, #3...` badges (toggleable **By Sales** / **By Prod. Calls**), powered by an offline local Philippine address parser (`PhAddressParser`) with zero paid geocoding APIs.
     - **Right 2×3 Highlight Cards**: Highest City / Sale, Highest Barangay / Sale, and Highest Customer / Sale — each clickable to open a full Top Rankings modal.
-    - **Bottom 3 Weekly Grids (Sun–Sat + Total)**: `First Call and Last Call`, `STT (Actual vs Target)`, and `PRODUCTIVE CALLS (Actual vs Target)` per active salesman (with Team Total rows in multi-salesman views).
+    - **Bottom 3 Weekly Grids (Sun–Sat + Total)**: `First Call and Last Call` (with `Completed: X / 6`), `STT (Actual vs Target)`, and `PRODUCTIVE CALLS (Actual vs Target)` per active salesman (with Team Total rows in multi-salesman views).
   - Spark Free-Tier optimized: 0 Firestore writes, in-memory per-week session caching (switching salesmen, teams, or map modes within the same week costs 0 additional reads), and 100% backward-compatible with `v3.1.1` Android APKs.
 
 ### v3.0.1 — December 2, 2026

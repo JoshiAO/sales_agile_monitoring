@@ -7,6 +7,7 @@ import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/ph_address_parser.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_export_service.dart';
+import 'package:compact_sales_monitoring/services/transactions_analytics_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
 
 void main() {
@@ -60,8 +61,8 @@ void main() {
     });
 
     test(
-      'computes KPIs, active-day averages, SI booklets/pages, hotspots, and 3-sheet Excel workbook',
-      () {
+      'computes KPIs, active-day averages, SI booklets/pages, hotspots, and 3-sheet Excel + PDF export',
+      () async {
         final s1 = AppUser(
           uid: 's1',
           email: 'kne0025@kenea.com',
@@ -294,6 +295,108 @@ void main() {
           workbook.tables.keys,
           containsAll(['BI Summary', 'Weekly Grids', 'Barangay Breakdown']),
         );
+
+        // GC-ready PDF Export check
+        final pdfBytes = await TransactionsAnalyticsPdfService.buildPdfBytes(
+          snapshot: snap,
+          weekLabel: 'Week 1 (Nov 29 - Dec 5)',
+          companyTag: 'KENEA',
+          generatedAt: DateTime(2026, 12, 5, 11, 30),
+        );
+        expect(pdfBytes.length, greaterThan(1000));
+        expect(String.fromCharCodes(pdfBytes.take(5)), '%PDF-');
+      },
+    );
+
+    test(
+      'caps working-day denominator at 6 even when Sunday overtime is recorded',
+      () {
+        final s1 = AppUser(
+          uid: 's1',
+          email: 'kne0025@kenea.com',
+          name: 'Mark Alvin Razon',
+          role: UserRole.salesman,
+          salesmanClassification: SalesmanClassification.vanExTruck,
+          companyId: 'COMP1',
+          supervisorId: 'sup1',
+          active: true,
+          logoutRequestPending: false,
+          logoutRequestApproved: false,
+        );
+
+        final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
+          DateTime(2026, 12, 1),
+          1,
+        );
+        // Create 7 consecutive daily routes (Sun Nov 29 .. Sat Dec 5)
+        final routes = <SalesRoute>[];
+        for (var i = 0; i < 7; i++) {
+          final d = weekDays[i];
+          final dateKey =
+              '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+          routes.add(
+            SalesRoute(
+              routeId: 'r_$i',
+              salesmanId: 's1',
+              supervisorId: 'sup1',
+              date: dateKey,
+              hasFirstCall: true,
+              hasLastCall: true,
+              first: RoutePoint(
+                lat: 15.49,
+                lon: 120.97,
+                imageUrl: '',
+                timestamp: DateTime(d.year, d.month, d.day, 8, 0),
+              ),
+              last: RoutePoint(
+                lat: 15.49,
+                lon: 120.97,
+                imageUrl: '',
+                timestamp: DateTime(d.year, d.month, d.day, 17, 0),
+              ),
+              transactions: [
+                RouteTransaction(
+                  transactionId: '${dateKey}_INV$i',
+                  routeDate: dateKey,
+                  salesRepName: 'Mark Alvin Razon',
+                  salesRepCode: 'kne0025',
+                  customerName: 'STORE $i',
+                  customerCode: 'C$i',
+                  address: 'BRGY. KALIKID SUR CABANATUAN CITY',
+                  invoiceCode: 'INV$i',
+                  invoiceDate: dateKey,
+                  totalAmount: 600.0,
+                  csQty: 1,
+                  scQty: 0,
+                  pcQty: 0,
+                  pageCount: 1,
+                  lat: 15.49,
+                  lon: 120.97,
+                  items: const [],
+                  capturedAt: DateTime(d.year, d.month, d.day, 10, 0),
+                ),
+              ],
+            ),
+          );
+        }
+
+        final snap = TransactionsAnalyticsService.compute(
+          salesmen: [s1],
+          weekDays: weekDays,
+          routes: routes,
+          targets: const [],
+          scopeTitle: 'Mark Alvin Razon',
+          scopeSubtitle: 'kne0025@kenea.com',
+          referenceToday: DateTime(2026, 12, 5),
+        );
+
+        expect(snap.activeSellingDays, 7);
+        expect(snap.effectiveWorkingDays, 6);
+        expect(snap.totalWeeklySales, closeTo(4200.0, 0.01));
+        // 4200 / 6 = 700 (not 4200 / 7 = 600)
+        expect(snap.averageDailySales, closeTo(700.0, 0.01));
+        expect(snap.totalWeeklyCustomers, 7);
+        expect(snap.averageDailyCustomers, closeTo(7 / 6, 0.01));
       },
     );
   });

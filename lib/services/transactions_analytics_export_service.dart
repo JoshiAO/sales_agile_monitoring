@@ -72,7 +72,9 @@ class TransactionsAnalyticsExportService {
     summary.appendRow([
       TextCellValue('Average Daily Sales'),
       DoubleCellValue(snapshot.averageDailySales),
-      TextCellValue('Across ${snapshot.activeSellingDays} active selling day(s)'),
+      TextCellValue(
+        'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
+      ),
     ]);
     summary.appendRow([
       TextCellValue('Total Weekly Customers'),
@@ -82,7 +84,9 @@ class TransactionsAnalyticsExportService {
     summary.appendRow([
       TextCellValue('Average Daily Customers'),
       DoubleCellValue(snapshot.averageDailyCustomers),
-      TextCellValue('Across ${snapshot.activeSellingDays} active selling day(s)'),
+      TextCellValue(
+        'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
+      ),
     ]);
     summary.appendRow([
       TextCellValue('Total SI Booklet Used'),
@@ -156,14 +160,16 @@ class TransactionsAnalyticsExportService {
     grids.appendRow([
       TextCellValue('Salesman'),
       for (final h in dayHeaders) TextCellValue(h),
-      TextCellValue('Completed Days'),
+      TextCellValue('Completed (/${TransactionsAnalyticsService.maxWorkingDaysPerWeek})'),
     ]);
     for (final row in snapshot.salesmanRows) {
       grids.appendRow([
         TextCellValue(row.salesmanLabel),
         for (final cell in row.days)
           TextCellValue(_formatCallCell(cell)),
-        IntCellValue(row.completedCallDays),
+        TextCellValue(
+          '${row.completedCallDays} / ${TransactionsAnalyticsService.maxWorkingDaysPerWeek}',
+        ),
       ]);
     }
 

@@ -1,5 +1,8 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
@@ -10,9 +13,12 @@ import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_export_service.dart';
+import 'package:compact_sales_monitoring/services/transactions_analytics_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
+import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
 enum _MapHighlightMode { sales, prodCalls }
+enum _ExportFormat { png, pdf, excel }
 
 class _WeekCacheEntry {
   final Set<String> loadedSalesmanIds = <String>{};
@@ -54,11 +60,14 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   static final DateFormat _dayHeaderFmt = DateFormat('EEE');
   static final DateFormat _dayNumFmt = DateFormat('MMM d');
   static final DateFormat _timeFmt = DateFormat('h:mm a');
+  static final DateFormat _generatedFmt = DateFormat('MMM d, yyyy h:mm a');
   static final NumberFormat _moneyFmt = NumberFormat('#,##0.00');
   static final NumberFormat _compactMoneyFmt = NumberFormat('#,##0');
 
   final FirestoreService _firestore = FirestoreService();
   final MapController _mapController = MapController();
+  final GlobalKey _dashboardCaptureKey = GlobalKey();
+  final GlobalKey _mapCaptureKey = GlobalKey();
 
   // In-memory per-week cache to avoid redundant Firestore reads on salesman/team switching
   final Map<String, _WeekCacheEntry> _weekCache = {};
@@ -79,6 +88,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   AnalyticsTransactionPin? _selectedPin;
 
   bool _isLoading = false;
+  bool _isExporting = false;
+  bool _isCapturingPng = false;
   String? _error;
   TransactionsAnalyticsSnapshot? _snapshot;
 
@@ -350,6 +361,164 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       }
     } catch (_) {
       // Map not mounted yet on initial frame
+    }
+  }
+
+  String _sanitizeSegment(String input) {
+    final cleaned = input
+        .trim()
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_|_$'), '');
+    return cleaned.isEmpty ? 'analytics' : cleaned;
+  }
+
+  Future<Uint8List?> _captureBoundaryPng(
+    GlobalKey key, {
+    double preferredPixelRatio = 2.0,
+    double maxCanvasDim = 10000.0,
+  }) async {
+    final boundary =
+        key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+    if (boundary == null) return null;
+
+    final size = boundary.size;
+    var ratio = preferredPixelRatio;
+    final maxSide = math.max(size.width, size.height);
+    if (maxSide > 0 && maxSide * ratio > maxCanvasDim) {
+      ratio = (maxCanvasDim / maxSide).clamp(0.75, preferredPixelRatio);
+    }
+
+    final ui.Image image = await boundary.toImage(pixelRatio: ratio);
+    try {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      return byteData?.buffer.asUint8List();
+    } finally {
+      image.dispose();
+    }
+  }
+
+  Future<void> _handleExportSelection(_ExportFormat format) async {
+    switch (format) {
+      case _ExportFormat.png:
+        await _handleExportPng();
+        break;
+      case _ExportFormat.pdf:
+        await _handleExportPdf();
+        break;
+      case _ExportFormat.excel:
+        _handleExportExcel();
+        break;
+    }
+  }
+
+  Future<void> _handleExportPng() async {
+    final snap = _snapshot;
+    if (snap == null || _isExporting) return;
+
+    setState(() {
+      _isExporting = true;
+      _isCapturingPng = true;
+      _selectedHotspot = null;
+      _selectedPin = null;
+    });
+
+    try {
+      // Wait for branded header & footer banner to paint cleanly before capture
+      await WidgetsBinding.instance.endOfFrame;
+      await WidgetsBinding.instance.endOfFrame;
+
+      final pngBytes = await _captureBoundaryPng(
+        _dashboardCaptureKey,
+        preferredPixelRatio: 2.0,
+      );
+      if (pngBytes == null || pngBytes.isEmpty) {
+        throw StateError('Unable to capture analytics dashboard image.');
+      }
+
+      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+        _selectedMonth,
+        _selectedWeek,
+      );
+      final fileName =
+          '${_sanitizeSegment(snap.scopeTitle)}_${_sanitizeSegment(weekLabel)}_analytics.png';
+      if (kIsWeb) {
+        downloadFile(fileName, pngBytes);
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported PNG image: $fileName')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to export PNG image: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isCapturingPng = false;
+          _isExporting = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _handleExportPdf() async {
+    final snap = _snapshot;
+    if (snap == null || _isExporting) return;
+
+    setState(() {
+      _isExporting = true;
+      _selectedHotspot = null;
+      _selectedPin = null;
+    });
+
+    try {
+      await WidgetsBinding.instance.endOfFrame;
+
+      Uint8List? mapPngBytes;
+      try {
+        mapPngBytes = await _captureBoundaryPng(
+          _mapCaptureKey,
+          preferredPixelRatio: 2.0,
+        );
+      } catch (_) {
+        // Fallback gracefully to Top Barangays summary in PDF if map capture fails
+        mapPngBytes = null;
+      }
+
+      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+        _selectedMonth,
+        _selectedWeek,
+      );
+      final fileName =
+          await TransactionsAnalyticsPdfService.downloadAnalyticsPdf(
+        snapshot: snap,
+        weekLabel: weekLabel,
+        companyTag: _effectiveCompanyId.isNotEmpty ? _effectiveCompanyId : null,
+        mapImageBytes: mapPngBytes,
+        mapBySales: _mapMode == _MapHighlightMode.sales,
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported PDF report: $fileName')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to export PDF report: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isExporting = false);
+      }
     }
   }
 
@@ -673,12 +842,136 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                       },
                     ),
                   ),
-                  FilledButton.tonalIcon(
-                    onPressed: (snap == null || _isLoading)
-                        ? null
-                        : _handleExportExcel,
-                    icon: const Icon(Icons.download_rounded, size: 18),
-                    label: const Text('Export Excel'),
+                  PopupMenuButton<_ExportFormat>(
+                    enabled: snap != null && !_isLoading && !_isExporting,
+                    tooltip: 'Export Analytics (PNG, PDF, Excel)',
+                    onSelected: _handleExportSelection,
+                    itemBuilder: (context) => [
+                      PopupMenuItem<_ExportFormat>(
+                        value: _ExportFormat.png,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.image_outlined,
+                              size: 18,
+                              color: Colors.teal.shade700,
+                            ),
+                            const SizedBox(width: 10),
+                            const Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Export Image (PNG)',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  'GC-ready visual snapshot',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem<_ExportFormat>(
+                        value: _ExportFormat.pdf,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.picture_as_pdf_outlined,
+                              size: 18,
+                              color: Colors.red.shade700,
+                            ),
+                            const SizedBox(width: 10),
+                            const Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Export PDF',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  'Landscape A4 printable report',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem<_ExportFormat>(
+                        value: _ExportFormat.excel,
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.table_view_outlined,
+                              size: 18,
+                              color: Colors.green.shade700,
+                            ),
+                            const SizedBox(width: 10),
+                            const Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Export Excel (.xlsx)',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  '3-sheet BI workbook',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.black54,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    child: IgnorePointer(
+                      child: FilledButton.tonalIcon(
+                        onPressed: (snap == null || _isLoading || _isExporting)
+                            ? null
+                            : () {},
+                        icon: _isExporting
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.download_rounded, size: 18),
+                        label: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_isExporting ? 'Exporting...' : 'Export'),
+                            if (!_isExporting) ...[
+                              const SizedBox(width: 2),
+                              const Icon(Icons.arrow_drop_down, size: 18),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -712,22 +1005,194 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                       ? const Center(child: Text('No analytics data available.'))
                       : SingleChildScrollView(
                           padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              _buildTopThreeColumnBand(snap),
-                              const SizedBox(height: 18),
-                              _buildFirstLastCallGrid(snap),
-                              const SizedBox(height: 16),
-                              _buildSttWeeklyGrid(snap),
-                              const SizedBox(height: 16),
-                              _buildProdCallsWeeklyGrid(snap),
-                              const SizedBox(height: 12),
-                            ],
+                          child: RepaintBoundary(
+                            key: _dashboardCaptureKey,
+                            child: Container(
+                              color: _isCapturingPng
+                                  ? const Color(0xFFF8FAFC)
+                                  : Colors.transparent,
+                              padding: _isCapturingPng
+                                  ? const EdgeInsets.all(16)
+                                  : EdgeInsets.zero,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (_isCapturingPng) ...[
+                                    _buildExportBrandedHeader(snap),
+                                    const SizedBox(height: 14),
+                                  ],
+                                  _buildTopThreeColumnBand(snap),
+                                  const SizedBox(height: 18),
+                                  _buildFirstLastCallGrid(snap),
+                                  const SizedBox(height: 16),
+                                  _buildSttWeeklyGrid(snap),
+                                  const SizedBox(height: 16),
+                                  _buildProdCallsWeeklyGrid(snap),
+                                  if (_isCapturingPng) ...[
+                                    const SizedBox(height: 14),
+                                    _buildExportBrandedFooter(),
+                                  ] else
+                                    const SizedBox(height: 12),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
         ),
       ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // GC-Ready Branded Header & Footer (shown only during PNG image capture)
+  // ---------------------------------------------------------------------------
+  Widget _buildExportBrandedHeader(TransactionsAnalyticsSnapshot snap) {
+    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+      _selectedMonth,
+      _selectedWeek,
+    );
+    final companyTag = _effectiveCompanyId;
+    final scopeMeta = snap.salesmenCount > 1
+        ? '${snap.salesmenCount} salesmen covered'
+        : 'Individual Salesman Performance Report';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Colors.teal.shade800, Colors.teal.shade600],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'SALES AGILE MONITORING',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                        color: Color(0xFFCCFBF1),
+                      ),
+                    ),
+                    if (companyTag.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          companyTag,
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  snap.scopeTitle,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                    height: 1.15,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Weekly Transactions BI Analytics  •  $scopeMeta',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Color(0xFFE6FFFA),
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  'REPORTING PERIOD',
+                  style: TextStyle(
+                    fontSize: 9,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.6,
+                    color: Colors.grey.shade600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  weekLabel,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.teal.shade900,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildExportBrandedFooter() {
+    final generated = _generatedFmt.format(DateTime.now());
+    return Container(
+      padding: const EdgeInsets.only(top: 10),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: Colors.grey.shade300)),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(
+            'Sales Agile Monitoring  •  Generated $generated',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: Colors.grey.shade600,
+            ),
+          ),
+          Text(
+            'Working days capped at ${TransactionsAnalyticsService.maxWorkingDaysPerWeek} / week',
+            style: TextStyle(
+              fontSize: 10.5,
+              color: Colors.grey.shade500,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -770,8 +1235,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   }
 
   Widget _buildLeftKpiGrid(TransactionsAnalyticsSnapshot snap) {
-    final activeDaysNote = snap.activeSellingDays > 0
-        ? '${snap.activeSellingDays} active day(s)'
+    const maxDays = TransactionsAnalyticsService.maxWorkingDaysPerWeek;
+    final activeDaysNote = snap.effectiveWorkingDays > 0
+        ? '${snap.effectiveWorkingDays} working day(s) (max $maxDays)'
         : 'No selling days';
     final siPageSub = snap.voidedSiPages > 0
         ? '${snap.assignedSiPages} used + ${snap.voidedSiPages} voided'
@@ -1047,7 +1513,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          FlutterMap(
+          RepaintBoundary(
+            key: _mapCaptureKey,
+            child: FlutterMap(
             mapController: _mapController,
             options: MapOptions(
               initialCenter: initialCenter,
@@ -1189,6 +1657,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                   ],
                 ),
             ],
+          ),
           ),
 
           // Top Floating Overlay Bar
@@ -1549,12 +2018,19 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             summaryCell: Container(
               alignment: Alignment.center,
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              color: row.completedCallDays >=
+                      TransactionsAnalyticsService.maxWorkingDaysPerWeek
+                  ? const Color(0xFFE6F4EA)
+                  : null,
               child: Text(
-                '${row.completedCallDays} / 7',
+                '${row.completedCallDays} / ${TransactionsAnalyticsService.maxWorkingDaysPerWeek}',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
-                  color: Colors.teal.shade800,
+                  color: row.completedCallDays >=
+                          TransactionsAnalyticsService.maxWorkingDaysPerWeek
+                      ? const Color(0xFF137333)
+                      : Colors.teal.shade800,
                 ),
               ),
             ),
