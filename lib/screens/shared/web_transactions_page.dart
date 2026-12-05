@@ -1409,40 +1409,8 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Row(
-          children: [
-            Text(_isAnalyticsMode ? 'Transactions Analytics' : 'Transactions'),
-            const SizedBox(width: 16),
-            SegmentedButton<bool>(
-              showSelectedIcon: false,
-              style: ButtonStyle(
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: WidgetStateProperty.all(
-                  const EdgeInsets.symmetric(horizontal: 10),
-                ),
-              ),
-              segments: const [
-                ButtonSegment<bool>(
-                  value: false,
-                  icon: Icon(Icons.receipt_long_outlined, size: 16),
-                  label: Text('Transactions', style: TextStyle(fontSize: 12.5)),
-                ),
-                ButtonSegment<bool>(
-                  value: true,
-                  icon: Icon(Icons.analytics_outlined, size: 16),
-                  label: Text('Analytics', style: TextStyle(fontSize: 12.5)),
-                ),
-              ],
-              selected: {_isAnalyticsMode},
-              onSelectionChanged: (sel) {
-                final next = sel.first;
-                if (next != _isAnalyticsMode) {
-                  setState(() => _isAnalyticsMode = next);
-                }
-              },
-            ),
-          ],
+        title: Text(
+          _isAnalyticsMode ? 'Transactions Analytics' : 'Transactions',
         ),
         actions: [
           if (!_isAnalyticsMode) ...[
@@ -1456,6 +1424,27 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
             ),
             const SizedBox(width: 8),
           ],
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Tooltip(
+              message: _isAnalyticsMode
+                  ? 'Switch to Transactions'
+                  : 'Switch to Analytics',
+              child: FilledButton.tonalIcon(
+                onPressed: () {
+                  setState(() => _isAnalyticsMode = !_isAnalyticsMode);
+                },
+                icon: Icon(
+                  _isAnalyticsMode
+                      ? Icons.receipt_long_outlined
+                      : Icons.analytics_outlined,
+                  size: 18,
+                ),
+                label: Text(_isAnalyticsMode ? 'Transactions' : 'Analytics'),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
           IconButton(
             tooltip: _isAnalyticsMode
                 ? 'Refresh Analytics'
