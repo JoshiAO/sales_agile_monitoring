@@ -256,11 +256,17 @@ class AuthProvider extends ChangeNotifier {
 
   Future<void> checkCurrentUser() async {
     try {
-      final user = await _authService.getCurrentUser();
-      _currentUser = user;
-      await _pushNotificationService.bindUser(_currentUser);
-    } catch (e) {
-      _currentUser = null;
+      final user = await _authService.getCurrentUser().timeout(
+        const Duration(seconds: 8),
+      );
+      if (user != null) {
+        _currentUser = user;
+        await _cacheUser(user);
+        await _pushNotificationService.bindUser(_currentUser);
+      }
+    } catch (_) {
+      // Preserve cached _currentUser when offline or unreachable so pull-to-refresh
+      // never logs a salesman out during an active offline shift.
     }
     notifyListeners();
   }

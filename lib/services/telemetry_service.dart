@@ -9,6 +9,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 class TelemetryService {
+  static const int maxDataUsageEntries = 15;
   static final DeviceInfoPlugin _deviceInfo = DeviceInfoPlugin();
   static final Battery _battery = Battery();
 
@@ -157,10 +158,13 @@ class TelemetryService {
           };
         }
 
-        // Sort highest usage to lowest
+        // Sort highest usage to lowest and cap to top apps so route documents
+        // stay well below Firestore's 1 MiB document size limit.
         result.sort((a, b) => (b['usageMB'] as double).compareTo(a['usageMB'] as double));
-        
-        return result;
+
+        return result.length > maxDataUsageEntries
+            ? result.sublist(0, maxDataUsageEntries)
+            : result;
       }
 
       return {

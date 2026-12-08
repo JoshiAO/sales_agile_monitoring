@@ -2,9 +2,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:compact_sales_monitoring/services/firebase_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/activation_provider.dart';
 import 'package:compact_sales_monitoring/providers/company_branding_provider.dart';
@@ -92,9 +94,15 @@ Future<void> _runPostUpdateCleanup() async {
     '[Migration] Version changed: $storedVersion → $currentVersion. Running post-update cleanup...',
   );
 
-  // Stop any leftover background service from the previous version.
+  // Only stop leftover background service if today does NOT have an active
+  // offline/online call session so an OTA upgrade mid-shift never breaks tracking.
   try {
-    await BackgroundLocationService.stopTracking();
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final hasActiveToday =
+        await OfflineRescueStorageService().hasActiveCallForDate(today);
+    if (!hasActiveToday) {
+      await BackgroundLocationService.stopTracking();
+    }
   } catch (_) {}
 
   // Clean all transient data. Auth and activation keys are preserved.

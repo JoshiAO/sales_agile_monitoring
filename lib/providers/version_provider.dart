@@ -1,17 +1,22 @@
 import 'package:flutter/foundation.dart';
+import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
 
 class VersionProvider with ChangeNotifier {
-  final FirestoreService _firestoreService = FirestoreService();
+  FirestoreService? _firestoreService;
+  FirestoreService get _fs => _firestoreService ??= FirestoreService();
   bool _isChecking = true;
   bool _isOutdated = false;
   String? _downloadUrl;
   String? _currentVersion;
   String? _latestVersion;
 
-  // Session-aware update deferral.
+  // Session-aware & offline-rescue-aware update deferral.
   bool _sessionActive = false;
+  bool _hasPendingOfflineData = false;
   bool _updateDeferred = false;
   String? _deferredDownloadUrl;
   String? _deferredLatestVersion;
@@ -23,33 +28,71 @@ class VersionProvider with ChangeNotifier {
   String? get latestVersion => _latestVersion;
 
   /// True when a version update was found but deferred because an active
-  /// call session is in progress. The salesman should be notified via a
-  /// non-blocking toast.
+  /// call session or pending offline data rescue is in progress.
   bool get updateDeferred => _updateDeferred;
 
-  /// Called by [SalesmanHomeScreen] when a call session starts (First Call
-  /// completed) or ends (Last Call completed or retake).
-  ///
-  /// When the session ends and an update was deferred, this method applies
-  /// the deferred update immediately so [AppRouter] shows [ForceUpdateScreen].
-  void setSessionActive(bool active) {
-    _sessionActive = active;
-    debugPrint('[VersionProvider] Session active: $active, updateDeferred: $_updateDeferred');
+  bool get _shouldDeferUpdate => _sessionActive || _hasPendingOfflineData;
 
-    if (!active && _updateDeferred) {
-      // Session just ended — apply the previously deferred update.
+  void _applyDeferredUpdateIfSafe() {
+    if (!_shouldDeferUpdate && _updateDeferred) {
       _isOutdated = true;
       _downloadUrl = _deferredDownloadUrl;
       _latestVersion = _deferredLatestVersion;
       _updateDeferred = false;
       _deferredDownloadUrl = null;
       _deferredLatestVersion = null;
-      debugPrint('[VersionProvider] Deferred update now active. Latest: $_latestVersion');
+      debugPrint(
+        '[VersionProvider] Deferred update now active. Latest: $_latestVersion',
+      );
       notifyListeners();
     }
   }
 
-  Future<void> checkVersion() async {
+  /// Called by [SalesmanHomeScreen] when a call session starts (First Call
+  /// completed) or ends (Last Call completed or retake).
+  void setSessionActive(bool active) {
+    _sessionActive = active;
+    debugPrint(
+      '[VersionProvider] Session active: $active, pendingOffline: $_hasPendingOfflineData, updateDeferred: $_updateDeferred',
+    );
+    _applyDeferredUpdateIfSafe();
+  }
+
+  /// Called when offline pending counts change so a forced OTA update never
+  /// traps unsynced calls, checkpoints, or transactions before rescue finishes.
+  void setHasPendingOfflineData(bool hasPending) {
+    if (_hasPendingOfflineData == hasPending) return;
+    _hasPendingOfflineData = hasPending;
+    debugPrint(
+      '[VersionProvider] Pending offline data: $hasPending, sessionActive: $_sessionActive, updateDeferred: $_updateDeferred',
+    );
+    _applyDeferredUpdateIfSafe();
+  }
+
+  Future<bool> _detectLocalSessionOrPendingOffline({
+    OfflineRescueStorageService? rescueStorage,
+  }) async {
+    try {
+      final storage = rescueStorage ?? OfflineRescueStorageService();
+      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final activeCall = await storage.hasActiveCallForDate(today);
+      if (activeCall) {
+        _sessionActive = true;
+      }
+      final summary = await storage.getPendingSummary();
+      _hasPendingOfflineData = summary.hasAnythingPending;
+      return _shouldDeferUpdate;
+    } catch (_) {
+      return _shouldDeferUpdate;
+    }
+  }
+
+  Future<void> checkVersion({
+    OfflineRescueStorageService? rescueStorage,
+    Future<Map<String, dynamic>?> Function()? configFetcher,
+    Future<bool> Function()? connectivityChecker,
+    String? currentVersionOverride,
+  }) async {
     if (kIsWeb) {
       _isChecking = false;
       notifyListeners();
@@ -57,30 +100,46 @@ class VersionProvider with ChangeNotifier {
     }
 
     try {
-      final packageInfo = await PackageInfo.fromPlatform();
-      _currentVersion = packageInfo.version;
+      // Detect any active offline shift or queued rescue items BEFORE deciding
+      // whether to trigger ForceUpdateScreen on cold boot.
+      await _detectLocalSessionOrPendingOffline(rescueStorage: rescueStorage);
 
-      final config = await _firestoreService.getAppConfig().timeout(
-        const Duration(seconds: 5),
-      );
+      final isOnline = connectivityChecker != null
+          ? await connectivityChecker()
+          : await ConnectivityCheckService.hasInternetConnection();
+      if (!isOnline) {
+        return;
+      }
+
+      if (currentVersionOverride != null) {
+        _currentVersion = currentVersionOverride;
+      } else {
+        final packageInfo = await PackageInfo.fromPlatform();
+        _currentVersion = packageInfo.version;
+      }
+
+      final config = configFetcher != null
+          ? await configFetcher()
+          : await _fs.getAppConfig().timeout(
+              const Duration(seconds: 5),
+            );
       if (config != null) {
         final fetchedLatest = config['latest_version'] as String?;
         final url = config['download_url'] as String?;
 
         if (fetchedLatest != null &&
             _isVersionOutdated(_currentVersion!, fetchedLatest)) {
-          if (_sessionActive) {
-            // A call session is active — defer the update so we don't
-            // interrupt the salesman mid-session.
+          if (_shouldDeferUpdate) {
+            // An active call session or unsynced offline data exists — defer
+            // the update so the salesman can finish their route & rescue data.
             _updateDeferred = true;
             _deferredDownloadUrl = url;
             _deferredLatestVersion = fetchedLatest;
-            _isOutdated = false; // Keep the app usable during the session.
+            _isOutdated = false;
             debugPrint(
-              '[VersionProvider] Update available ($fetchedLatest) but session is active. Deferring.',
+              '[VersionProvider] Update available ($fetchedLatest) but active/pending offline state detected. Deferring.',
             );
           } else {
-            // No active session — apply immediately.
             _isOutdated = true;
             _downloadUrl = url;
             _latestVersion = fetchedLatest;

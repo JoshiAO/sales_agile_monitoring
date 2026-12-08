@@ -1,5 +1,7 @@
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 
 class ActivationService {
   static final ActivationService _instance = ActivationService._internal();
@@ -79,6 +81,23 @@ class ActivationService {
     }
   }
 
+  /// Cloud Functions error codes that represent an explicit server rejection of
+  /// the lease key (as opposed to transient network/gateway/timeout failures).
+  static const Set<String> _definitiveRejectionCodes = <String>{
+    'invalid-argument',
+    'permission-denied',
+    'unauthenticated',
+    'not-found',
+    'failed-precondition',
+  };
+
+  /// Returns `true` if [code] is an explicit server rejection that should clear
+  /// local activation, or `false` if it is a transient network/outage error.
+  @visibleForTesting
+  static bool isDefinitiveLeaseRejectionCode(String code) {
+    return _definitiveRejectionCodes.contains(code.trim().toLowerCase());
+  }
+
   Future<bool> refreshLease() async {
     final prefs = await SharedPreferences.getInstance();
     final leaseKey = prefs.getString(_activationLeaseKey);
@@ -86,6 +105,22 @@ class ActivationService {
     if (leaseKey == null || leaseKey.isEmpty) {
       await clearActivation();
       return false;
+    }
+
+    final elapsedDays = await daysSinceLastSuccessfulLeaseCheck();
+    if (elapsedDays >= manualReactivationThresholdDays) {
+      await clearActivation();
+      return false;
+    }
+
+    // Fast-path: if offline (zero-balance SIM / captive portal / no radio) and
+    // still inside the 20-day offline grace window, preserve local activation
+    // without calling Cloud Functions or risking spurious deactivation.
+    if (!kIsWeb) {
+      final isOnline = await ConnectivityCheckService.hasInternetConnection();
+      if (!isOnline) {
+        return prefs.getBool(_activationKey) ?? false;
+      }
     }
 
     try {
@@ -109,22 +144,21 @@ class ActivationService {
       await prefs.setBool(_activationKey, true);
       return true;
     } on FirebaseFunctionsException catch (e) {
-      // Before 20 days, keep local activation on transient outages.
-      if (e.code == 'unavailable') {
-        final elapsedDays = await daysSinceLastSuccessfulLeaseCheck();
-        if (elapsedDays < manualReactivationThresholdDays) {
+      // Only deactivate on explicit server rejection; preserve activation on
+      // transient outages (unavailable, deadline-exceeded, internal, unknown,
+      // aborted, etc.) while within the 20-day offline grace window.
+      if (!isDefinitiveLeaseRejectionCode(e.code)) {
+        final days = await daysSinceLastSuccessfulLeaseCheck();
+        if (days < manualReactivationThresholdDays) {
           return prefs.getBool(_activationKey) ?? false;
         }
-        await clearActivation();
-        return false;
       }
 
-      // Non-transient backend failures should deactivate to avoid stale access.
       await clearActivation();
       return false;
     } catch (_) {
-      final elapsedDays = await daysSinceLastSuccessfulLeaseCheck();
-      if (elapsedDays < manualReactivationThresholdDays) {
+      final days = await daysSinceLastSuccessfulLeaseCheck();
+      if (days < manualReactivationThresholdDays) {
         return prefs.getBool(_activationKey) ?? false;
       }
       await clearActivation();

@@ -12,6 +12,7 @@ import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_sync_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/widgets/sales_invoice_viewer.dart';
@@ -164,12 +165,23 @@ class _SalesmanTransactionsScreenState extends State<SalesmanTransactionsScreen>
     if (_isSyncing) return;
     setState(() => _isSyncing = true);
     try {
+      // Run full Offline Rescue first so any pending offline First Call uploads
+      // before transactions, unblocking transaction sync automatically.
+      final rescue = await OfflineRescueSyncService().runRescue(
+        forceReleaseLock: true,
+      );
       final uploaded = await _syncService.flushPendingTransactions();
+      final totalUploaded = rescue.uploadedTransactions + uploaded.length;
       await _loadData();
       if (!mounted) return;
-      final msg = uploaded.isEmpty
-          ? 'No pending transactions uploaded. Make sure First Call is done and internet is active.'
-          : 'Uploaded ${uploaded.length} pending transaction(s) to your route.';
+      final String msg;
+      if (!rescue.online) {
+        msg = 'Still offline — transactions stay safely saved and will upload once online.';
+      } else if (totalUploaded > 0) {
+        msg = 'Uploaded $totalUploaded pending transaction(s) to your route.';
+      } else {
+        msg = 'No pending transactions left to upload.';
+      }
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } finally {
       if (mounted) setState(() => _isSyncing = false);

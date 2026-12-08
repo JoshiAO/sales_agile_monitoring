@@ -4,7 +4,9 @@ import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
 import 'package:compact_sales_monitoring/widgets/salesman_daily_target_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -72,36 +74,59 @@ class _AgileCallFormCardState extends State<AgileCallFormCard> {
     }
 
     try {
-      final results = await Future.wait([
-        _firestoreService
-            .getRoutesBySalesman(currentUser.uid, _date)
-            .timeout(const Duration(seconds: 12)),
-        _firestoreService
-            .getAgileSubmissionForSalesmanByDate(
-              salesmanId: currentUser.uid,
-              date: _date,
-            )
-            .timeout(const Duration(seconds: 12)),
-        _firestoreService
-            .getAgileTargetForSalesmanByDate(
-              salesmanId: currentUser.uid,
-              date: _date,
-            )
-            .timeout(const Duration(seconds: 12))
-            .catchError((_) => null),
-      ]);
-
-      final routes = results[0] as List<SalesRoute>;
-      final submission = results[1] as AgileSubmission?;
-      final target = results[2] as AgileTarget?;
-
+      // Read durable local offline state FIRST so Booking salesmen never get
+      // trapped on an error card when opening the Agile tab offline.
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      final isFirstPending =
+      final rescueStorage = OfflineRescueStorageService();
+      final localSession = await rescueStorage.getSessionForDate(_date);
+      final pendingFirstCall =
+          await rescueStorage.getPendingCall(_date, isFirst: true);
+      final pendingLastCall =
+          await rescueStorage.getPendingCall(_date, isFirst: false);
+      final isFirstPending = pendingFirstCall != null ||
           (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
 
-      final firstCallCompleted = routes.any((route) => route.hasFirstCall == true);
-      final lastCallCompleted = routes.any((route) => route.hasLastCall == true);
+      List<SalesRoute> routes = const [];
+      AgileSubmission? submission;
+      AgileTarget? target = _todayTarget;
+
+      final isOnline = await ConnectivityCheckService.hasInternetConnection();
+      if (isOnline) {
+        final results = await Future.wait([
+          _firestoreService
+              .getRoutesBySalesman(currentUser.uid, _date, serverOnly: true)
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) => const <SalesRoute>[]),
+          _firestoreService
+              .getAgileSubmissionForSalesmanByDate(
+                salesmanId: currentUser.uid,
+                date: _date,
+              )
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) => null),
+          _firestoreService
+              .getAgileTargetForSalesmanByDate(
+                salesmanId: currentUser.uid,
+                date: _date,
+              )
+              .timeout(const Duration(seconds: 10))
+              .catchError((_) => null),
+        ]);
+
+        routes = results[0] as List<SalesRoute>;
+        submission = results[1] as AgileSubmission?;
+        target = (results[2] as AgileTarget?) ?? _todayTarget;
+      }
+
+      final firstCallCompleted =
+          routes.any((route) => route.hasFirstCall == true) ||
+          (localSession?.hasFirstCall ?? false) ||
+          isFirstPending;
+      final lastCallCompleted =
+          routes.any((route) => route.hasLastCall == true) ||
+          (localSession?.hasLastCall ?? false) ||
+          pendingLastCall != null;
 
       if (!mounted) return;
       setState(() {

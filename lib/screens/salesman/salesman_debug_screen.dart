@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/intl.dart';
-import 'dart:convert';
 import 'package:flutter_background_service/flutter_background_service.dart';
-import '../../services/background_location_service.dart';
+import '../../services/export_file_saver/export_file_saver.dart';
+import '../../services/offline_rescue_storage_service.dart';
+import '../../services/offline_rescue_sync_service.dart';
+import '../../widgets/offline_rescue_sheet.dart';
 
 class SalesmanDebugScreen extends StatefulWidget {
   const SalesmanDebugScreen({super.key});
@@ -16,7 +20,10 @@ class SalesmanDebugScreen extends StatefulWidget {
 class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
   Timer? _timer;
   SharedPreferences? _prefs;
-  bool _isRepairing = false;
+  final OfflineRescueStorageService _rescueStorage =
+      OfflineRescueStorageService();
+  bool _isExportingBackup = false;
+  bool _isResettingLock = false;
   
   String _activeTime = '00:00:00';
   int _checkpointCount = 0;
@@ -84,20 +91,14 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
     _lastLat = _prefs!.getDouble('last_checkpoint_lat');
     _lastLon = _prefs!.getDouble('last_checkpoint_lon');
 
-    final rawPending = _prefs!.getStringList('batched_checkpoints_v2') ?? [];
+    final queuedCheckpoints = await _rescueStorage.getPendingCheckpoints();
     final pendingByTimestamp = <int, Map<String, dynamic>>{};
-    for (final raw in rawPending) {
-      try {
-        final map = jsonDecode(raw) as Map<String, dynamic>;
-        final ts = map['timestamp'] as int?;
-        if (ts != null) {
-          pendingByTimestamp[ts] = map;
-        }
-      } catch (_) {}
+    for (final cp in queuedCheckpoints) {
+      pendingByTimestamp[cp.timestampMs] = cp.toJson();
     }
     _pendingTimestamps = pendingByTimestamp.keys.toSet();
 
-    // Merge session_checkpoints_history and batched_checkpoints_v2 deduplicated
+    // Merge session_checkpoints_history and durable offline queue deduplicated
     // by timestamp so no checkpoint is ever missing from the history list.
     final rawBatch = _prefs!.getStringList('session_checkpoints_history') ?? [];
     final mergedCheckpointsByTs = <int, Map<String, dynamic>>{};
@@ -120,23 +121,35 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
             .compareTo((b['timestamp'] as int?) ?? 0),
       );
 
+    final todayDateStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final pendingFirstCall =
+        await _rescueStorage.getPendingCall(todayDateStr, isFirst: true);
+    final pendingLastCall =
+        await _rescueStorage.getPendingCall(todayDateStr, isFirst: false);
+    final todaySession = await _rescueStorage.getSessionForDate(todayDateStr);
+
     final fullTimeline = <Map<String, dynamic>>[];
 
     // 1. First Call (at the start of the timeline)
-    final rawPendingFirstCall = _prefs!.getString('pending_first_call_v2');
     bool addedFirstCall = false;
-    if (rawPendingFirstCall != null && rawPendingFirstCall.isNotEmpty) {
-      try {
-        final map = jsonDecode(rawPendingFirstCall) as Map<String, dynamic>;
-        fullTimeline.add({
-          'isFirstCall': true,
-          'isPending': true,
-          'lat': map['lat'],
-          'lon': map['lon'],
-          'timestamp': map['locationTime'],
-        });
-        addedFirstCall = true;
-      } catch (_) {}
+    if (pendingFirstCall != null) {
+      fullTimeline.add({
+        'isFirstCall': true,
+        'isPending': true,
+        'lat': pendingFirstCall.lat,
+        'lon': pendingFirstCall.lon,
+        'timestamp': pendingFirstCall.locationTimeMs,
+      });
+      addedFirstCall = true;
+    } else if (todaySession != null && todaySession.hasFirstCall) {
+      fullTimeline.add({
+        'isFirstCall': true,
+        'isPending': !todaySession.firstCallSynced,
+        'lat': todaySession.firstLat,
+        'lon': todaySession.firstLon,
+        'timestamp': todaySession.firstCallAt?.millisecondsSinceEpoch,
+      });
+      addedFirstCall = true;
     }
 
     if (!addedFirstCall) {
@@ -160,33 +173,6 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
       }
     }
 
-    if (!addedFirstCall) {
-      final rawCachedFirst = _prefs!.getString('active_first_call_cache_v1');
-      if (rawCachedFirst != null && rawCachedFirst.isNotEmpty) {
-        try {
-          final cacheMap = jsonDecode(rawCachedFirst) as Map<String, dynamic>;
-          final fp = cacheMap['firstPoint'] as Map<String, dynamic>?;
-          if (fp != null) {
-            final tsValue = fp['timestamp'];
-            int? tsMs;
-            if (tsValue is int) {
-              tsMs = tsValue;
-            } else if (tsValue is String) {
-              tsMs = DateTime.tryParse(tsValue)?.millisecondsSinceEpoch;
-            }
-            fullTimeline.add({
-              'isFirstCall': true,
-              'isPending': false,
-              'lat': fp['lat'],
-              'lon': fp['lon'],
-              'timestamp': tsMs,
-            });
-            addedFirstCall = true;
-          }
-        } catch (_) {}
-      }
-    }
-
     // 2. All Intermediate Route Checkpoints (Checkpoint #1 .. #N)
     for (int i = 0; i < sortedMiddleCheckpoints.length; i++) {
       final cp = Map<String, dynamic>.from(sortedMiddleCheckpoints[i]);
@@ -194,19 +180,37 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
       fullTimeline.add(cp);
     }
 
-    // 3. Last Call (at the end of the timeline, if completed)
-    final lastTimeStr = _prefs!.getString('last_point_time');
-    if (lastTimeStr != null) {
-      try {
-        final lastTime = DateTime.parse(lastTimeStr);
-        fullTimeline.add({
-          'isLastCall': true,
-          'isPending': false,
-          'lat': _prefs!.getDouble('last_point_lat'),
-          'lon': _prefs!.getDouble('last_point_lon'),
-          'timestamp': lastTime.millisecondsSinceEpoch,
-        });
-      } catch (_) {}
+    // 3. Last Call (at the end of the timeline, if completed online or offline)
+    if (pendingLastCall != null) {
+      fullTimeline.add({
+        'isLastCall': true,
+        'isPending': true,
+        'lat': pendingLastCall.lat,
+        'lon': pendingLastCall.lon,
+        'timestamp': pendingLastCall.locationTimeMs,
+      });
+    } else if (todaySession != null && todaySession.hasLastCall) {
+      fullTimeline.add({
+        'isLastCall': true,
+        'isPending': !todaySession.lastCallSynced,
+        'lat': todaySession.lastLat,
+        'lon': todaySession.lastLon,
+        'timestamp': todaySession.lastCallAt?.millisecondsSinceEpoch,
+      });
+    } else {
+      final lastTimeStr = _prefs!.getString('last_point_time');
+      if (lastTimeStr != null) {
+        try {
+          final lastTime = DateTime.parse(lastTimeStr);
+          fullTimeline.add({
+            'isLastCall': true,
+            'isPending': false,
+            'lat': _prefs!.getDouble('last_point_lat'),
+            'lon': _prefs!.getDouble('last_point_lon'),
+            'timestamp': lastTime.millisecondsSinceEpoch,
+          });
+        } catch (_) {}
+      }
     }
 
     _pendingCheckpoints = fullTimeline;
@@ -226,6 +230,59 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
   void dispose() {
     _timer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _exportOfflineBackup() async {
+    if (_isExportingBackup) return;
+    setState(() => _isExportingBackup = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final jsonStr = await _rescueStorage.buildOfflineBackupJson();
+      final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final fileName = 'offline_backup_$stamp.json';
+      final savedPath = await saveExportFile(
+        fileName,
+        Uint8List.fromList(utf8.encode(jsonStr)),
+      );
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Offline backup saved to $savedPath'),
+          duration: const Duration(seconds: 5),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text('Export failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _isExportingBackup = false);
+    }
+  }
+
+  Future<void> _resetStuckSyncLock() async {
+    if (_isResettingLock) return;
+    setState(() => _isResettingLock = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await OfflineRescueSyncService.releaseStuckSyncLock();
+      if (!mounted) return;
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Sync lock cleared safely. All pending offline data was preserved.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text('Failed to reset sync lock: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _isResettingLock = false);
+    }
   }
 
   @override
@@ -372,18 +429,8 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
               width: double.infinity,
               height: 52,
               child: OutlinedButton.icon(
-                icon: _isRepairing
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.sync_rounded),
-                label: Text(
-                  _isRepairing
-                      ? 'Syncing & Repairing...'
-                      : 'Repair & Sync App State',
-                ),
+                icon: const Icon(Icons.health_and_safety_outlined),
+                label: const Text('Offline Data Rescue & Upload'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: const Color(0xFF6750A4),
                   side: const BorderSide(color: Color(0xFF6750A4), width: 1.5),
@@ -391,40 +438,49 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
                     borderRadius: BorderRadius.circular(16),
                   ),
                 ),
-                onPressed: _isRepairing
-                    ? null
-                    : () async {
-                        setState(() => _isRepairing = true);
-                        final messenger = ScaffoldMessenger.of(context);
-                        try {
-                          final result =
-                              await BackgroundLocationService.repairAndSyncAppState();
-                          if (!mounted) return;
-                          _refreshData();
-                          final online = result['online'] == true;
-                          final remaining =
-                              result['remainingCheckpoints'] as int? ?? 0;
-                          messenger.showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                online
-                                    ? (remaining == 0
-                                        ? 'Pending data synced & tracking state repaired!'
-                                        : 'Repaired. $remaining checkpoint(s) remain queued.')
-                                    : 'Offline: tracking state repaired; pending data preserved.',
-                              ),
-                            ),
-                          );
-                        } catch (e) {
-                          if (!mounted) return;
-                          messenger.showSnackBar(
-                            SnackBar(content: Text('Repair failed: $e')),
-                          );
-                        } finally {
-                          if (mounted) setState(() => _isRepairing = false);
-                        }
-                      },
+                onPressed: () {
+                  OfflineRescueSheet.show(
+                    context,
+                    onRescueCompleted: _refreshData,
+                  );
+                },
               ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: _isExportingBackup
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.download_outlined, size: 18),
+                    label: Text(
+                      _isExportingBackup ? 'Exporting...' : 'Export Backup',
+                    ),
+                    onPressed: _isExportingBackup ? null : _exportOfflineBackup,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: _isResettingLock
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.lock_open_outlined, size: 18),
+                    label: Text(
+                      _isResettingLock ? 'Resetting...' : 'Reset Sync Lock',
+                    ),
+                    onPressed: _isResettingLock ? null : _resetStuckSyncLock,
+                  ),
+                ),
+              ],
             ),
             if (_pendingCheckpoints.isNotEmpty) ...[
               const SizedBox(height: 32),
@@ -454,7 +510,7 @@ class _SalesmanDebugScreenState extends State<SalesmanDebugScreen> {
                       : Colors.teal.shade50;
                   final statusText = isFirstCall
                       ? (isPending ? 'First Call (Pending)' : 'First Call (Uploaded)')
-                      : 'Last Call (Uploaded)';
+                      : (isPending ? 'Last Call (Pending)' : 'Last Call (Uploaded)');
                   final statusIcon = isFirstCall
                       ? (isPending ? Icons.add_a_photo_outlined : Icons.camera_alt_rounded)
                       : Icons.flag_circle_rounded;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -8,9 +9,9 @@ import 'package:flutter/foundation.dart';
 ///
 /// Strategy (all free — no API keys, zero Firebase quota usage):
 ///   1. Fast-fail: Radio status via [connectivity_plus] (< 1ms)
-///   2. Primary HTTP 204 check: `https://connectivitycheck.gstatic.com/generate_204`
-///   3. Failover HTTP 204 checks: `https://clients3.google.com/generate_204`
-///      and `https://cp.cloudflare.com/generate_204`
+///   2. Parallel HTTP 204 race across 3 failover endpoints with a 3s timeout
+///      (resolves immediately on the first 204 response; worst-case 3s instead
+///      of 12s sequential stall on dead/zero-balance SIMs).
 class ConnectivityCheckService {
   ConnectivityCheckService._();
 
@@ -20,38 +21,99 @@ class ConnectivityCheckService {
     'https://cp.cloudflare.com/generate_204',
   ];
 
-  static const Duration _probeTimeout = Duration(seconds: 4);
+  static const Duration _probeTimeout = Duration(seconds: 3);
+  static const Duration _cacheTtl = Duration(seconds: 2);
+
+  static bool? _lastResult;
+  static DateTime? _lastCheckedAt;
+
+  /// Clears any short-lived cached probe result (useful in tests or explicit retries).
+  static void clearCache() {
+    _lastResult = null;
+    _lastCheckedAt = null;
+  }
 
   /// Returns [true] if the device has a working internet connection capable of
   /// reaching external HTTPS endpoints without captive-portal redirection.
   /// Returns [false] if offline, zero-balance captive portal, or timed out.
-  static Future<bool> hasInternetConnection() async {
+  static Future<bool> hasInternetConnection({
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh &&
+        _lastResult != null &&
+        _lastCheckedAt != null &&
+        DateTime.now().difference(_lastCheckedAt!) < _cacheTtl) {
+      return _lastResult!;
+    }
+
     // Layer 1: Radio status — instant fail if airplane mode / Wi-Fi off / no SIM.
     try {
       final result = await Connectivity().checkConnectivity();
       if (result.contains(ConnectivityResult.none)) {
         debugPrint('[ConnectivityCheck] Layer 1 failed: no radio connection.');
+        _cacheOutcome(false);
         return false;
       }
     } catch (e) {
       debugPrint('[ConnectivityCheck] Layer 1 error (continuing): $e');
     }
 
-    if (kIsWeb) return true;
-
-    // Layer 2: HTTP 204 No Content verification across failover endpoints.
-    // Zero-load SIMs and captive portals either time out on HTTPS or return
-    // 200/302 redirect HTML pages instead of 204.
-    for (final url in _probeUrls) {
-      final passed = await _probeHttp204(url);
-      if (passed) {
-        debugPrint('[ConnectivityCheck] HTTP 204 passed via $url');
-        return true;
-      }
+    if (kIsWeb) {
+      _cacheOutcome(true);
+      return true;
     }
 
-    debugPrint('[ConnectivityCheck] All HTTP 204 probes failed — device is offline.');
-    return false;
+    // Layer 2: Parallel HTTP 204 race across failover endpoints.
+    final passed = await raceProbes(
+      _probeUrls.map((url) => () => _probeHttp204(url)).toList(),
+    );
+
+    if (!passed) {
+      debugPrint(
+        '[ConnectivityCheck] All parallel HTTP 204 probes failed — device is offline.',
+      );
+    }
+    _cacheOutcome(passed);
+    return passed;
+  }
+
+  static void _cacheOutcome(bool value) {
+    _lastResult = value;
+    _lastCheckedAt = DateTime.now();
+  }
+
+  /// Runs [probes] concurrently and completes with `true` as soon as ANY probe
+  /// returns `true`, or `false` once all probes finish without returning `true`.
+  @visibleForTesting
+  static Future<bool> raceProbes(List<Future<bool> Function()> probes) async {
+    if (probes.isEmpty) return false;
+    final completer = Completer<bool>();
+    var remaining = probes.length;
+
+    for (final probe in probes) {
+      unawaited(
+        probe().then(
+          (ok) {
+            if (ok && !completer.isCompleted) {
+              completer.complete(true);
+              return;
+            }
+            remaining--;
+            if (remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            remaining--;
+            if (remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
+      );
+    }
+
+    return completer.future;
   }
 
   static Future<bool> _probeHttp204(String url) async {
@@ -65,7 +127,11 @@ class ConnectivityCheckService {
       final response = await request.close().timeout(_probeTimeout);
       await response.drain<void>().timeout(_probeTimeout);
 
-      return response.statusCode == HttpStatus.noContent;
+      final ok = response.statusCode == HttpStatus.noContent;
+      if (ok) {
+        debugPrint('[ConnectivityCheck] HTTP 204 passed via $url');
+      }
+      return ok;
     } catch (e) {
       debugPrint('[ConnectivityCheck] Probe failed ($url): $e');
       return false;

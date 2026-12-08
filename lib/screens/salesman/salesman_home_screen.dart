@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:compact_sales_monitoring/widgets/device_activation_banner.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -32,9 +33,12 @@ import 'package:compact_sales_monitoring/services/telemetry_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_sync_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/screens/troubleshooting_screen.dart';
+import 'package:compact_sales_monitoring/widgets/offline_rescue_sheet.dart';
 import 'package:compact_sales_monitoring/widgets/salesman_daily_target_card.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
@@ -51,12 +55,16 @@ class SalesmanHomeScreen extends StatefulWidget {
 class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     with WidgetsBindingObserver {
   static const double _maxCheckpointAccuracyMeters = 80.0;
+  static const double _maxOfflineAccuracyMeters = 150.0;
   static const int _maxUploadBytes = 300 * 1024;
 
   final LocationService _locationService = LocationService();
   final StorageService _storageService = StorageService();
   final FirestoreService _firestoreService = FirestoreService();
   final CheckpointQueueService _checkpointQueue = CheckpointQueueService();
+  final OfflineRescueStorageService _rescueStorage =
+      OfflineRescueStorageService();
+  final OfflineRescueSyncService _rescueSync = OfflineRescueSyncService();
 
   RoutePoint? _firstPoint;
   RoutePoint? _lastPoint;
@@ -69,12 +77,17 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   String? _lastLocalImagePath;
   bool _isUploading = false;
   bool _isConnectivityChecking = false;
+  bool _isRescuing = false;
+  OfflineRescueSummary _offlineSummary = const OfflineRescueSummary(days: []);
   String? _loadedForDate;
   AgileTarget? _todayTarget;
   bool _isLoadingTarget = true;
   int? _vanActualProductiveCalls;
   double? _vanActualStt;
   StreamSubscription<geo.Position>? _locationSubscription;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
+  StreamSubscription<OfflineRescueProgress>? _rescueProgressSubscription;
+  Timer? _connectivityDebounceTimer;
   Timer? _midnightRolloverTimer;
   DateTime? _lastCheckpointTime;
   double? _lastCheckpointLat;
@@ -583,13 +596,79 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     }
   }
 
+  Future<void> _refreshOfflineSummary() async {
+    if (kIsWeb) return;
+    try {
+      final summary = await _rescueStorage.getPendingSummary();
+      if (!mounted) return;
+      setState(() => _offlineSummary = summary);
+      context.read<VersionProvider>().setHasPendingOfflineData(
+        summary.hasAnythingPending,
+      );
+    } catch (_) {}
+  }
+
+  void _openOfflineRescueSheet() {
+    OfflineRescueSheet.show(
+      context,
+      onRescueCompleted: () {
+        if (!mounted) return;
+        _refreshOfflineSummary();
+        _loadTodayRoute();
+      },
+    );
+  }
+
+  void _startAutoRescueListeners() {
+    if (kIsWeb) return;
+
+    _rescueProgressSubscription?.cancel();
+    _rescueProgressSubscription = OfflineRescueSyncService.progressStream
+        .listen((progress) {
+      if (!mounted) return;
+      final wasRunning = _isRescuing;
+      setState(() => _isRescuing = progress.isRunning);
+      if (wasRunning && !progress.isRunning) {
+        _refreshOfflineSummary();
+        if (progress.stage == RescueStage.completed) {
+          _loadTodayRoute();
+        }
+      }
+    });
+
+    _connectivitySubscription?.cancel();
+    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
+      results,
+    ) {
+      final hasRadio = results.any((r) => r != ConnectivityResult.none);
+      if (!hasRadio) return;
+      _connectivityDebounceTimer?.cancel();
+      _connectivityDebounceTimer = Timer(const Duration(seconds: 3), () async {
+        if (!mounted) return;
+        final summary = await _rescueStorage.getPendingSummary();
+        if (mounted) {
+          setState(() => _offlineSummary = summary);
+        }
+        if (summary.hasAnythingPending) {
+          await _rescueSync.runRescue();
+          if (mounted) {
+            await _refreshOfflineSummary();
+            await _loadTodayRoute();
+          }
+        }
+      });
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _scheduleMidnightRollover();
+    _startAutoRescueListeners();
     // Guard first — detect and clean stale sessions before loading today's route.
-    _guardAgainstStaleSession().then((_) {
+    _guardAgainstStaleSession().then((_) async {
+      await _rescueStorage.migrateLegacySharedPreferences().catchError((_) {});
       BackgroundLocationService.flushPendingBatchIfDue().catchError((_) {});
       _checkpointQueue
           .flush(_firestoreService.appendRouteCheckpoint)
@@ -613,12 +692,14 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             .catchError((_) => null);
       }
       if (mounted) {
+        await _refreshOfflineSummary();
         _loadTodayRoute();
       }
     }).catchError((Object e) {
       debugPrint('[SalesmanHomeScreen] initState guard error: $e');
       BackgroundLocationService.flushPendingBatchIfDue().catchError((_) {});
       if (mounted) {
+        _refreshOfflineSummary();
         _loadTodayRoute();
       }
     });
@@ -627,15 +708,18 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // Throttled flush on resume: only writes to Firestore if pending_first_call_v2
-      // is waiting, a previous flush failed, prior-day points exist, or >=15m elapsed.
-      BackgroundLocationService.flushPendingBatchIfDue().catchError((_) {});
+      // Throttled rescue on resume: only writes to Firestore if offline calls,
+      // transactions, failed batches, prior-day points, or >=15m elapsed exist.
+      BackgroundLocationService.flushPendingBatchIfDue().then((_) {
+        if (mounted) _refreshOfflineSummary();
+      }).catchError((_) {});
       _checkpointQueue
           .flush(_firestoreService.appendRouteCheckpoint)
           .catchError((_) {});
       TransactionSyncService().flushPendingTransactions().catchError(
         (_) => <String>{},
       );
+      _refreshOfflineSummary();
 
       if (_loadedForDate != null && _loadedForDate != _todayDate) {
         _loadTodayRoute();
@@ -646,11 +730,25 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   }
 
   Future<void> _checkAndRestartBackgroundService() async {
-    if (!kIsWeb && _todayRouteId != null && _firstPoint != null && _lastPoint == null) {
+    if (kIsWeb) return;
+    String? routeId = _todayRouteId;
+    RoutePoint? firstPoint = _firstPoint;
+    bool hasLast = _lastPoint != null;
+
+    if (routeId == null || firstPoint == null) {
+      final session = await _rescueStorage.getSessionForDate(_todayDate);
+      if (session != null && session.isActiveCall) {
+        routeId = session.routeId;
+        firstPoint = session.toFirstRoutePoint();
+        hasLast = false;
+      }
+    }
+
+    if (routeId != null && firstPoint != null && !hasLast) {
       final service = FlutterBackgroundService();
       if (!(await service.isRunning())) {
         debugPrint('[SalesmanHomeScreen] Background service was killed. Restarting...');
-        await BackgroundLocationService.startTracking(_todayRouteId!, _firstPoint!);
+        await BackgroundLocationService.startTracking(routeId, firstPoint);
       }
     }
   }
@@ -659,6 +757,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _midnightRolloverTimer?.cancel();
+    _connectivityDebounceTimer?.cancel();
+    _connectivitySubscription?.cancel();
+    _rescueProgressSubscription?.cancel();
     _locationSubscription?.cancel();
     super.dispose();
   }
@@ -829,7 +930,12 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         jsonEncode({
           'routeId': routeId,
           'date': _todayDate,
-          'firstPoint': firstPoint.toMap(),
+          'firstPoint': {
+            'lat': firstPoint.lat,
+            'lon': firstPoint.lon,
+            'imageUrl': firstPoint.imageUrl,
+            'timestampMs': firstPoint.timestamp.millisecondsSinceEpoch,
+          },
           'localImagePath': localImagePath,
         }),
       );
@@ -908,41 +1014,132 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     final authProvider = context.read<AuthProvider>();
     final user = authProvider.currentUser;
 
+    if (!kIsWeb) {
+      await _rescueStorage.migrateLegacySharedPreferences().catchError((_) {});
+      unawaited(_refreshOfflineSummary());
+    }
+
     if (user != null) {
+      final localSession = kIsWeb
+          ? null
+          : await _rescueStorage.getSessionForDate(_todayDate);
+      final pendingFirst = kIsWeb
+          ? null
+          : await _rescueStorage.getPendingCall(_todayDate, isFirst: true);
+      final pendingLast = kIsWeb
+          ? null
+          : await _rescueStorage.getPendingCall(_todayDate, isFirst: false);
+
+      // Stale-while-revalidate: hydrate UI immediately from durable local
+      // session/pending calls BEFORE waiting on connectivity probes or server
+      // queries so offline / weak-signal launch renders in < 100ms.
+      final immediateFirst =
+          pendingFirst?.toRoutePoint() ?? localSession?.toFirstRoutePoint();
+      final immediateLast =
+          pendingLast?.toRoutePoint() ?? localSession?.toLastRoutePoint();
+      final immediateRouteId =
+          pendingFirst?.routeId ?? pendingLast?.routeId ?? localSession?.routeId;
+      if (immediateFirst != null &&
+          immediateRouteId != null &&
+          immediateRouteId.isNotEmpty &&
+          mounted &&
+          (_firstPoint == null || _loadedForDate != _todayDate)) {
+        final immediateFirstPath = pendingFirst?.stampedLocalImagePath ??
+            pendingFirst?.localImagePath ??
+            localSession?.firstLocalImagePath;
+        final immediateLastPath = pendingLast?.stampedLocalImagePath ??
+            pendingLast?.localImagePath ??
+            localSession?.lastLocalImagePath;
+        setState(() {
+          _todayRouteId = immediateRouteId;
+          _firstPoint = immediateFirst;
+          _lastPoint = immediateLast;
+          _firstLocalImagePath = immediateFirstPath;
+          _lastLocalImagePath = immediateLastPath;
+        });
+        context.read<VersionProvider>().setSessionActive(immediateLast == null);
+      }
+
       List<SalesRoute> routes = [];
       bool onlineQuerySucceeded = false;
-      try {
-        routes = await _firestoreService.getRoutesBySalesman(
-          user.uid,
-          _todayDate,
-        ).timeout(const Duration(seconds: 12));
-        onlineQuerySucceeded = true;
-      } catch (e) {
-        debugPrint('[SalesmanHomeScreen] Unable to load online route (offline): $e');
+
+      // Only query Firestore server when real internet is available (using
+      // Source.server) so an empty Firestore offline cache NEVER masquerades as
+      // "no route today" and wipes an active offline/online session.
+      final hasInternet = kIsWeb
+          ? true
+          : await ConnectivityCheckService.hasInternetConnection();
+      if (hasInternet) {
+        try {
+          routes = await _firestoreService
+              .getRoutesBySalesman(
+                user.uid,
+                _todayDate,
+                serverOnly: !kIsWeb,
+              )
+              .timeout(const Duration(seconds: 12));
+          onlineQuerySucceeded = true;
+        } catch (e) {
+          debugPrint('[SalesmanHomeScreen] Unable to load server route (offline): $e');
+        }
       }
 
       if (routes.isNotEmpty) {
         final route = routes[0];
         final firstLocalPath = route.hasFirstCall
-            ? await _resolveLocalImagePath(route.first.timestamp)
+            ? (await _resolveLocalImagePath(route.first.timestamp) ??
+                localSession?.firstLocalImagePath)
             : null;
+
+        // If Last Call was captured offline and is still waiting to sync, keep
+        // showing it locally instead of reverting to "incomplete".
+        final effectiveLastPoint = route.hasLastCall
+            ? route.last
+            : (pendingLast?.toRoutePoint() ??
+                (localSession?.hasLastCall == true
+                    ? localSession!.toLastRoutePoint()
+                    : null));
         final lastLocalPath = route.hasLastCall
-            ? await _resolveLocalImagePath(route.last.timestamp)
-            : null;
-        if (route.hasFirstCall && !route.hasLastCall) {
+            ? (await _resolveLocalImagePath(route.last.timestamp) ??
+                localSession?.lastLocalImagePath)
+            : (pendingLast?.stampedLocalImagePath ??
+                pendingLast?.localImagePath ??
+                localSession?.lastLocalImagePath);
+
+        if (route.hasFirstCall) {
+          await _rescueStorage.recordSessionFirstCall(
+            date: _todayDate,
+            routeId: route.routeId,
+            salesmanId: user.uid,
+            firstPoint: route.first,
+            localImagePath: firstLocalPath,
+            synced: true,
+          );
+        }
+        if (route.hasLastCall) {
+          await _rescueStorage.recordSessionLastCall(
+            date: _todayDate,
+            routeId: route.routeId,
+            salesmanId: user.uid,
+            lastPoint: route.last,
+            fallbackFirstPoint: route.hasFirstCall ? route.first : null,
+            localImagePath: lastLocalPath,
+            synced: true,
+          );
+          await _clearActiveFirstCallCache();
+        } else if (route.hasFirstCall && effectiveLastPoint == null) {
           await _saveActiveFirstCallCache(
             routeId: route.routeId,
             firstPoint: route.first,
             localImagePath: firstLocalPath,
           );
-        } else if (route.hasLastCall) {
-          await _clearActiveFirstCallCache();
         }
+
         if (!mounted) return;
         setState(() {
           _todayRouteId = route.routeId;
           _firstPoint = route.hasFirstCall ? route.first : null;
-          _lastPoint = route.hasLastCall ? route.last : null;
+          _lastPoint = effectiveLastPoint;
           _firstLocalImagePath = firstLocalPath;
           _lastLocalImagePath = lastLocalPath;
           _firstRetakeRequested = route.firstRetakeRequested;
@@ -953,125 +1150,89 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         _syncCheckpointTracking(remoteCheckpoints: route.checkpoints);
         if (mounted) {
           context.read<VersionProvider>().setSessionActive(
-            route.hasFirstCall && !route.hasLastCall,
+            route.hasFirstCall && effectiveLastPoint == null,
           );
         }
       } else {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.reload();
+        // Restore from durable offline session or pending calls whenever present
+        // (whether offline or awaiting initial server upload).
+        final restoredFirst =
+            pendingFirst?.toRoutePoint() ?? localSession?.toFirstRoutePoint();
+        final restoredLast =
+            pendingLast?.toRoutePoint() ?? localSession?.toLastRoutePoint();
+        final restoredRouteId =
+            pendingFirst?.routeId ?? pendingLast?.routeId ?? localSession?.routeId;
 
-        final rawPending = prefs.getString('pending_first_call_v2');
-        if (rawPending != null && rawPending.isNotEmpty) {
-          try {
-            final pendingMap = jsonDecode(rawPending) as Map<String, dynamic>;
-            final pendingDate = pendingMap['date'] as String?;
-            if (pendingDate != null && pendingDate != _todayDate) {
-              // Prior-day pending first call — attempt to flush it and its
-              // checkpoints to their historical route before cleaning up.
-              debugPrint(
-                '[SalesmanHomeScreen] _loadTodayRoute: prior-day pending_first_call_v2 from $pendingDate. Flushing before cleanup.',
-              );
-              await BackgroundLocationService.flushPendingBatch();
-              await BackgroundLocationService.stopTracking();
-              await BackgroundLocationService.cleanupStaleSession(_todayDate);
-              await _clearActiveFirstCallCache();
-              _resetRouteState();
-              _loadedForDate = _todayDate;
-              return;
-            }
+        final hasLocalTodayRoute = restoredFirst != null &&
+            restoredRouteId != null &&
+            restoredRouteId.isNotEmpty;
 
-            await BackgroundLocationService.purgeStaleLocalCheckpoints(prefs, _todayDate);
+        // If server definitively returned empty AND there is no pending offline
+        // First/Last Call, respect the server (e.g. route deleted by admin).
+        // If offline OR any call is pending upload, preserve local state!
+        final shouldPreserveLocal = hasLocalTodayRoute &&
+            (!onlineQuerySucceeded ||
+                pendingFirst != null ||
+                pendingLast != null);
 
-            final pendingRouteId = pendingMap['routeId'] as String;
-            final pendingLocalPath =
-                pendingMap['stampedLocalImagePath'] as String? ??
-                pendingMap['localImagePath'] as String?;
-            final locationTime = DateTime.fromMillisecondsSinceEpoch(
-              pendingMap['locationTime'] as int,
+        if (shouldPreserveLocal) {
+          final firstLocalPath = pendingFirst?.stampedLocalImagePath ??
+              pendingFirst?.localImagePath ??
+              localSession?.firstLocalImagePath ??
+              await _resolveLocalImagePath(restoredFirst.timestamp);
+          final lastLocalPath = pendingLast?.stampedLocalImagePath ??
+              pendingLast?.localImagePath ??
+              localSession?.lastLocalImagePath ??
+              (restoredLast != null
+                  ? await _resolveLocalImagePath(restoredLast.timestamp)
+                  : null);
+
+          if (!mounted) return;
+          setState(() {
+            _todayRouteId = restoredRouteId;
+            _firstPoint = restoredFirst;
+            _lastPoint = restoredLast;
+            _firstLocalImagePath = firstLocalPath;
+            _lastLocalImagePath = lastLocalPath;
+            _firstRetakeRequested = false;
+            _firstRetakeApproved = false;
+            _lastRetakeRequested = false;
+            _lastRetakeApproved = false;
+            _lastCheckpointTime = restoredLast == null
+                ? restoredFirst.timestamp
+                : null;
+            _lastCheckpointLat = restoredLast == null ? restoredFirst.lat : null;
+            _lastCheckpointLon = restoredLast == null ? restoredFirst.lon : null;
+          });
+          _syncCheckpointTracking();
+          if (mounted) {
+            context.read<VersionProvider>().setSessionActive(
+              restoredLast == null,
             );
-
-            final routePoint = RoutePoint(
-              lat: (pendingMap['lat'] as num).toDouble(),
-              lon: (pendingMap['lon'] as num).toDouble(),
-              imageUrl: (pendingMap['uploadedImageUrl'] as String?) ?? '',
-              timestamp: locationTime,
-            );
-
-            if (!mounted) return;
-            setState(() {
-              _todayRouteId = pendingRouteId;
-              _firstPoint = routePoint;
-              _lastPoint = null;
-              _firstLocalImagePath = pendingLocalPath;
-              _firstRetakeRequested = false;
-              _firstRetakeApproved = false;
-              _lastRetakeRequested = false;
-              _lastRetakeApproved = false;
-              _lastCheckpointTime = routePoint.timestamp;
-              _lastCheckpointLat = routePoint.lat;
-              _lastCheckpointLon = routePoint.lon;
-            });
-            _syncCheckpointTracking();
-            if (mounted) {
-              context.read<VersionProvider>().setSessionActive(true);
-            }
-          } catch (_) {
-            // Corrupted pending data — clean up and reset.
-            debugPrint('[SalesmanHomeScreen] _loadTodayRoute: corrupted pending_first_call_v2. Resetting.');
-            await BackgroundLocationService.cleanupStaleSession(_todayDate);
-            await _clearActiveFirstCallCache();
-            if (!mounted) return;
-            _resetRouteState();
           }
-        } else {
-          // No pending offline first call in SharedPreferences.
-          // If the online query failed (e.g. network timeout mid-day), preserve
-          // any active today session rather than wiping it and stopping tracking.
-          if (!onlineQuerySucceeded) {
-            if (_todayRouteId != null &&
-                _loadedForDate == _todayDate &&
-                _firstPoint != null) {
-              debugPrint(
-                '[SalesmanHomeScreen] _loadTodayRoute: offline query failed mid-day; preserving in-memory session $_todayRouteId.',
-              );
-              _syncCheckpointTracking();
-              return;
-            }
+          _loadedForDate = _todayDate;
+          return;
+        }
 
-            final rawCachedFirst = prefs.getString(_activeFirstCallCacheKey);
-            if (rawCachedFirst != null && rawCachedFirst.isNotEmpty) {
-              try {
-                final cacheMap = jsonDecode(rawCachedFirst) as Map<String, dynamic>;
-                if (cacheMap['date'] == _todayDate) {
-                  final cachedRouteId = cacheMap['routeId'] as String;
-                  final cachedPoint = RoutePoint.fromMap(
-                    Map<String, dynamic>.from(cacheMap['firstPoint'] as Map),
-                  );
-                  final cachedLocalPath = cacheMap['localImagePath'] as String?;
-                  debugPrint(
-                    '[SalesmanHomeScreen] _loadTodayRoute: offline query failed; restored today session $cachedRouteId from local cache.',
-                  );
-                  if (!mounted) return;
-                  setState(() {
-                    _todayRouteId = cachedRouteId;
-                    _firstPoint = cachedPoint;
-                    _lastPoint = null;
-                    _firstLocalImagePath = cachedLocalPath;
-                  });
-                  _syncCheckpointTracking();
-                  if (mounted) {
-                    context.read<VersionProvider>().setSessionActive(true);
-                  }
-                  _loadedForDate = _todayDate;
-                  return;
-                }
-              } catch (e) {
-                debugPrint('[SalesmanHomeScreen] Failed to restore active first call cache: $e');
-              }
-            }
-          }
+        // Offline mid-day fallback: preserve in-memory session if already loaded.
+        if (!onlineQuerySucceeded &&
+            _todayRouteId != null &&
+            _loadedForDate == _todayDate &&
+            _firstPoint != null) {
+          debugPrint(
+            '[SalesmanHomeScreen] _loadTodayRoute: offline; preserving in-memory session $_todayRouteId.',
+          );
+          _syncCheckpointTracking();
+          return;
+        }
 
-          await BackgroundLocationService.purgeStaleLocalCheckpoints(prefs, _todayDate);
+        // Only reset if server confirmed no route today and no offline call exists.
+        if (onlineQuerySucceeded) {
+          final prefs = await SharedPreferences.getInstance();
+          await BackgroundLocationService.purgeStaleLocalCheckpoints(
+            prefs,
+            _todayDate,
+          );
           await _clearActiveFirstCallCache();
           await BackgroundLocationService.stopTracking();
           if (!mounted) return;
@@ -1177,10 +1338,12 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   /// Performs a single real internet connectivity check before proceeding with
   /// camera capture, showing a retry dialog if offline.
   /// Returns `(allowed: true, isOffline: false)` when online,
-  /// `(allowed: true, isOffline: true)` when user chooses "Continue Offline" (First Call only),
+  /// `(allowed: true, isOffline: true)` when user chooses "Continue Offline"
+  /// (supported for both First Call and Last Call non-retake captures),
   /// or `(allowed: false, isOffline: false)` when cancelled.
   Future<({bool allowed, bool isOffline})> _showConnectivityCheckDialog({
     required bool isFirst,
+    bool allowOffline = true,
   }) async {
     int retryCount = 0;
     const maxRetries = 3;
@@ -1216,9 +1379,11 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    isFirst
-                        ? 'A working internet connection is needed to upload your call data. Please check your Wi-Fi or mobile data balance.'
-                        : 'An active internet connection is required to record your Last Call on the server. Please check your signal or mobile data and try again.',
+                    allowOffline
+                        ? (isFirst
+                            ? 'No working internet connection was detected. You can retry, or continue offline to save your First Call locally and auto-upload once signal returns.'
+                            : 'No working internet connection was detected. You can retry, or continue offline to save your Last Call locally and rescue-upload all offline data once signal returns.')
+                        : 'An active internet connection is required to submit an approved call retake. Please check your signal and try again.',
                   ),
                   const SizedBox(height: 12),
                   Text(
@@ -1242,8 +1407,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                       : () => Navigator.pop(dialogContext, false),
                   child: const Text('Cancel'),
                 ),
-                // "Continue Offline" — First Call only, appears after exhausting retries.
-                if (isFirst && exhausted)
+                // "Continue Offline" — available for both First Call and Last Call
+                // (non-retake) after exhausting retries.
+                if (allowOffline && exhausted)
                   TextButton(
                     onPressed: isRetryingInDialog
                         ? null
@@ -1271,8 +1437,8 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                           setDialogState(() {
                             isRetryingInDialog = true;
                           });
-                          final ok =
-                              await ConnectivityCheckService.hasInternetConnection();
+                          final ok = await ConnectivityCheckService
+                              .hasInternetConnection(forceRefresh: true);
                           if (ok) {
                             if (dialogContext.mounted) {
                               Navigator.pop(dialogContext, true);
@@ -1295,26 +1461,26 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     );
 
     // result == true  → connected after retry
-    // result == null  → continue offline (first call only)
+    // result == null  → continue offline
     // result == false → user cancelled
     if (result == true) {
       return (allowed: true, isOffline: false);
     }
-    if (result == null && isFirst) {
+    if (result == null && allowOffline) {
       return (allowed: true, isOffline: true);
     }
     return (allowed: false, isOffline: false);
   }
 
   /// Shows a modal dialog when uploading a Last Call (or First Call Retake) fails,
-  /// allowing the salesman to retry the server upload using the already-captured
-  /// and gallery-saved photo without retaking the selfie.
-  Future<bool> _promptUploadRetryDialog({
+  /// returning `'retry'`, `'offline'`, or `'cancel'`.
+  Future<String> _promptUploadRetryDialog({
     required String title,
     required String message,
+    bool allowSaveOffline = false,
   }) async {
-    if (!mounted) return false;
-    final retry = await showDialog<bool>(
+    if (!mounted) return 'cancel';
+    final choice = await showDialog<String>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) {
@@ -1324,19 +1490,27 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           content: Text(message),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
+              onPressed: () => Navigator.pop(dialogContext, 'cancel'),
               child: const Text('Cancel'),
             ),
+            if (allowSaveOffline)
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.orange.shade800,
+                ),
+                onPressed: () => Navigator.pop(dialogContext, 'offline'),
+                child: const Text('Save Offline'),
+              ),
             FilledButton.icon(
               icon: const Icon(Icons.cloud_upload, size: 18),
               label: const Text('Retry Upload'),
-              onPressed: () => Navigator.pop(dialogContext, true),
+              onPressed: () => Navigator.pop(dialogContext, 'retry'),
             ),
           ],
         );
       },
     );
-    return retry == true;
+    return choice ?? 'cancel';
   }
 
   Future<void> _takePhoto(bool isFirst) async {
@@ -1372,7 +1546,12 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         await _guardAgainstStaleSession();
       }
 
-      final connectivity = await _showConnectivityCheckDialog(isFirst: isFirst);
+      final isRetakeCapture = (isFirst && _firstRetakeApproved && _todayRouteId != null) ||
+          (!isFirst && _lastRetakeApproved && _todayRouteId != null);
+      final connectivity = await _showConnectivityCheckDialog(
+        isFirst: isFirst,
+        allowOffline: !isRetakeCapture,
+      );
       if (!connectivity.allowed) return;
       final bool isOfflineCapture = connectivity.isOffline;
       // ─────────────────────────────────────────────────────────────────────
@@ -1394,7 +1573,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         return;
       }
 
-      if (position.accuracy > _maxCheckpointAccuracyMeters) {
+      final maxAllowedAccuracy = isOfflineCapture
+          ? _maxOfflineAccuracyMeters
+          : _maxCheckpointAccuracyMeters;
+      if (position.accuracy > maxAllowedAccuracy) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1484,34 +1666,144 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         );
       }
 
-      Map<String, dynamic> buildPendingCallData({
+      PendingOfflineCall buildPendingOfflineCall({
         required String routeId,
+        required bool isFirstCall,
         required _StampedImageResult stamped,
         String? uploadedImageUrl,
       }) {
-        return {
-          'routeId': routeId,
-          'salesmanId': user.uid,
-          'supervisorId': user.supervisorId ?? '',
-          'companyId': user.companyId,
-          'date': _todayDate,
-          'localImagePath': stamped.uploadFile.path,
-          'stampedLocalImagePath': stamped.localFile.path,
-          if (uploadedImageUrl != null && uploadedImageUrl.isNotEmpty)
-            'uploadedImageUrl': uploadedImageUrl,
-          'timestamp': timestamp,
-          'locationTime': capturedAt.millisecondsSinceEpoch,
-          'lat': position.latitude,
-          'lon': position.longitude,
-          'productName': telemetry['productName'],
-          'modelName': telemetry['modelName'],
-          'serialNumber': telemetry['serialNumber'],
-          'uuid': telemetry['uuid'],
-          'batteryLevel': telemetry['batteryLevel'],
-          'appVersion': telemetry['appVersion'],
-          'mobileDataUsage': mobileDataEntries?.map((e) => e.toMap()).toList(),
-          'wifiDataUsage': wifiDataEntries?.map((e) => e.toMap()).toList(),
-        };
+        return PendingOfflineCall(
+          routeId: routeId,
+          salesmanId: user.uid,
+          supervisorId: user.supervisorId ?? '',
+          companyId: user.companyId,
+          date: _todayDate,
+          isFirst: isFirstCall,
+          localImagePath: stamped.uploadFile.path,
+          stampedLocalImagePath: stamped.localFile.path,
+          uploadedImageUrl:
+              (uploadedImageUrl != null && uploadedImageUrl.isNotEmpty)
+                  ? uploadedImageUrl
+                  : null,
+          timestamp: timestamp,
+          locationTimeMs: capturedAt.millisecondsSinceEpoch,
+          lat: position.latitude,
+          lon: position.longitude,
+          productName: telemetry['productName'] as String?,
+          modelName: telemetry['modelName'] as String?,
+          serialNumber: telemetry['serialNumber'] as String?,
+          uuid: telemetry['uuid'] as String?,
+          batteryLevel: telemetry['batteryLevel'] as int?,
+          appVersion: telemetry['appVersion'] as String?,
+          mobileDataUsage: mobileDataEntries?.map((e) => e.toMap()).toList(),
+          wifiDataUsage: wifiDataEntries?.map((e) => e.toMap()).toList(),
+        );
+      }
+
+      Future<void> saveOfflineFirstCallAndActivate({
+        required String generatedRouteId,
+        required _StampedImageResult stamped,
+        required String existingImageUrl,
+        required String snackbarMessage,
+      }) async {
+        final pendingCall = buildPendingOfflineCall(
+          routeId: generatedRouteId,
+          isFirstCall: true,
+          stamped: stamped,
+          uploadedImageUrl: existingImageUrl,
+        );
+        await _rescueStorage.savePendingCall(pendingCall);
+        final routePoint = buildRoutePoint(existingImageUrl);
+        // Atomically persist durable cross-isolate active call BEFORE any
+        // permission dialogs so Transactions & PDF Overlay recognize it instantly.
+        await _rescueStorage.recordSessionFirstCall(
+          date: _todayDate,
+          routeId: generatedRouteId,
+          salesmanId: user.uid,
+          firstPoint: routePoint,
+          localImagePath: stamped.localFile.path,
+          synced: false,
+        );
+        await _saveActiveFirstCallCache(
+          routeId: generatedRouteId,
+          firstPoint: routePoint,
+          localImagePath: stamped.localFile.path,
+        );
+
+        if (!mounted) return;
+        setState(() {
+          _todayRouteId = generatedRouteId;
+          _firstPoint = routePoint;
+          _lastPoint = null;
+          _firstLocalImagePath = stamped.localFile.path;
+          _firstRetakeRequested = false;
+          _firstRetakeApproved = false;
+          _lastRetakeRequested = false;
+          _lastRetakeApproved = false;
+          _lastCheckpointTime = routePoint.timestamp;
+          _lastCheckpointLat = routePoint.lat;
+          _lastCheckpointLon = routePoint.lon;
+        });
+        _syncCheckpointTracking();
+        unawaited(_refreshOfflineSummary());
+
+        context.read<VersionProvider>().setSessionActive(true);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(snackbarMessage)),
+        );
+      }
+
+      Future<void> saveOfflineLastCallAndComplete({
+        required String routeId,
+        required _StampedImageResult stamped,
+        required String existingImageUrl,
+        required String snackbarMessage,
+      }) async {
+        final pendingCall = buildPendingOfflineCall(
+          routeId: routeId,
+          isFirstCall: false,
+          stamped: stamped,
+          uploadedImageUrl: existingImageUrl,
+        );
+        await _rescueStorage.savePendingCall(pendingCall);
+        final routePoint = buildRoutePoint(existingImageUrl);
+        // Immediately end the active-call window across all isolates and stop
+        // background GPS tracking; Offline Rescue will upload in strict order
+        // (First Call -> Checkpoints -> Transactions -> Last Call) once online.
+        await _rescueStorage.recordSessionLastCall(
+          date: _todayDate,
+          routeId: routeId,
+          salesmanId: user.uid,
+          lastPoint: routePoint,
+          fallbackFirstPoint: _firstPoint,
+          localImagePath: stamped.localFile.path,
+          synced: false,
+        );
+        await _clearActiveFirstCallCache();
+
+        if (!mounted) return;
+        setState(() {
+          _todayRouteId = routeId;
+          _lastPoint = routePoint;
+          _lastLocalImagePath = stamped.localFile.path;
+          _lastRetakeRequested = false;
+          _lastRetakeApproved = false;
+          _lastCheckpointTime = null;
+          _lastCheckpointLat = null;
+          _lastCheckpointLon = null;
+        });
+        _syncCheckpointTracking();
+        unawaited(_refreshOfflineSummary());
+
+        if (mounted) {
+          context.read<VersionProvider>().setSessionActive(false);
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(snackbarMessage),
+            duration: const Duration(seconds: 5),
+          ),
+        );
       }
 
       String imageUrl = '';
@@ -1520,43 +1812,13 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         final bool isRetakeAttempt = _firstRetakeApproved && _todayRouteId != null;
 
         if (isOfflineCapture && !isRetakeAttempt) {
-          // User explicitly chose "Continue Offline" for a new First Call.
           final generatedRouteId = const Uuid().v4();
-          final pendingCallData = buildPendingCallData(
-            routeId: generatedRouteId,
+          await saveOfflineFirstCallAndActivate(
+            generatedRouteId: generatedRouteId,
             stamped: stampedResult,
-          );
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.setString('pending_first_call_v2', jsonEncode(pendingCallData));
-          final routePoint = buildRoutePoint('');
-          await _saveActiveFirstCallCache(
-            routeId: generatedRouteId,
-            firstPoint: routePoint,
-            localImagePath: stampedResult.localFile.path,
-          );
-
-          if (!mounted) return;
-          setState(() {
-            _todayRouteId = generatedRouteId;
-            _firstPoint = routePoint;
-            _lastPoint = null;
-            _firstLocalImagePath = stampedResult.localFile.path;
-            _firstRetakeRequested = false;
-            _firstRetakeApproved = false;
-            _lastRetakeRequested = false;
-            _lastRetakeApproved = false;
-            _lastCheckpointTime = routePoint.timestamp;
-            _lastCheckpointLat = routePoint.lat;
-            _lastCheckpointLon = routePoint.lon;
-          });
-          _syncCheckpointTracking();
-
-          final versionProvider = context.read<VersionProvider>();
-          versionProvider.setSessionActive(true);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('First call saved offline. Live tracking started.'),
-            ),
+            existingImageUrl: '',
+            snackbarMessage:
+                'First call saved offline. Live tracking & transactions active.',
           );
           return;
         }
@@ -1575,7 +1837,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
 
             final routePoint = buildRoutePoint(imageUrl);
             final existingRoutes = await _firestoreService
-                .getRoutesBySalesman(user.uid, _todayDate)
+                .getRoutesBySalesman(user.uid, _todayDate, serverOnly: !kIsWeb)
                 .timeout(const Duration(seconds: 12));
 
             String committedRouteId;
@@ -1606,6 +1868,15 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   .timeout(const Duration(seconds: 12));
             }
 
+            await _rescueStorage.recordSessionFirstCall(
+              date: _todayDate,
+              routeId: committedRouteId,
+              salesmanId: user.uid,
+              firstPoint: routePoint,
+              localImagePath: stampedResult.localFile.path,
+              synced: true,
+            );
+            await _rescueStorage.removePendingCall(_todayDate, isFirst: true);
             await _saveActiveFirstCallCache(
               routeId: committedRouteId,
               firstPoint: routePoint,
@@ -1629,6 +1900,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
               _lastCheckpointLon = routePoint.lon;
             });
             _syncCheckpointTracking();
+            unawaited(_refreshOfflineSummary());
             unawaited(
               TransactionSyncService()
                   .flushPendingTransactions(
@@ -1668,12 +1940,12 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           } catch (e) {
             debugPrint('[SalesmanHomeScreen] Online First Call upload failed: $e');
             if (isRetakeAttempt) {
-              final retry = await _promptUploadRetryDialog(
+              final choice = await _promptUploadRetryDialog(
                 title: 'First Call Retake Upload Failed',
                 message:
                     'Your photo is saved to your gallery, but updating the First Call on the server failed.\n\nPlease check your internet connection and tap "Retry Upload".',
               );
-              if (retry) continue;
+              if (choice == 'retry') continue;
               if (!mounted) return;
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -1686,8 +1958,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             }
 
             // New First Call failed mid-upload — fall back to offline First Call
-            // queue so the salesman can start their route immediately and
-            // BackgroundLocationService will flush it automatically.
+            // queue so the salesman can start their route immediately.
             if (!isOfflineCapture) {
               try {
                 stampedResult = await _createStampedCallImage(
@@ -1700,43 +1971,12 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
               } catch (_) {}
             }
             final generatedRouteId = const Uuid().v4();
-            final pendingCallData = buildPendingCallData(
-              routeId: generatedRouteId,
+            await saveOfflineFirstCallAndActivate(
+              generatedRouteId: generatedRouteId,
               stamped: stampedResult,
-              uploadedImageUrl: imageUrl,
-            );
-            final prefs = await SharedPreferences.getInstance();
-            await prefs.setString('pending_first_call_v2', jsonEncode(pendingCallData));
-            final routePoint = buildRoutePoint(imageUrl);
-            await _saveActiveFirstCallCache(
-              routeId: generatedRouteId,
-              firstPoint: routePoint,
-              localImagePath: stampedResult.localFile.path,
-            );
-
-            if (!mounted) return;
-            setState(() {
-              _todayRouteId = generatedRouteId;
-              _firstPoint = routePoint;
-              _lastPoint = null;
-              _firstLocalImagePath = stampedResult.localFile.path;
-              _firstRetakeRequested = false;
-              _firstRetakeApproved = false;
-              _lastRetakeRequested = false;
-              _lastRetakeApproved = false;
-              _lastCheckpointTime = routePoint.timestamp;
-              _lastCheckpointLat = routePoint.lat;
-              _lastCheckpointLon = routePoint.lon;
-            });
-            _syncCheckpointTracking();
-
-            context.read<VersionProvider>().setSessionActive(true);
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Connection slow — First Call queued offline and will sync automatically. Live tracking started.',
-                ),
-              ),
+              existingImageUrl: imageUrl,
+              snackbarMessage:
+                  'Connection slow — First Call saved offline & will auto-sync. Live tracking & transactions active.',
             );
             return;
           }
@@ -1751,27 +1991,40 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           return;
         }
 
+        final bool isLastRetakeAttempt =
+            _lastRetakeApproved && _todayRouteId != null;
+        final String fallbackRouteId = _todayRouteId ?? const Uuid().v4();
+
+        if (isOfflineCapture && !isLastRetakeAttempt) {
+          await saveOfflineLastCallAndComplete(
+            routeId: fallbackRouteId,
+            stamped: stampedResult,
+            existingImageUrl: '',
+            snackbarMessage:
+                'Last call saved offline. Connect to internet or tap Rescue to upload all offline data safely.',
+          );
+          return;
+        }
+
         while (true) {
           try {
-            // 1. Ensure any pending offline First Call is flushed to Firestore via locked batch flusher.
-            await BackgroundLocationService.flushPendingBatch();
-            final prefs = await SharedPreferences.getInstance();
-            await prefs.reload();
-            final rawPendingFirst = prefs.getString('pending_first_call_v2');
-            if (rawPendingFirst != null && rawPendingFirst.isNotEmpty) {
-              Map<String, dynamic>? pendingMap;
-              try {
-                pendingMap = jsonDecode(rawPendingFirst) as Map<String, dynamic>;
-              } catch (_) {}
-              if (pendingMap != null && pendingMap['date'] == _todayDate) {
-                throw Exception(
-                  'Pending First Call has not finished uploading yet.',
-                );
-              }
+            // 1. Rescue any pending offline First Call / checkpoints / transactions
+            //    for today first (force-releasing any stale cross-isolate lock).
+            await _rescueSync.runRescue(
+              forceReleaseLock: true,
+              onlyDate: _todayDate,
+            );
+            final stillPendingFirst = await _rescueStorage.getPendingCall(
+              _todayDate,
+              isFirst: true,
+            );
+            if (stillPendingFirst != null) {
+              throw Exception(
+                'Pending First Call has not finished uploading yet.',
+              );
             }
 
             // 2. Upload Last Call stamped image to Firebase Storage (25s timeout, 2 attempts).
-            // Reuses imageUrl if a previous attempt already uploaded the file to Storage.
             if (imageUrl.isEmpty) {
               imageUrl = await _storageService.uploadRouteImage(
                 stampedResult.uploadFile,
@@ -1782,9 +2035,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
 
             final routePoint = buildRoutePoint(imageUrl);
 
-            // 3. Query today's route in Firestore (12s timeout) and commit Last Call.
+            // 3. Query today's route from Firestore server and commit Last Call.
             final existingRoutes = await _firestoreService
-                .getRoutesBySalesman(user.uid, _todayDate)
+                .getRoutesBySalesman(user.uid, _todayDate, serverOnly: !kIsWeb)
                 .timeout(const Duration(seconds: 12));
 
             String committedRouteId;
@@ -1802,10 +2055,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   })
                   .timeout(const Duration(seconds: 12));
             } else {
-              // Fallback: if no route doc was returned (e.g. edge case where doc
-              // was not created earlier), create/merge the full route document
-              // with both First and Last Call so Last Call is NEVER dropped.
-              committedRouteId = _todayRouteId ?? const Uuid().v4();
+              committedRouteId = fallbackRouteId;
               await _firestoreService
                   .createRoute(
                     salesmanId: user.uid,
@@ -1821,8 +2071,18 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   .timeout(const Duration(seconds: 12));
             }
 
-            // 4. Verified Firestore write succeeded! Now flush remaining checkpoints
-            // and mark the session complete.
+            // 4. Verified Firestore write succeeded! Record durable completed
+            //    session and flush any final checkpoints/transactions.
+            await _rescueStorage.recordSessionLastCall(
+              date: _todayDate,
+              routeId: committedRouteId,
+              salesmanId: user.uid,
+              lastPoint: routePoint,
+              fallbackFirstPoint: _firstPoint,
+              localImagePath: stampedResult.localFile.path,
+              synced: true,
+            );
+            await _rescueStorage.removePendingCall(_todayDate, isFirst: false);
             await _clearActiveFirstCallCache();
 
             if (!mounted) return;
@@ -1837,19 +2097,18 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
               _lastCheckpointLon = null;
             });
 
-            await BackgroundLocationService.flushPendingBatch();
+            _syncCheckpointTracking();
+            unawaited(
+              _rescueSync
+                  .runRescue(onlyDate: _todayDate)
+                  .then((_) {
+                    if (mounted) _refreshOfflineSummary();
+                  })
+                  .catchError((_) {}),
+            );
             _checkpointQueue
                 .flush(_firestoreService.appendRouteCheckpoint)
                 .catchError((_) {});
-            _syncCheckpointTracking();
-            unawaited(
-              TransactionSyncService()
-                  .flushPendingTransactions(
-                    knownRouteId: committedRouteId,
-                    knownRouteDate: _todayDate,
-                  )
-                  .catchError((_) => <String>{}),
-            );
 
             if (mounted) {
               context.read<VersionProvider>().setSessionActive(false);
@@ -1872,19 +2131,42 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             return;
           } catch (e) {
             debugPrint('[SalesmanHomeScreen] Last call upload/commit failed: $e');
-            final retry = await _promptUploadRetryDialog(
+            final choice = await _promptUploadRetryDialog(
               title: 'Last Call Upload Failed',
-              message:
-                  'Your Last Call photo is saved to your gallery, but uploading the call data to the server failed.\n\nPlease check your internet connection and tap "Retry Upload". You do not need to retake the photo.',
+              message: isLastRetakeAttempt
+                  ? 'Your Last Call photo is saved to your gallery, but uploading failed.\n\nCheck your connection and tap "Retry Upload".'
+                  : 'Your Last Call photo is saved to your gallery, but uploading failed.\n\nTap "Retry Upload" to try again, or "Save Offline" to finish your route now and upload safely via Offline Rescue once signal returns.',
+              allowSaveOffline: !isLastRetakeAttempt,
             );
-            if (retry) {
+            if (choice == 'retry') {
               continue;
+            }
+            if (choice == 'offline' && !isLastRetakeAttempt) {
+              if (!isOfflineCapture) {
+                try {
+                  stampedResult = await _createStampedCallImage(
+                    sourceFile: imageFile,
+                    salesmanName: salesmanName,
+                    position: position,
+                    capturedAt: capturedAt,
+                    isOffline: true,
+                  );
+                } catch (_) {}
+              }
+              await saveOfflineLastCallAndComplete(
+                routeId: fallbackRouteId,
+                stamped: stampedResult,
+                existingImageUrl: imageUrl,
+                snackbarMessage:
+                    'Last call saved offline. Offline Rescue will upload everything in order once online.',
+              );
+              return;
             }
             if (!mounted) return;
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text(
-                  'Last Call is NOT uploaded to the server yet. Please tap Last Call again when your connection is stable.',
+                  'Last Call is NOT uploaded yet. You can retry or save offline when ready.',
                 ),
                 duration: Duration(seconds: 5),
               ),
@@ -2019,23 +2301,44 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             PopupMenuButton<String>(
               tooltip: 'More options',
               onSelected: (value) {
-                if (value == 'troubleshooting') {
+                if (value == 'rescue') {
+                  _openOfflineRescueSheet();
+                } else if (value == 'troubleshooting') {
                   Navigator.push(
                     context,
                     MaterialPageRoute<void>(
                       builder: (_) => const TroubleshootingScreen(),
                     ),
-                  );
+                  ).then((_) {
+                    if (mounted) {
+                      _refreshOfflineSummary();
+                      _loadTodayRoute();
+                    }
+                  });
                 } else if (value == 'debug') {
                   Navigator.push(
                     context,
                     MaterialPageRoute<void>(
                       builder: (_) => const SalesmanDebugScreen(),
                     ),
-                  );
+                  ).then((_) {
+                    if (mounted) {
+                      _refreshOfflineSummary();
+                      _loadTodayRoute();
+                    }
+                  });
                 }
               },
               itemBuilder: (context) => const [
+                PopupMenuItem<String>(
+                  value: 'rescue',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.health_and_safety_outlined, size: 20),
+                    title: Text('Offline Data Rescue'),
+                  ),
+                ),
                 PopupMenuItem<String>(
                   value: 'troubleshooting',
                   child: ListTile(
@@ -2106,6 +2409,16 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                 ),
                 const SizedBox(height: 20),
 
+                // ── Pending Offline Data Rescue Banner ──
+                if (!kIsWeb && _offlineSummary.hasAnythingPending) ...[
+                  PendingOfflineBanner(
+                    summary: _offlineSummary,
+                    isRescuing: _isRescuing,
+                    onOpenRescue: _openOfflineRescueSheet,
+                  ),
+                  const SizedBox(height: 16),
+                ],
+
                 // ── Section Header ──
                 Row(
                   children: [
@@ -2152,6 +2465,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   point: _firstPoint,
                   localImagePath: _firstLocalImagePath,
                   isComplete: firstCallTaken,
+                  isPendingUpload: _offlineSummary.days.any(
+                    (d) => d.date == _todayDate && d.hasPendingFirstCall,
+                  ),
                   isLocked: false,
                   isActiveStep: !firstCallTaken || _firstRetakeApproved,
                   showConnectorBelow: true,
@@ -2178,6 +2494,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   point: _lastPoint,
                   localImagePath: _lastLocalImagePath,
                   isComplete: lastCallTaken,
+                  isPendingUpload: _offlineSummary.days.any(
+                    (d) => d.date == _todayDate && d.hasPendingLastCall,
+                  ),
                   isLocked: !firstCallTaken,
                   isActiveStep:
                       firstCallTaken && (!lastCallTaken || _lastRetakeApproved),
@@ -2429,6 +2748,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     required RoutePoint? point,
     required String? localImagePath,
     required bool isComplete,
+    bool isPendingUpload = false,
     required bool isLocked,
     required bool isActiveStep,
     required bool showConnectorBelow,
@@ -2441,7 +2761,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     final Color accentColor = isComplete
-        ? Colors.green.shade600
+        ? (isPendingUpload ? Colors.amber.shade700 : Colors.green.shade600)
         : isActiveStep
             ? colorScheme.primary
             : Colors.grey.shade400;
@@ -2455,6 +2775,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
       statusFg = Colors.orange.shade800;
     } else if (retakeRequested) {
       statusText = 'Retake Pending';
+      statusBg = Colors.amber.shade50;
+      statusFg = Colors.amber.shade900;
+    } else if (isComplete && isPendingUpload) {
+      statusText = 'Saved Offline • Pending Upload';
       statusBg = Colors.amber.shade50;
       statusFg = Colors.amber.shade900;
     } else if (isComplete) {

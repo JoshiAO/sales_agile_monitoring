@@ -18,8 +18,9 @@ import 'package:compact_sales_monitoring/services/checkpoint_queue_service.dart'
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/firebase_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_sync_service.dart';
 import 'package:compact_sales_monitoring/services/storage_service.dart';
-import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 
 @pragma('vm:entry-point')
@@ -187,6 +188,8 @@ class BackgroundLocationService {
     }
 
     StreamSubscription<geo.Position>? locationSubscription;
+    StreamSubscription<List<ConnectivityResult>>? connectivitySubscription;
+    Timer? connectivityDebounceTimer;
     Timer? streamWatchdog;
     Timer? periodicFlushTimer;
     Timer? initialCheckTimer;
@@ -197,6 +200,8 @@ class BackgroundLocationService {
       if (isStopped) return;
       isStopped = true;
       locationSubscription?.cancel();
+      connectivitySubscription?.cancel();
+      connectivityDebounceTimer?.cancel();
       streamWatchdog?.cancel();
       periodicFlushTimer?.cancel();
       initialCheckTimer?.cancel();
@@ -206,6 +211,26 @@ class BackgroundLocationService {
 
     service.on('stopService').listen((event) {
       shutdownService();
+    });
+
+    // Auto-rescue whenever cellular data or Wi-Fi reconnects (debounced 3s).
+    connectivitySubscription = Connectivity().onConnectivityChanged.listen((
+      results,
+    ) {
+      if (isStopped) return;
+      final hasRadio = results.any((r) => r != ConnectivityResult.none);
+      if (!hasRadio) return;
+      connectivityDebounceTimer?.cancel();
+      connectivityDebounceTimer = Timer(const Duration(seconds: 3), () async {
+        if (isStopped) return;
+        try {
+          final summary =
+              await OfflineRescueStorageService().getPendingSummary();
+          if (summary.hasAnythingPending) {
+            await OfflineRescueSyncService().runRescue();
+          }
+        } catch (_) {}
+      });
     });
 
     // GUARANTEE CPU DOES NOT SLEEP
@@ -447,34 +472,27 @@ class BackgroundLocationService {
           lastFlush == null ||
           now.difference(lastFlush).inMinutes >= _batchUploadIntervalMinutes;
 
-      final hasPendingFirstCall =
-          (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
-      final hasPendingTransactions =
-          (prefs.getInt(TransactionStorageService.pendingCountPrefsKey) ?? 0) > 0;
+      final rescueStorage = OfflineRescueStorageService();
+      final pendingSummary = await rescueStorage.getPendingSummary();
+      final hasUrgentPending = pendingSummary.totalPendingFirstCalls > 0 ||
+          pendingSummary.totalPendingLastCalls > 0 ||
+          pendingSummary.totalPendingTransactions > 0;
       final lastFlushFailed = prefs.getBool(_lastFlushFailedKey) ?? false;
 
-      if (isBatchDue) {
-        await flushPendingBatch(prefs, firestoreService);
-        if (hasPendingTransactions) {
-          await TransactionSyncService().flushPendingTransactions();
-        }
-      } else if ((hasPendingFirstCall || hasPendingTransactions) &&
-          periodicTickCount % 3 == 0) {
-        // Pending First Call or Transactions waiting: check free HTTP 204 every 3 mins.
+      if (isBatchDue && pendingSummary.hasAnythingPending) {
+        await OfflineRescueSyncService().runRescue();
+      } else if (hasUrgentPending && periodicTickCount % 3 == 0) {
+        // Pending First/Last Call or Transactions waiting: check free HTTP 204 every 3 mins.
         if (await ConnectivityCheckService.hasInternetConnection()) {
-          await flushPendingBatch(prefs, firestoreService);
-          if (hasPendingTransactions) {
-            await TransactionSyncService().flushPendingTransactions();
-          }
+          await OfflineRescueSyncService().runRescue();
         }
-      } else if (lastFlushFailed && periodicTickCount % 5 == 0) {
+      } else if (lastFlushFailed &&
+          pendingSummary.hasAnythingPending &&
+          periodicTickCount % 5 == 0) {
         // Previous 20-min batch missed its window while offline: check free
-        // HTTP 204 every 5 mins and flush once when back online.
+        // HTTP 204 every 5 mins and rescue once back online.
         if (await ConnectivityCheckService.hasInternetConnection()) {
-          await flushPendingBatch(prefs, firestoreService);
-          if (hasPendingTransactions) {
-            await TransactionSyncService().flushPendingTransactions();
-          }
+          await OfflineRescueSyncService().runRescue();
         }
       }
     });
@@ -500,49 +518,9 @@ class BackgroundLocationService {
     String? targetDate,
   ]) async {
     final prefs = providedPrefs ?? await SharedPreferences.getInstance();
-    await prefs.reload();
-    final raw = prefs.getStringList(_batchPrefsKey) ?? [];
-    if (raw.isEmpty) return;
-
-    final now = DateTime.now();
-    final todayStr = targetDate ?? DateFormat('yyyy-MM-dd').format(now);
-    final validRaw = <String>[];
-
-    for (final entryStr in raw) {
-      try {
-        final map = jsonDecode(entryStr) as Map<String, dynamic>;
-        final tsMs = map['timestamp'] as int?;
-        final routeId = map['routeId'] as String?;
-        if (tsMs == null || routeId == null || routeId.isEmpty) continue;
-
-        final cpDate = DateTime.fromMillisecondsSinceEpoch(tsMs);
-        final cpDateStr = DateFormat('yyyy-MM-dd').format(cpDate);
-        final storedRouteDate = (map['routeDate'] as String?) ?? cpDateStr;
-
-        // 1. Discard if the checkpoint's timestamp date doesn't match its own route's date.
-        if (cpDateStr != storedRouteDate) {
-          debugPrint(
-            '[BackgroundLocationService] Purging mismatched checkpoint ($cpDateStr != routeDate $storedRouteDate)',
-          );
-          continue;
-        }
-
-        // 2. Discard if older than 7 days so failed queues never grow unbounded.
-        if (now.difference(cpDate).inDays > 7) {
-          debugPrint(
-            '[BackgroundLocationService] Purging expired checkpoint from $cpDateStr (>7 days old, today: $todayStr)',
-          );
-          continue;
-        }
-
-        validRaw.add(entryStr);
-      } catch (_) {}
-    }
-
-    if (validRaw.length != raw.length) {
-      await prefs.setStringList(_batchPrefsKey, validRaw);
-      await prefs.setInt('batch_pending_count', validRaw.length);
-    }
+    final rescueStorage = OfflineRescueStorageService();
+    await rescueStorage.migrateLegacySharedPreferences(prefs);
+    await rescueStorage.purgeExpiredData();
   }
 
   static Future<void> _persistToLocalBatch(
@@ -551,7 +529,6 @@ class BackgroundLocationService {
     RouteCheckpoint cp,
   ) async {
     await prefs.reload();
-    final raw = prefs.getStringList(_batchPrefsKey) ?? [];
 
     // Tag with the active route's start date when available so midnight edge
     // cases never mismatch the route document's date.
@@ -559,28 +536,32 @@ class BackgroundLocationService {
     final routeStartStr = prefs.getString('route_start_time');
     if (routeStartStr != null) {
       try {
-        routeDateStr = DateFormat('yyyy-MM-dd').format(DateTime.parse(routeStartStr));
+        routeDateStr =
+            DateFormat('yyyy-MM-dd').format(DateTime.parse(routeStartStr));
       } catch (_) {}
     }
 
-    final jsonMap = <String, dynamic>{
-      'routeId': routeId,
-      'routeDate': routeDateStr,
-      'lat': cp.lat,
-      'lon': cp.lon,
-      'timestamp': cp.timestamp.millisecondsSinceEpoch,
-    };
-    if (cp.batteryLevel != null) jsonMap['batteryLevel'] = cp.batteryLevel!;
-    if (cp.isMobileDataOn != null) jsonMap['isMobileDataOn'] = cp.isMobileDataOn!;
-    if (cp.isWifiOn != null) jsonMap['isWifiOn'] = cp.isWifiOn!;
+    final queued = QueuedOfflineCheckpoint(
+      routeId: routeId,
+      routeDate: routeDateStr,
+      lat: cp.lat,
+      lon: cp.lon,
+      timestampMs: cp.timestamp.millisecondsSinceEpoch,
+      batteryLevel: cp.batteryLevel,
+      isMobileDataOn: cp.isMobileDataOn,
+      isWifiOn: cp.isWifiOn,
+    );
 
-    final jsonStr = jsonEncode(jsonMap);
-    raw.add(jsonStr);
-    await prefs.setStringList(_batchPrefsKey, raw);
-    await prefs.setInt('batch_pending_count', raw.length);
+    // Durable file-locked offline queue (survives Clear Cache & cross-isolate safe).
+    await OfflineRescueStorageService().enqueueCheckpoint(queued);
 
+    // Mirror lightweight history for Live Tracker Dashboard (capped at 720 entries
+    // so SharedPreferences XML never bloats).
     final history = prefs.getStringList('session_checkpoints_history') ?? [];
-    history.add(jsonStr);
+    history.add(jsonEncode(queued.toJson()));
+    if (history.length > 720) {
+      history.removeRange(0, history.length - 720);
+    }
     await prefs.setStringList('session_checkpoints_history', history);
   }
 
@@ -589,116 +570,15 @@ class BackgroundLocationService {
     FirestoreService? providedFs,
     StorageService? providedStorage,
   ]) async {
-    final prefs = providedPrefs ?? await SharedPreferences.getInstance();
-    await prefs.reload();
-    final rawJson = prefs.getString('pending_first_call_v2');
-    if (rawJson == null || rawJson.isEmpty) return false;
-
-    final fs = providedFs ?? FirestoreService();
-    final storage = providedStorage ?? StorageService();
-
-    try {
-      final map = jsonDecode(rawJson) as Map<String, dynamic>;
-      final primaryPath = map['localImagePath'] as String?;
-      final fallbackPath = map['stampedLocalImagePath'] as String?;
-
-      File? imageFile;
-      if (primaryPath != null && File(primaryPath).existsSync()) {
-        imageFile = File(primaryPath);
-      } else if (fallbackPath != null && File(fallbackPath).existsSync()) {
-        imageFile = File(fallbackPath);
-      }
-
-      final salesmanId = map['salesmanId'] as String;
-      final timestamp = map['timestamp'] as String;
-
-      // Upload image (unless we already cached an uploaded URL on a partial retry)
-      String imageUrl = (map['uploadedImageUrl'] as String?) ?? '';
-      if (imageUrl.isEmpty) {
-        if (imageFile == null) {
-          debugPrint(
-            '[BackgroundLocationService] Pending first call image file missing and no uploaded URL; clearing entry.',
-          );
-          await prefs.remove('pending_first_call_v2');
-          return false;
-        }
-        imageUrl = await storage.uploadRouteImage(
-          imageFile,
-          salesmanId,
-          timestamp,
-        );
-        // Save the uploaded URL in pending_first_call_v2 so if Firestore write
-        // fails next, we never re-upload the image to Storage on retry.
-        map['uploadedImageUrl'] = imageUrl;
-        await prefs.setString('pending_first_call_v2', jsonEncode(map));
-      }
-
-      final locationTime = DateTime.fromMillisecondsSinceEpoch(
-        map['locationTime'] as int,
-      );
-
-      final routePoint = RoutePoint(
-        lat: (map['lat'] as num).toDouble(),
-        lon: (map['lon'] as num).toDouble(),
-        imageUrl: imageUrl,
-        timestamp: locationTime,
-        productName: map['productName'] as String?,
-        modelName: map['modelName'] as String?,
-        serialNumber: map['serialNumber'] as String?,
-        uuid: map['uuid'] as String?,
-        batteryLevel: map['batteryLevel'] as int?,
-        appVersion: map['appVersion'] as String?,
-        mobileDataUsage: (map['mobileDataUsage'] as List<dynamic>?)
-            ?.map((e) => DataUsageEntry.fromMap(e as Map<String, dynamic>))
-            .toList(),
-        wifiDataUsage: (map['wifiDataUsage'] as List<dynamic>?)
-            ?.map((e) => DataUsageEntry.fromMap(e as Map<String, dynamic>))
-            .toList(),
-      );
-
-      final routeId = map['routeId'] as String;
-      final supervisorId = map['supervisorId'] as String;
-      final date = map['date'] as String;
-      final companyId = map['companyId'] as String?;
-
-      await fs
-          .createRoute(
-            salesmanId: salesmanId,
-            supervisorId: supervisorId,
-            date: date,
-            first: routePoint,
-            last: routePoint,
-            hasFirstCall: true,
-            hasLastCall: false,
-            companyId: companyId,
-            customRouteId: routeId,
-          )
-          .timeout(const Duration(seconds: 12));
-
-      await prefs.remove('pending_first_call_v2');
-      debugPrint(
-        '[BackgroundLocationService] Successfully flushed pending_first_call_v2 for route $routeId ($date).',
-      );
-      unawaited(
-        TransactionSyncService().flushPendingTransactions(
-          knownRouteId: routeId,
-          knownRouteDate: date,
-        ).catchError((_) => <String>{}),
-      );
-      return true;
-    } catch (e) {
-      debugPrint(
-        '[BackgroundLocationService] Failed to flush pending first call: $e',
-      );
-      return false;
-    }
+    final result = await OfflineRescueSyncService().runRescue();
+    return result.uploadedFirstCalls > 0 || result.remainingFirstCalls == 0;
   }
 
-  /// Throttled flush for UI lifecycle resumes (`didChangeAppLifecycleState`).
+  /// Throttled rescue flush for UI lifecycle resumes (`didChangeAppLifecycleState`).
   ///
   /// Avoids burning Firebase Free Tier writes every time the salesman unlocks
-  /// their screen. Only flushes on resume if:
-  ///   - `pending_first_call_v2` is waiting to upload, OR
+  /// their screen. Flushes on resume if:
+  ///   - Any First Call, Last Call, or Transaction is pending, OR
   ///   - The last scheduled flush failed (`last_flush_failed == true`), OR
   ///   - There are prior-day checkpoints waiting to upload, OR
   ///   - At least [_resumeFlushMinIntervalMinutes] (15m) have elapsed since `last_flush_time`.
@@ -709,38 +589,32 @@ class BackgroundLocationService {
     final prefs = providedPrefs ?? await SharedPreferences.getInstance();
     await prefs.reload();
 
-    final hasPendingFirstCall =
-        (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
-    if (hasPendingFirstCall) {
-      await flushPendingBatch(prefs, providedFs);
+    final summary = await OfflineRescueStorageService().getPendingSummary();
+    if (!summary.hasAnythingPending) return;
+
+    if (summary.totalPendingFirstCalls > 0 ||
+        summary.totalPendingLastCalls > 0 ||
+        summary.totalPendingTransactions > 0) {
+      await OfflineRescueSyncService().runRescue();
       return;
     }
-
-    final raw = prefs.getStringList(_batchPrefsKey) ?? [];
-    if (raw.isEmpty) return;
 
     final lastFlushFailed = prefs.getBool(_lastFlushFailedKey) ?? false;
     if (lastFlushFailed) {
-      await flushPendingBatch(prefs, providedFs);
+      await OfflineRescueSyncService().runRescue();
       return;
     }
 
-    // Check if any queued checkpoint belongs to a previous day
     final todayDateStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    for (final entryStr in raw) {
-      try {
-        final map = jsonDecode(entryStr) as Map<String, dynamic>;
-        final routeDate = map['routeDate'] as String?;
-        if (routeDate != null && routeDate != todayDateStr) {
-          await flushPendingBatch(prefs, providedFs);
-          return;
-        }
-      } catch (_) {}
+    final hasPriorDayPending = summary.days.any((d) => d.date != todayDateStr);
+    if (hasPriorDayPending) {
+      await OfflineRescueSyncService().runRescue();
+      return;
     }
 
     final lastFlushStr = prefs.getString('last_flush_time');
     if (lastFlushStr == null) {
-      await flushPendingBatch(prefs, providedFs);
+      await OfflineRescueSyncService().runRescue();
       return;
     }
 
@@ -748,253 +622,95 @@ class BackgroundLocationService {
       final lastFlush = DateTime.parse(lastFlushStr);
       if (DateTime.now().difference(lastFlush).inMinutes >=
           _resumeFlushMinIntervalMinutes) {
-        await flushPendingBatch(prefs, providedFs);
+        await OfflineRescueSyncService().runRescue();
       }
     } catch (_) {
-      await flushPendingBatch(prefs, providedFs);
+      await OfflineRescueSyncService().runRescue();
     }
   }
 
-  /// Flushes any pending First Call and all queued checkpoints (grouped by
-  /// their own `routeId` and `routeDate`) to Firestore.
-  ///
-  /// Uses an in-isolate mutex (`_isFlushing`) plus a short cross-isolate
-  /// timestamp lock (`_flushLockKey`) and atomic read-modify-write removal so
-  /// checkpoints added while the network call is in flight are never lost.
+  /// Flushes all pending offline captures (First Call → Checkpoints → Transactions
+  /// → Last Call) safely via [OfflineRescueSyncService].
   static Future<void> flushPendingBatch([
     SharedPreferences? providedPrefs,
     FirestoreService? providedFs,
+    bool forceReleaseLock = false,
   ]) async {
-    if (_isFlushing) return;
+    if (_isFlushing && !forceReleaseLock) return;
     _isFlushing = true;
-
     try {
-      final prefs = providedPrefs ?? await SharedPreferences.getInstance();
-      final fs = providedFs ?? FirestoreService();
-
-      await prefs.reload();
-
-      // Cross-isolate lock (expires after 90s to cover slow First Call Storage+Firestore retries)
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final lockMs = prefs.getInt(_flushLockKey) ?? 0;
-      if (nowMs - lockMs < 90000) {
-        debugPrint(
-          '[BackgroundLocationService] Another isolate is currently flushing; skipping duplicate flush.',
-        );
-        return;
-      }
-      await prefs.setInt(_flushLockKey, nowMs);
-
-      try {
-        await purgeStaleLocalCheckpoints(prefs);
-
-        // 1. Always flush pending First Call first so the route document exists
-        //    in Firestore before we append checkpoints to it.
-        final hadPendingFirstCall =
-            (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
-        bool firstCallFlushed = true;
-        if (hadPendingFirstCall) {
-          firstCallFlushed = await flushPendingFirstCall(prefs, fs);
-        }
-
-        await prefs.reload();
-        final raw = prefs.getStringList(_batchPrefsKey) ?? [];
-        if (raw.isEmpty) {
-          await prefs.setBool(_lastFlushFailedKey, !firstCallFlushed);
-          return;
-        }
-
-        final Map<String, List<RouteCheckpoint>> checkpointsByRoute = {};
-        final Map<String, String> routeDateByRoute = {};
-        final Map<String, Set<int>> uploadedTimestampsByRoute = {};
-
-        for (final entryStr in raw) {
-          try {
-            final map = jsonDecode(entryStr) as Map<String, dynamic>;
-            final tsMs = map['timestamp'] as int;
-            final ts = DateTime.fromMillisecondsSinceEpoch(tsMs);
-            final cpDateStr = DateFormat('yyyy-MM-dd').format(ts);
-            final routeDate = (map['routeDate'] as String?) ?? cpDateStr;
-
-            // Discard if checkpoint timestamp date doesn't match its own routeDate
-            if (cpDateStr != routeDate) {
-              continue;
-            }
-
-            final routeId = map['routeId'] as String;
-            final cp = RouteCheckpoint(
-              lat: (map['lat'] as num).toDouble(),
-              lon: (map['lon'] as num).toDouble(),
-              timestamp: ts,
-              batteryLevel: map['batteryLevel'] as int?,
-              isMobileDataOn: map['isMobileDataOn'] as bool?,
-              isWifiOn: map['isWifiOn'] as bool?,
-            );
-            checkpointsByRoute.putIfAbsent(routeId, () => []).add(cp);
-            routeDateByRoute[routeId] = routeDate;
-            uploadedTimestampsByRoute.putIfAbsent(routeId, () => <int>{}).add(tsMs);
-          } catch (_) {}
-        }
-
-        final Set<String> succeededRouteIds = <String>{};
-        bool anyRouteFailed = !firstCallFlushed;
-
-        for (final entry in checkpointsByRoute.entries) {
-          final routeId = entry.key;
-          final expectedDate = routeDateByRoute[routeId];
-          try {
-            await fs.appendRouteCheckpointsBatch(
-              routeId,
-              entry.value,
-              expectedRouteDate: expectedDate,
-            );
-            succeededRouteIds.add(routeId);
-          } catch (e) {
-            anyRouteFailed = true;
-            debugPrint(
-              '[BackgroundLocationService] Batch flush failed for route $routeId: $e',
-            );
-          }
-        }
-
-        // Atomic read-modify-write: reload prefs so any new checkpoint added by
-        // the GPS stream while the network request was in flight is preserved!
-        if (succeededRouteIds.isNotEmpty) {
-          await prefs.reload();
-          final latestRaw = prefs.getStringList(_batchPrefsKey) ?? [];
-          final remainingRaw = <String>[];
-
-          for (final entryStr in latestRaw) {
-            try {
-              final map = jsonDecode(entryStr) as Map<String, dynamic>;
-              final rId = map['routeId'] as String?;
-              final tsMs = map['timestamp'] as int?;
-              if (rId != null &&
-                  tsMs != null &&
-                  succeededRouteIds.contains(rId) &&
-                  (uploadedTimestampsByRoute[rId]?.contains(tsMs) ?? false)) {
-                // This exact checkpoint was uploaded — remove it from queue.
-                continue;
-              }
-              remainingRaw.add(entryStr);
-            } catch (_) {
-              // Drop malformed JSON entries
-            }
-          }
-
-          if (remainingRaw.isEmpty) {
-            await prefs.remove(_batchPrefsKey);
-            await prefs.setInt('batch_pending_count', 0);
-          } else {
-            await prefs.setStringList(_batchPrefsKey, remainingRaw);
-            await prefs.setInt('batch_pending_count', remainingRaw.length);
-          }
-
-          await prefs.setString(
-            'last_flush_time',
-            DateTime.now().toIso8601String(),
-          );
-        }
-
-        await prefs.setBool(_lastFlushFailedKey, anyRouteFailed);
-      } finally {
-        await prefs.remove(_flushLockKey);
-      }
+      await OfflineRescueSyncService().runRescue(
+        forceReleaseLock: forceReleaseLock,
+      );
     } finally {
       _isFlushing = false;
     }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Session & Data Cleanup + Self-Service Repair
+  // Session & Data Cleanup + Non-Destructive Rescue Repair
   // ─────────────────────────────────────────────────────────────────────────
 
   /// Cleans transient tracking keys from a previous or stale session AFTER
-  /// attempting to flush any unuploaded calls/checkpoints from that session.
+  /// attempting to rescue any unuploaded calls/checkpoints/transactions from
+  /// that session.
   ///
-  /// Never touches: auth, activation, company branding, or migration flags.
+  /// NEVER wipes an active today session, unsynced offline data, auth,
+  /// activation, company branding, or migration flags.
   static Future<void> cleanupStaleSession(String todayDate) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
+    final rescueStorage = OfflineRescueStorageService();
+    await rescueStorage.migrateLegacySharedPreferences(prefs);
 
-    // First attempt to flush any pending prior-day First Call and checkpoints
-    // to their own historical route document if the device has internet.
+    // First attempt to rescue any pending prior-day calls/checkpoints/transactions.
     try {
-      await flushPendingBatch(prefs);
+      await OfflineRescueSyncService().runRescue();
     } catch (_) {}
 
     await prefs.reload();
 
-    // If pending_first_call_v2 still exists from a prior date and is older than
-    // 7 days (or corrupted), remove it; if it's from yesterday and offline,
-    // keep it only if it's valid so it can still sync when online, OR clear
-    // active tracking keys so today's route starts clean.
-    final rawPending = prefs.getString('pending_first_call_v2');
-    if (rawPending != null && rawPending.isNotEmpty) {
-      try {
-        final map = jsonDecode(rawPending) as Map<String, dynamic>;
-        final pendingDate = map['date'] as String?;
-        if (pendingDate == null) {
-          await prefs.remove('pending_first_call_v2');
-        } else if (pendingDate != todayDate) {
-          final parsedDate = DateTime.tryParse(pendingDate);
-          if (parsedDate == null ||
-              DateTime.now().difference(parsedDate).inDays > 7) {
-            await prefs.remove('pending_first_call_v2');
-          }
-        }
-      } catch (_) {
-        await prefs.remove('pending_first_call_v2');
+    // Never wipe transient tracking keys if today currently has an active call!
+    final todaySession = await rescueStorage.getSessionForDate(todayDate);
+    final hasActiveTodaySession = todaySession?.isActiveCall == true;
+
+    if (!hasActiveTodaySession) {
+      const trackingKeys = [
+        'active_route_id',
+        'last_checkpoint_time',
+        'last_checkpoint_lat',
+        'last_checkpoint_lon',
+        'checkpoint_count',
+        'session_checkpoints_history',
+        'route_start_time',
+        'route_end_time',
+        'first_point_time',
+        'first_point_lat',
+        'first_point_lon',
+        'last_point_time',
+        'last_point_lat',
+        'last_point_lon',
+        'last_flush_time',
+        _lastFlushFailedKey,
+        _flushLockKey,
+      ];
+      for (final key in trackingKeys) {
+        await prefs.remove(key);
       }
+    } else {
+      // Only clear stale locks while keeping today's live session intact.
+      await prefs.remove(_flushLockKey);
     }
 
-    final rawActiveFirstCache = prefs.getString('active_first_call_cache_v1');
-    if (rawActiveFirstCache != null && rawActiveFirstCache.isNotEmpty) {
-      try {
-        final cacheMap = jsonDecode(rawActiveFirstCache) as Map<String, dynamic>;
-        if (cacheMap['date'] != todayDate) {
-          await prefs.remove('active_first_call_cache_v1');
-        }
-      } catch (_) {
-        await prefs.remove('active_first_call_cache_v1');
-      }
-    }
-
-    // Clear active session tracking state keys so today starts fresh.
-    const trackingKeys = [
-      'active_route_id',
-      'last_checkpoint_time',
-      'last_checkpoint_lat',
-      'last_checkpoint_lon',
-      'checkpoint_count',
-      'session_checkpoints_history',
-      'route_start_time',
-      'route_end_time',
-      'first_point_time',
-      'first_point_lat',
-      'first_point_lon',
-      'last_point_time',
-      'last_point_lat',
-      'last_point_lon',
-      'last_flush_time',
-      _lastFlushFailedKey,
-      _flushLockKey,
-    ];
-    for (final key in trackingKeys) {
-      await prefs.remove(key);
-    }
-
-    // Purge expired (>7d) or mismatched checkpoints while keeping valid
-    // unuploaded batches for retry.
-    await purgeStaleLocalCheckpoints(prefs, todayDate);
-    final remaining = prefs.getStringList(_batchPrefsKey) ?? [];
-    await prefs.setInt('batch_pending_count', remaining.length);
+    // Purge only expired (>7d) or date-mismatched items while preserving all
+    // recent unuploaded offline captures.
+    await rescueStorage.purgeExpiredData();
 
     // Clean up old cached image files (> 7 days) from app-private storage.
     await _cleanupOldCallImages();
 
     debugPrint(
-      '[BackgroundLocationService] cleanupStaleSession complete for $todayDate.',
+      '[BackgroundLocationService] cleanupStaleSession complete for $todayDate (activeToday=$hasActiveTodaySession).',
     );
   }
 
@@ -1007,7 +723,15 @@ class BackgroundLocationService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
 
-    // First attempt to flush any pending data before cleaning up on update.
+    // First migrate any legacy queues and check whether today has an active
+    // session so we never wipe live tracking or offline queues across an update.
+    final rescueStorage = OfflineRescueStorageService();
+    await rescueStorage.migrateLegacySharedPreferences(prefs);
+    final todayDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final hasActiveTodaySession =
+        await rescueStorage.hasActiveCallForDate(todayDate);
+
+    // Best-effort quick rescue before cleaning transient keys.
     try {
       await flushPendingBatch(prefs).timeout(const Duration(seconds: 8));
     } catch (_) {}
@@ -1015,10 +739,11 @@ class BackgroundLocationService {
     await prefs.reload();
 
     // Keys to ALWAYS preserve — never delete these.
-    // Includes actual ActivationService, AuthProvider, CompanyBrandingProvider,
-    // and TelemetryService keys.
-    const preserveKeys = <String>{
+    // Includes ActivationService, AuthProvider, CompanyBrandingProvider,
+    // ItemMasterdataService, OfflineRescue, and TelemetryService keys.
+    final preserveKeys = <String>{
       'cached_app_user',
+      'cached_user_company_id_v1',
       'company_code_activated',
       'company_code_activation_lease_key',
       'company_code_activation_checked_at_ms',
@@ -1030,13 +755,25 @@ class BackgroundLocationService {
       'has_migrated_v216',
       'has_migrated_v219',
       'last_app_version',
-      // Also preserve any unuploaded call/checkpoint/transaction queues across updates
+      // Preserve offline rescue & transaction metadata across updates
       'pending_first_call_v2',
       'active_first_call_cache_v1',
       _batchPrefsKey,
       'batch_pending_count',
       'pending_transactions_count_v1',
       'virtual_printer_enabled_v1',
+      if (hasActiveTodaySession) ...[
+        'active_route_id',
+        'route_start_time',
+        'first_point_time',
+        'first_point_lat',
+        'first_point_lon',
+        'last_checkpoint_time',
+        'last_checkpoint_lat',
+        'last_checkpoint_lon',
+        'checkpoint_count',
+        'session_checkpoints_history',
+      ],
     };
 
     final allKeys = prefs.getKeys().toList();
@@ -1045,6 +782,8 @@ class BackgroundLocationService {
       if (preserveKeys.contains(key)) continue;
       if (key.startsWith('flutter.')) continue;
       if (key.startsWith('company_branding_')) continue;
+      if (key.startsWith('item_masterdata_last_sync_v1_')) continue;
+      if (key.startsWith('offline_rescue_')) continue;
       await prefs.remove(key);
       removedCount++;
     }
@@ -1058,63 +797,69 @@ class BackgroundLocationService {
     debugPrint('[BackgroundLocationService] cleanupAllTransientData complete.');
   }
 
-  /// Self-service "Repair & Sync App State" action that replaces the manual
-  /// Android "Clear Data & Cache" workaround.
+  /// Non-destructive "Rescue & Sync Offline Data" action that replaces the
+  /// manual Android "Clear Data & Cache" workaround.
   ///
-  /// 1. Checks internet connectivity.
-  /// 2. If online, flushes `pending_first_call_v2`, `batched_checkpoints_v2`,
-  ///    and legacy `pending_checkpoints_v1` to Firestore.
-  /// 3. Stops any stuck background service instance.
-  /// 4. Resets corrupted local tracking locks/state while strictly preserving
-  ///    Firebase Auth (`cached_app_user`) and Company Activation keys.
+  /// 1. Releases any stuck sync/flush locks without deleting any pending data.
+  /// 2. Runs the full chunked rescue pipeline (First Call → Checkpoints →
+  ///    Transactions → Last Call) when real internet is available.
+  /// 3. Cleans ONLY stale prior-day tracking keys — NEVER wipes an active today
+  ///    call or unsynced offline data, and preserves Auth & Activation.
   static Future<Map<String, dynamic>> repairAndSyncAppState() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.reload();
-
-    // Release any stuck flush lock first.
-    await prefs.remove(_flushLockKey);
+    await OfflineRescueSyncService.releaseStuckSyncLock();
     _isFlushing = false;
 
-    final isOnline = await ConnectivityCheckService.hasInternetConnection();
-    bool flushedFirstCall = false;
+    final rescueResult = await OfflineRescueSyncService().runRescue(
+      forceReleaseLock: true,
+    );
 
-    if (isOnline) {
-      final hadPendingFirst =
-          (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
-      await flushPendingBatch(prefs);
-      await prefs.reload();
-      if (hadPendingFirst &&
-          (prefs.getString('pending_first_call_v2') ?? '').isEmpty) {
-        flushedFirstCall = true;
-      }
-
+    if (rescueResult.online) {
       try {
         final fs = FirestoreService();
         await CheckpointQueueService().flush(fs.appendRouteCheckpoint);
       } catch (_) {}
-
       try {
         await TransactionSyncService().flushPendingTransactions();
       } catch (_) {}
     }
 
-    try {
-      await stopTracking();
-    } catch (_) {}
-
     final todayDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    await cleanupStaleSession(todayDate);
-    await prefs.reload();
+    final todaySession =
+        await OfflineRescueStorageService().getSessionForDate(todayDate);
 
-    final remainingBatch = (prefs.getStringList(_batchPrefsKey) ?? []).length;
-    final hasRemainingFirstCall =
-        (prefs.getString('pending_first_call_v2') ?? '').isNotEmpty;
+    // Only stop & clean stale prior-day background tracking when today does NOT
+    // have an active call!
+    if (todaySession?.isActiveCall != true) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.reload();
+        final startStr = prefs.getString('route_start_time');
+        final parsedStart = startStr != null ? DateTime.tryParse(startStr) : null;
+        final isStalePriorDay = parsedStart != null &&
+            DateFormat('yyyy-MM-dd').format(parsedStart) != todayDate;
+        if (isStalePriorDay) {
+          await stopTracking();
+          await cleanupStaleSession(todayDate);
+        }
+      } catch (_) {}
+    }
+
+    final summary = await OfflineRescueStorageService().getPendingSummary();
 
     return <String, dynamic>{
-      'online': isOnline,
-      'flushedFirstCall': flushedFirstCall,
-      'remainingCheckpoints': remainingBatch,
-      'hasPendingFirstCall': hasRemainingFirstCall,
+      'online': rescueResult.online,
+      'flushedFirstCall': rescueResult.uploadedFirstCalls > 0,
+      'uploadedFirstCalls': rescueResult.uploadedFirstCalls,
+      'uploadedCheckpoints': rescueResult.uploadedCheckpoints,
+      'uploadedTransactions': rescueResult.uploadedTransactions,
+      'uploadedLastCalls': rescueResult.uploadedLastCalls,
+      'remainingCheckpoints': summary.totalPendingCheckpoints,
+      'remainingTransactions': summary.totalPendingTransactions,
+      'hasPendingFirstCall': summary.totalPendingFirstCalls > 0,
+      'hasPendingLastCall': summary.totalPendingLastCalls > 0,
+      'totalRemaining': summary.totalPendingItems,
+      'errors': rescueResult.errors,
+      'warnings': rescueResult.warnings,
     };
   }
 
@@ -1130,8 +875,25 @@ class BackgroundLocationService {
       final cutoff = DateTime.now().subtract(Duration(days: retentionDays));
       int deleted = 0;
 
+      // Never delete any image file still referenced by a pending offline call.
+      final protectedPaths = <String>{};
+      try {
+        final pendingCalls =
+            await OfflineRescueStorageService().getPendingCalls();
+        for (final call in pendingCalls) {
+          if (call.localImagePath != null && call.localImagePath!.isNotEmpty) {
+            protectedPaths.add(call.localImagePath!);
+          }
+          if (call.stampedLocalImagePath != null &&
+              call.stampedLocalImagePath!.isNotEmpty) {
+            protectedPaths.add(call.stampedLocalImagePath!);
+          }
+        }
+      } catch (_) {}
+
       await for (final entity in callImagesDir.list()) {
         if (entity is File) {
+          if (protectedPaths.contains(entity.path)) continue;
           try {
             final stat = await entity.stat();
             if (stat.modified.isBefore(cutoff)) {

@@ -372,6 +372,16 @@ flutter build apk
 
 ## Changelog
 
+### v3.1.2 — December 8, 2026
+
+- **Offline Data Rescue & Chunked Checkpoint Upload (Android — Fixes #6)**:
+  - Added durable, OS-file-locked offline storage (`OfflineRescueStorageService` in `appDocs/offline_sync/`) shared across Main UI, Background Service, and PDF Invoice Overlay isolates (survives Android "Clear Cache" and auto-migrates legacy `SharedPreferences` queues).
+  - Built `OfflineRescueSyncService` to verify real HTTP 204 connectivity and Firebase Auth readiness before Firestore writes, reconcile server `routeId` by `(salesmanId, date)`, compact stationary `<15m` checkpoint dwells (preserving arrival & departure timestamps), upload checkpoints in chunks (`35` per write with adaptive halving `35 → 15 → 5 → 1` and per-chunk persistence), preserve pending calls even if a local photo is missing, and sync in strict order: **First Call → Checkpoints → Transactions → Last Call**.
+  - Added full **Offline Last Call** capture ("Continue Offline" and "Save Offline" upload fallback), prominent **Pending Offline Data** banner and live **Offline Data Rescue** modal sheet on `SalesmanHomeScreen`, `"Saved Offline • Pending Upload"` chips on First/Last Call timeline cards, automatic reconnect rescue, non-destructive Troubleshooting/Debug rescue, and **Export Backup (JSON)** + **Reset Sync Lock** in Debug Dashboard.
+- **Offline Active-Call Fix & Hostile-Network Survivability Hardening**:
+  - Fixed offline First Call recognition across Main, Background, and PDF Overlay isolates (`hasActiveCallForDate` now enforces the strict First Call → Last Call window using durable local sessions), fixed `_saveActiveFirstCallCache()` `DateTime` JSON crash, prevented empty Firestore offline cache from wiping today's active call, and prevented offline pull-to-refresh from clearing `AuthProvider.currentUser`.
+  - Preserved local activation during transient Cloud Functions outages (`deadline-exceeded`, `internal`, `unknown`, `aborted`) within the 20-day offline grace window; deferred OTA `ForceUpdateScreen` on cold boot while an active call or pending offline data exists; made FCM push binding non-fatal; parallelized HTTP 204 connectivity probes (`12s → 3s`); eliminated offline SFA PDF overlay stalls; added tiered indoor/rural GPS acquisition (`high → medium → recent lastKnown`) with 150m offline accuracy tolerance; protected cached `companyId`, active tracking, and pending call photos during post-update cleanup; capped data-usage telemetry to top 15 apps; and made the Booking Agile card offline-resilient.
+
 ### v3.1.1 — December 3, 2026
 
 - **Multi-UOM SFA PDF Parsing Fix**:

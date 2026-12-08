@@ -597,13 +597,16 @@ class FirestoreService {
 
   Future<List<SalesRoute>> getRoutesBySalesman(
     String salesmanId,
-    String date,
-  ) async {
-    final querySnapshot = await _firebaseService.firestore
+    String date, {
+    bool serverOnly = false,
+  }) async {
+    final query = _firebaseService.firestore
         .collection('routes')
         .where('salesmanId', isEqualTo: salesmanId)
-        .where('date', isEqualTo: date)
-        .get();
+        .where('date', isEqualTo: date);
+    final querySnapshot = serverOnly
+        ? await query.get(const GetOptions(source: Source.server))
+        : await query.get();
 
     return querySnapshot.docs
         .map((doc) => SalesRoute.fromMap(doc.data(), routeId: doc.id))
@@ -628,6 +631,7 @@ class FirestoreService {
     String routeId,
     List<RouteCheckpoint> checkpoints, {
     String? expectedRouteDate,
+    Duration timeout = const Duration(seconds: 20),
   }) async {
     if (checkpoints.isEmpty) return;
 
@@ -645,13 +649,13 @@ class FirestoreService {
     // 1. Saves 1 Firestore Read per batch upload (keeping the project well within
     //    the Firebase Spark Free Tier quota for 50+ salesmen).
     // 2. Natively throws FirebaseException(code: 'not-found') if the route doc
-    //    has not been created yet (e.g., pending_first_call_v2 still waiting),
-    //    so flushPendingBatch() keeps the checkpoints safely queued.
+    //    has not been created yet (e.g., pending First Call still waiting),
+    //    so offline rescue keeps the checkpoints safely queued.
     await docRef.update({
       'checkpoints': FieldValue.arrayUnion(
         validCheckpoints.map((c) => c.toMap()).toList(),
       ),
-    }).timeout(const Duration(seconds: 12));
+    }).timeout(timeout);
   }
 
   /// Deduplicates a raw Firestore `transactions` list by `RouteTransaction.dedupeKey`,

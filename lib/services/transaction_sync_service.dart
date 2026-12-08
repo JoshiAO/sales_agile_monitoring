@@ -13,6 +13,7 @@ import 'package:compact_sales_monitoring/services/connectivity_check_service.dar
 import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
@@ -80,42 +81,22 @@ class TransactionSyncService {
        _bookletStorage = bookletStorage ?? SiBookletStorageService(),
        _itemMasterdata = itemMasterdata ?? ItemMasterdataService();
 
-  /// Checks `SharedPreferences` (cross-isolate safe via `reload()`) to determine
-  /// whether the salesman currently has an active call (First Call started, online
-  /// or offline) for [routeDate] (`YYYY-MM-DD`).
-  static Future<bool> hasActiveCallForDate(String routeDate) async {
+  /// Checks the durable cross-isolate session store (with legacy
+  /// `SharedPreferences` fallback) to determine whether the salesman currently
+  /// has an active call — First Call started (online or offline) and Last Call
+  /// NOT yet taken — for [routeDate] (`YYYY-MM-DD`).
+  static Future<bool> hasActiveCallForDate(
+    String routeDate, {
+    OfflineRescueStorageService? rescueStorage,
+  }) async {
     if (kIsWeb) return false;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-
-      final activeRouteId = prefs.getString('active_route_id');
-      final routeStartStr = prefs.getString('route_start_time');
-      if (activeRouteId != null &&
-          activeRouteId.trim().isNotEmpty &&
-          routeStartStr != null &&
-          routeStartStr.trim().isNotEmpty) {
-        final parsedStart = DateTime.tryParse(routeStartStr);
-        if (parsedStart != null &&
-            DateFormat('yyyy-MM-dd').format(parsedStart) == routeDate) {
-          return true;
-        }
-      }
-
-      final pendingFirstCallRaw = prefs.getString('pending_first_call_v2') ?? '';
-      if (pendingFirstCallRaw.isNotEmpty) {
-        try {
-          final map = jsonDecode(pendingFirstCallRaw) as Map<String, dynamic>;
-          final pendingDate = (map['date'] as String?)?.trim();
-          if (pendingDate == routeDate) {
-            return true;
-          }
-        } catch (_) {}
-      }
+      final storage = rescueStorage ?? OfflineRescueStorageService();
+      return await storage.hasActiveCallForDate(routeDate);
     } catch (e) {
       debugPrint('[TransactionSyncService] hasActiveCallForDate error: $e');
+      return false;
     }
-    return false;
   }
 
   /// Returns `true` if the parsed invoice date matches [referenceNow]'s local calendar day.
@@ -138,9 +119,14 @@ class TransactionSyncService {
   }) async {
     final now = DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(now);
+    // Read local masterdata cache immediately (zero network stall in offline/dead-SIM mode)
+    // and trigger a background refresh if stale.
     final itemLookup = await _itemMasterdata
-        .getLookupMapForParsing(syncIfStale: true)
+        .getLookupMapForParsing(syncIfStale: false)
         .catchError((_) => const <String, String>{});
+    unawaited(
+      _itemMasterdata.syncIfNeeded().catchError((_) => null),
+    );
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
       capturedAt: now,
@@ -303,9 +289,14 @@ class TransactionSyncService {
     final now = DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(now);
     final snapshot = await captureDeviceSnapshot();
+    // Read local masterdata cache immediately (zero network stall in offline/dead-SIM mode)
+    // and trigger a background refresh if stale.
     final itemLookup = await _itemMasterdata
-        .getLookupMapForParsing(syncIfStale: true)
+        .getLookupMapForParsing(syncIfStale: false)
         .catchError((_) => const <String, String>{});
+    unawaited(
+      _itemMasterdata.syncIfNeeded().catchError((_) => null),
+    );
 
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
@@ -406,7 +397,16 @@ class TransactionSyncService {
       debugPrint('[TransactionSyncService] PDF generation failed (non-fatal): $e');
     }
 
-    final uploadedIds = await flushPendingTransactions();
+    // Best-effort fast upload (3s UI budget) so the Sales Invoice PDF overlay
+    // opens promptly even on dead/zero-balance SIMs; slow uploads continue
+    // safely via Offline Rescue.
+    Set<String> uploadedIds = const <String>{};
+    try {
+      uploadedIds = await flushPendingTransactions().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>{},
+      );
+    } catch (_) {}
     final uploadedNow = uploadedIds.contains(saveResult.transaction.transactionId);
 
     final refreshedList = await _storage.getTransactionsForDate(
@@ -514,13 +514,24 @@ class TransactionSyncService {
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
+      final rescueStorage = OfflineRescueStorageService();
+
+      final pendingFirstCallDates = <String>{};
+      final pendingCalls = await rescueStorage.getPendingCalls();
+      for (final call in pendingCalls) {
+        if (call.isFirst && call.date.isNotEmpty) {
+          pendingFirstCallDates.add(call.date);
+        }
+      }
 
       final pendingFirstCallRaw = prefs.getString('pending_first_call_v2') ?? '';
-      String? pendingFirstCallDate;
       if (pendingFirstCallRaw.isNotEmpty) {
         try {
           final map = jsonDecode(pendingFirstCallRaw) as Map<String, dynamic>;
-          pendingFirstCallDate = map['date'] as String?;
+          final pendingDate = map['date'] as String?;
+          if (pendingDate != null && pendingDate.isNotEmpty) {
+            pendingFirstCallDates.add(pendingDate);
+          }
         } catch (_) {}
       }
 
@@ -545,13 +556,19 @@ class TransactionSyncService {
         if (knownRouteId != null && knownRouteDate == routeDate) {
           return knownRouteId;
         }
+        final session = await rescueStorage.getSessionForDate(routeDate);
+        if (session != null &&
+            session.routeId.isNotEmpty &&
+            session.firstCallSynced) {
+          return session.routeId;
+        }
         if (activeRouteId != null && activeRouteDate == routeDate) {
           return activeRouteId;
         }
         if (currentUid != null) {
           try {
             final routes = await _firestore
-                .getRoutesBySalesman(currentUid, routeDate)
+                .getRoutesBySalesman(currentUid, routeDate, serverOnly: true)
                 .timeout(const Duration(seconds: 10));
             if (routes.isNotEmpty) {
               return routes.first.routeId;
@@ -576,7 +593,7 @@ class TransactionSyncService {
         final batch = entry.value;
 
         // If First Call for this day is still queued offline, keep transactions pending.
-        if (pendingFirstCallDate == routeDate) {
+        if (pendingFirstCallDates.contains(routeDate)) {
           continue;
         }
 
@@ -609,7 +626,7 @@ class TransactionSyncService {
       // 2. Flush in-place updates for already-uploaded transactions (e.g. offline voids)
       //    using upsertRouteTransaction so arrayUnion never creates duplicates!
       for (final dirtyTx in dirtyUpdates) {
-        if (pendingFirstCallDate == dirtyTx.routeDate) continue;
+        if (pendingFirstCallDates.contains(dirtyTx.routeDate)) continue;
         final targetRouteId = await resolveRouteIdForDate(
           dirtyTx.routeDate,
           preferredRouteId: dirtyTx.uploadedRouteId,
