@@ -17,7 +17,7 @@ import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart'
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/transaction_import_dialog.dart';
-import 'package:compact_sales_monitoring/widgets/transactions_analytics_view.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _SalesmanSortOption {
   nameAsc,
@@ -58,8 +58,6 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
   Map<String, List<SalesRoute>> _routesBySalesman = {};
   Map<String, int> _duplicateCountBySalesman = {};
   String? _selectedSalesmanId;
-  bool _isAnalyticsMode = false;
-  int _analyticsRefreshNonce = 0;
   bool _isLoading = true;
   bool _isExporting = false;
   bool _isCleaningDuplicates = false;
@@ -766,64 +764,77 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                               width: isSelected ? 1.5 : 1.0,
                             ),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      _displayName(salesman),
+                              UserAvatar(
+                                profilePicUrl: salesman.profilePic,
+                                displayName: _displayName(salesman),
+                                radius: 20,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            _displayName(salesman),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                              fontSize: 13.5,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: txs.isNotEmpty
+                                                ? Colors.teal.shade50
+                                                : Colors.grey.shade100,
+                                            borderRadius: BorderRadius.circular(999),
+                                          ),
+                                          child: Text(
+                                            '${txs.length}',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                              color: txs.isNotEmpty
+                                                  ? Colors.teal.shade800
+                                                  : Colors.grey.shade600,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      salesman.email,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 13.5,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 7,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: txs.isNotEmpty
-                                          ? Colors.teal.shade50
-                                          : Colors.grey.shade100,
-                                      borderRadius: BorderRadius.circular(999),
-                                    ),
-                                    child: Text(
-                                      '${txs.length}',
                                       style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w700,
-                                        color: txs.isNotEmpty
-                                            ? Colors.teal.shade800
-                                            : Colors.grey.shade600,
+                                        fontSize: 11.5,
+                                        color: Colors.grey.shade600,
                                       ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                salesman.email,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: Colors.grey.shade600,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                '₱${_moneyFormat.format(totalSales)}',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.teal.shade800,
+                                    const SizedBox(height: 5),
+                                    Text(
+                                      '₱${_moneyFormat.format(totalSales)}',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.teal.shade800,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ],
@@ -870,27 +881,40 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    activeSalesman == null
-                        ? 'Select a Salesman'
-                        : _displayName(activeSalesman),
-                    style: const TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
+                  if (activeSalesman != null) ...[
+                    UserAvatar(
+                      profilePicUrl: activeSalesman.profilePic,
+                      displayName: _displayName(activeSalesman),
+                      radius: 22,
                     ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    activeSalesman == null
-                        ? _dateRangeLabel()
-                        : '${activeSalesman.email}  •  ${_dateRangeLabel()}',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: Colors.grey.shade600,
-                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        activeSalesman == null
+                            ? 'Select a Salesman'
+                            : _displayName(activeSalesman),
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        activeSalesman == null
+                            ? _dateRangeLabel()
+                            : '${activeSalesman.email}  •  ${_dateRangeLabel()}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.grey.shade600,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -1500,7 +1524,6 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
       );
     }
 
-    final currentUser = context.watch<AuthProvider>().currentUser;
     final visibleSalesmen = _sortedFilteredSalesmen(
       _coveredSalesmen,
       query: _searchQuery,
@@ -1512,55 +1535,20 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          _isAnalyticsMode ? 'Transactions Analytics' : 'Transactions',
-        ),
+        title: const Text('Transactions'),
         actions: [
-          if (!_isAnalyticsMode) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: OutlinedButton.icon(
-                onPressed: _showDateSelectionDialog,
-                icon: const Icon(Icons.date_range, size: 18),
-                label: Text(_dateRangeLabel()),
-              ),
-            ),
-            const SizedBox(width: 8),
-          ],
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Tooltip(
-              message: _isAnalyticsMode
-                  ? 'Switch to Transactions'
-                  : 'Switch to Analytics',
-              child: FilledButton.tonalIcon(
-                onPressed: () {
-                  setState(() => _isAnalyticsMode = !_isAnalyticsMode);
-                },
-                icon: Icon(
-                  _isAnalyticsMode
-                      ? Icons.receipt_long_outlined
-                      : Icons.analytics_outlined,
-                  size: 18,
-                ),
-                label: Text(_isAnalyticsMode ? 'Transactions' : 'Analytics'),
-              ),
+            child: OutlinedButton.icon(
+              onPressed: _showDateSelectionDialog,
+              icon: const Icon(Icons.date_range, size: 18),
+              label: Text(_dateRangeLabel()),
             ),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 8),
           IconButton(
-            tooltip: _isAnalyticsMode
-                ? 'Refresh Analytics'
-                : 'Refresh Transactions',
-            onPressed: _isLoading
-                ? null
-                : () {
-                    if (_isAnalyticsMode) {
-                      setState(() => _analyticsRefreshNonce++);
-                    } else {
-                      _loadData();
-                    }
-                  },
+            tooltip: 'Refresh Transactions',
+            onPressed: _isLoading ? null : _loadData,
             icon: const Icon(Icons.refresh),
           ),
           const SizedBox(width: 8),
@@ -1586,20 +1574,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                     ],
                   ),
                 )
-              : (_isAnalyticsMode && currentUser != null)
-                  ? TransactionsAnalyticsView(
-                      currentUser: currentUser,
-                      coveredSalesmen: _coveredSalesmen,
-                      initialSalesmanId: _selectedSalesmanId,
-                      initialDate: _endDate,
-                      refreshNonce: _analyticsRefreshNonce,
-                      onSelectedSalesmanChanged: (uid) {
-                        if (uid != null && uid != _selectedSalesmanId) {
-                          setState(() => _selectedSalesmanId = uid);
-                        }
-                      },
-                    )
-                  : LayoutBuilder(
+              : LayoutBuilder(
                   builder: (context, constraints) {
                     if (constraints.maxWidth < 760) {
                       return Column(

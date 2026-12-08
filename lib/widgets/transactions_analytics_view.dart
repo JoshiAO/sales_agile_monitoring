@@ -21,6 +21,8 @@ import 'package:compact_sales_monitoring/services/transactions_analytics_pdf_ser
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 import 'package:compact_sales_monitoring/widgets/analytics_hierarchy_explorer_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/analytics_scope_selector_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _MapHighlightMode { sales, prodCalls }
 enum _ExportFormat { png, pdf, excel }
@@ -87,14 +89,16 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   GeoHierarchyData? _geoHierarchy;
   bool _referencesLoaded = false;
 
-  // Supervisors map (for Managers & Superusers team selector when All Salesmen is chosen)
-  Map<String, String> _supervisorNames = const {};
+  // Supervisors map (full AppUser so we have supervisor profilePic avatars)
+  Map<String, AppUser> _supervisorsById = const {};
   bool _supervisorsLoaded = false;
 
   late DateTime _selectedMonth;
   late int _selectedWeek;
   late String _selectedSalesmanKey; // salesman uid OR _allSalesmenSentinel
   String _selectedTeamSupervisorId = _allTeamsSentinel;
+  AnalyticsSalesmanFilter _salesmanFilter = AnalyticsSalesmanFilter.all;
+  AnalyticsSalesmanSort _salesmanSort = AnalyticsSalesmanSort.salesDesc;
 
   _MapHighlightMode _mapMode = _MapHighlightMode.sales;
   AnalyticsBarangayHotspot? _selectedHotspot;
@@ -134,7 +138,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     return list;
   }
 
-  List<AppUser> get _activeScopeSalesmen {
+  List<AppUser> get _baseTeamScopeSalesmen {
     if (_selectedSalesmanKey != _allSalesmenSentinel) {
       return _sortedSalesmen
           .where((s) => s.uid == _selectedSalesmanKey)
@@ -148,22 +152,23 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     return _sortedSalesmen;
   }
 
-  List<MapEntry<String, String>> get _availableTeams {
-    final supIds = <String>{};
-    for (final s in widget.coveredSalesmen) {
-      final sid = s.supervisorId?.trim() ?? '';
-      if (sid.isNotEmpty) supIds.add(sid);
+  /// Resolves the avatar user to show beside the active scope title:
+  /// - Single salesman -> that salesman's avatar
+  /// - Team (Supervisor) -> that supervisor's avatar (or logged-in supervisor's own avatar)
+  /// - All Salesmen -> null (no avatar)
+  AppUser? get _activeHeaderAvatarUser {
+    if (_selectedSalesmanKey != _allSalesmenSentinel) {
+      return _sortedSalesmen
+          .where((s) => s.uid == _selectedSalesmanKey)
+          .firstOrNull;
     }
-    final list = supIds
-        .map(
-          (id) => MapEntry<String, String>(
-            id,
-            _supervisorNames[id] ?? 'Team ($id)',
-          ),
-        )
-        .toList()
-      ..sort((a, b) => a.value.toLowerCase().compareTo(b.value.toLowerCase()));
-    return list;
+    if (_canFilterByTeam && _selectedTeamSupervisorId != _allTeamsSentinel) {
+      return _supervisorsById[_selectedTeamSupervisorId];
+    }
+    if (widget.currentUser.role == UserRole.supervisor) {
+      return widget.currentUser;
+    }
+    return null;
   }
 
   @override
@@ -179,7 +184,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
         widget.coveredSalesmen.any((s) => s.uid == initId)) {
       _selectedSalesmanKey = initId;
     } else if (widget.coveredSalesmen.isNotEmpty) {
-      _selectedSalesmanKey = _sortedSalesmen.first.uid;
+      _selectedSalesmanKey = _allSalesmenSentinel;
     } else {
       _selectedSalesmanKey = _allSalesmenSentinel;
     }
@@ -207,8 +212,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             )
           : await _firestore.getUsersByRole(UserRole.supervisor);
       if (!mounted) return;
-      _supervisorNames = {
-        for (final u in sups) u.uid: _userLabel(u),
+      _supervisorsById = {
+        for (final u in sups) u.uid: u,
       };
     } catch (_) {
       // Non-blocking fallback
@@ -252,7 +257,6 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   }
 
   Future<void> _loadCurrentScope({bool forceRefresh = false}) async {
-    final scopeSalesmen = _activeScopeSalesmen;
     final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
       _selectedMonth,
       _selectedWeek,
@@ -279,7 +283,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
           ? (_weekCache[weekKey] = _WeekCacheEntry())
           : _weekCache.putIfAbsent(weekKey, () => _WeekCacheEntry());
 
-      final missingIds = scopeSalesmen
+      // Preload all covered salesmen for this week ONCE into _weekCache so
+      // opening the Salesman & Team Selector Modal and slicing/sorting costs 0 extra reads.
+      final missingIds = _sortedSalesmen
           .map((s) => s.uid)
           .where((id) => !cache.loadedSalesmanIds.contains(id))
           .toList();
@@ -321,42 +327,105 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     }
   }
 
+  List<AnalyticsSalesmanQuickStat> _buildQuickStatsForWeek(
+    _WeekCacheEntry cache,
+    List<DateTime> weekDays,
+  ) {
+    final full = TransactionsAnalyticsService.compute(
+      salesmen: _sortedSalesmen,
+      weekDays: weekDays,
+      routes: cache.routes,
+      targets: cache.targets,
+      scopeTitle: '',
+      scopeSubtitle: '',
+    );
+    return full.salesmanRows
+        .map(
+          (row) => AnalyticsSalesmanQuickStat(
+            salesman: row.salesman,
+            weeklySales: row.totalActualStt,
+            weeklyTargetStt: row.totalTargetStt,
+            weeklyProdCalls: row.totalActualProdCalls,
+            invoiceCount: row.totalInvoices,
+          ),
+        )
+        .toList();
+  }
+
   void _recomputeSnapshot({
     required _WeekCacheEntry cache,
     required List<DateTime> weekDays,
   }) {
-    final scopeSalesmen = _activeScopeSalesmen;
+    final baseSalesmen = _baseTeamScopeSalesmen;
     final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
       _selectedMonth,
       _selectedWeek,
     );
 
+    List<AppUser> effectiveSalesmen = baseSalesmen;
+    bool preserveOrder = false;
+
+    if (_selectedSalesmanKey == _allSalesmenSentinel) {
+      final quickByUid = {
+        for (final st in _buildQuickStatsForWeek(cache, weekDays))
+          st.salesman.uid: st,
+      };
+      final scopedStats = baseSalesmen
+          .map(
+            (s) =>
+                quickByUid[s.uid] ??
+                AnalyticsSalesmanQuickStat(
+                  salesman: s,
+                  weeklySales: 0,
+                  weeklyTargetStt: 0,
+                  weeklyProdCalls: 0,
+                  invoiceCount: 0,
+                ),
+          )
+          .where((st) => st.matchesFilter(_salesmanFilter))
+          .toList()
+        ..sort((a, b) => AnalyticsSalesmanQuickStat.compare(a, b, _salesmanSort));
+      effectiveSalesmen = scopedStats.map((st) => st.salesman).toList();
+      preserveOrder = true;
+    }
+
     String title;
     String subtitle;
+    final filterTag = (_selectedSalesmanKey == _allSalesmenSentinel &&
+            _salesmanFilter != AnalyticsSalesmanFilter.all)
+        ? '  •  ${analyticsFilterLabel(_salesmanFilter)}'
+        : '';
+
     if (_selectedSalesmanKey != _allSalesmenSentinel &&
-        scopeSalesmen.length == 1) {
-      final s = scopeSalesmen.first;
+        effectiveSalesmen.length == 1) {
+      final s = effectiveSalesmen.first;
       title = _userLabel(s);
       subtitle = '${s.email}  •  $weekLabel';
     } else if (_canFilterByTeam &&
         _selectedTeamSupervisorId != _allTeamsSentinel) {
-      final teamName =
-          _supervisorNames[_selectedTeamSupervisorId] ?? 'Selected Team';
-      title = 'All Salesmen — $teamName';
-      subtitle = '${scopeSalesmen.length} Van Ex-Truck salesman(s)  •  $weekLabel';
+      final sup = _supervisorsById[_selectedTeamSupervisorId];
+      final teamName = sup != null ? _userLabel(sup) : 'Selected Team';
+      title = '$teamName Team';
+      subtitle =
+          '${effectiveSalesmen.length} salesman(s)$filterTag  •  $weekLabel';
+    } else if (widget.currentUser.role == UserRole.supervisor) {
+      title = '${_userLabel(widget.currentUser)} Team';
+      subtitle =
+          '${effectiveSalesmen.length} salesman(s)$filterTag  •  $weekLabel';
     } else {
-      title = 'All Salesmen (${scopeSalesmen.length})';
-      subtitle = 'All Covered Teams  •  $weekLabel';
+      title = 'All Salesmen (${effectiveSalesmen.length})';
+      subtitle = 'All Covered Teams$filterTag  •  $weekLabel';
     }
 
     final snapshot = TransactionsAnalyticsService.compute(
-      salesmen: scopeSalesmen,
+      salesmen: effectiveSalesmen,
       weekDays: weekDays,
       routes: cache.routes,
       targets: cache.targets,
       bookletRegistry: _bookletRegistry,
       customerMasterdata: _customerMasterdata,
       geoHierarchy: _geoHierarchy,
+      preserveSalesmenOrder: preserveOrder,
       scopeTitle: title,
       scopeSubtitle: subtitle,
     );
@@ -369,6 +438,51 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _fitMapToPins(snapshot);
     });
+  }
+
+  Future<void> _openScopeSelectorModal() async {
+    final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
+      _selectedMonth,
+      _selectedWeek,
+    );
+    final startStr = _dateKeyFmt.format(weekDays.first);
+    final endStr = _dateKeyFmt.format(weekDays.last);
+    final weekKey = '${startStr}_$endStr';
+    final cache = _weekCache[weekKey];
+    if (cache == null) return;
+
+    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
+      _selectedMonth,
+      _selectedWeek,
+    );
+    final quickStats = _buildQuickStatsForWeek(cache, weekDays);
+
+    final picked = await showAnalyticsScopeSelectorDialog(
+      context,
+      weekLabel: weekLabel,
+      salesmanStats: quickStats,
+      supervisorsById: _supervisorsById,
+      canFilterByTeam: _canFilterByTeam,
+      initialSalesmanId: _selectedSalesmanKey == _allSalesmenSentinel
+          ? null
+          : _selectedSalesmanKey,
+      initialTeamSupervisorId: _selectedTeamSupervisorId == _allTeamsSentinel
+          ? null
+          : _selectedTeamSupervisorId,
+      initialFilter: _salesmanFilter,
+      initialSort: _salesmanSort,
+    );
+    if (picked == null || !mounted) return;
+
+    setState(() {
+      _selectedSalesmanKey = picked.selectedSalesmanId ?? _allSalesmenSentinel;
+      _selectedTeamSupervisorId =
+          picked.selectedTeamSupervisorId ?? _allTeamsSentinel;
+      _salesmanFilter = picked.filter;
+      _salesmanSort = picked.sort;
+    });
+    widget.onSelectedSalesmanChanged?.call(picked.selectedSalesmanId);
+    _recomputeSnapshot(cache: cache, weekDays: weekDays);
   }
 
   void _fitMapToPins(TransactionsAnalyticsSnapshot snap) {
@@ -627,124 +741,98 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              // Left: Active Scope + Salesman & Team pickers
+              // Left: Active Scope Avatar + Title + Salesman/Team Modal Selector Button
               Wrap(
                 spacing: 12,
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        snap?.scopeTitle ?? 'Transactions Analytics',
-                        style: const TextStyle(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w800,
+                      if (_activeHeaderAvatarUser != null) ...[
+                        UserAvatar(
+                          profilePicUrl: _activeHeaderAvatarUser!.profilePic,
+                          displayName: _userLabel(_activeHeaderAvatarUser!),
+                          radius: 21,
                         ),
-                      ),
-                      Text(
-                        snap?.scopeSubtitle ??
-                            TransactionsAnalyticsService.formatWeekLabel(
-                              _selectedMonth,
-                              _selectedWeek,
+                        const SizedBox(width: 11),
+                      ],
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            snap?.scopeTitle ?? 'Transactions Analytics',
+                            style: const TextStyle(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w800,
                             ),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.grey.shade600,
-                        ),
+                          ),
+                          Text(
+                            snap?.scopeSubtitle ??
+                                TransactionsAnalyticsService.formatWeekLabel(
+                                  _selectedMonth,
+                                  _selectedWeek,
+                                ),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.grey.shade600,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                  SizedBox(
-                    width: 230,
-                    child: DropdownButtonFormField<String>(
-                      initialValue: _selectedSalesmanKey,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Salesman',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 9,
-                        ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
                       ),
-                      items: [
-                        DropdownMenuItem<String>(
-                          value: _allSalesmenSentinel,
-                          child: Text(
-                            'All Salesmen (${widget.coveredSalesmen.length})',
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        for (final s in _sortedSalesmen)
-                          DropdownMenuItem<String>(
-                            value: s.uid,
-                            child: Text(
-                              _userLabel(s),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                      onChanged: (val) {
-                        if (val == null || val == _selectedSalesmanKey) return;
-                        setState(() {
-                          _selectedSalesmanKey = val;
-                          if (val != _allSalesmenSentinel) {
-                            _selectedTeamSupervisorId = _allTeamsSentinel;
-                          }
-                        });
-                        widget.onSelectedSalesmanChanged?.call(
-                          val == _allSalesmenSentinel ? null : val,
-                        );
-                        _loadCurrentScope();
-                      },
+                      side: BorderSide(color: Colors.teal.shade300),
+                      foregroundColor: Colors.teal.shade900,
+                      backgroundColor: Colors.teal.shade50.withValues(
+                        alpha: 0.45,
+                      ),
+                    ),
+                    onPressed: _isLoading ? null : _openScopeSelectorModal,
+                    icon: const Icon(Icons.tune_rounded, size: 17),
+                    label: Text(
+                      _canFilterByTeam
+                          ? 'Select Salesman / Team'
+                          : 'Select Salesman',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
                   if (_selectedSalesmanKey == _allSalesmenSentinel &&
-                      _canFilterByTeam &&
-                      _availableTeams.isNotEmpty)
-                    SizedBox(
-                      width: 210,
-                      child: DropdownButtonFormField<String>(
-                        initialValue: _selectedTeamSupervisorId,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'Team (Supervisor)',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 9,
-                          ),
+                      _salesmanFilter != AnalyticsSalesmanFilter.all)
+                    InputChip(
+                      label: Text(
+                        analyticsFilterLabel(_salesmanFilter),
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
                         ),
-                        items: [
-                          const DropdownMenuItem<String>(
-                            value: _allTeamsSentinel,
-                            child: Text(
-                              'All Teams',
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                          for (final team in _availableTeams)
-                            DropdownMenuItem<String>(
-                              value: team.key,
-                              child: Text(
-                                team.value,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                        ],
-                        onChanged: (val) {
-                          if (val == null || val == _selectedTeamSupervisorId) {
-                            return;
-                          }
-                          setState(() => _selectedTeamSupervisorId = val);
-                          _loadCurrentScope();
-                        },
                       ),
+                      backgroundColor: Colors.indigo.shade50,
+                      deleteIcon: const Icon(Icons.close, size: 15),
+                      visualDensity: VisualDensity.compact,
+                      onDeleted: () {
+                        setState(
+                          () => _salesmanFilter = AnalyticsSalesmanFilter.all,
+                        );
+                        final weekDays =
+                            TransactionsAnalyticsService.daysInSelectedWeek(
+                          _selectedMonth,
+                          _selectedWeek,
+                        );
+                        final key =
+                            '${_dateKeyFmt.format(weekDays.first)}_${_dateKeyFmt.format(weekDays.last)}';
+                        final cache = _weekCache[key];
+                        if (cache != null) {
+                          _recomputeSnapshot(cache: cache, weekDays: weekDays);
+                        }
+                      },
                     ),
                 ],
               ),
@@ -1049,6 +1137,14 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
+          if (_activeHeaderAvatarUser != null) ...[
+            UserAvatar(
+              profilePicUrl: _activeHeaderAvatarUser!.profilePic,
+              displayName: _userLabel(_activeHeaderAvatarUser!),
+              radius: 26,
+            ),
+            const SizedBox(width: 14),
+          ],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

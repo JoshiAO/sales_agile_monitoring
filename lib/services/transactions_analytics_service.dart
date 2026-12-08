@@ -373,6 +373,7 @@ class TransactionsAnalyticsService {
     CompanySiRegistry? bookletRegistry,
     CustomerMasterdata? customerMasterdata,
     GeoHierarchyData? geoHierarchy,
+    bool preserveSalesmenOrder = false,
     required String scopeTitle,
     required String scopeSubtitle,
     DateTime? referenceToday,
@@ -610,12 +611,14 @@ class TransactionsAnalyticsService {
     }
 
     // Build per-salesman 7-day rows
-    final sortedSalesmen = List<AppUser>.from(salesmen)
-      ..sort(
-        (a, b) => _salesmanDisplayName(a)
-            .toLowerCase()
-            .compareTo(_salesmanDisplayName(b).toLowerCase()),
-      );
+    final sortedSalesmen = preserveSalesmenOrder
+        ? List<AppUser>.from(salesmen)
+        : (List<AppUser>.from(salesmen)
+          ..sort(
+            (a, b) => _salesmanDisplayName(a)
+                .toLowerCase()
+                .compareTo(_salesmanDisplayName(b).toLowerCase()),
+          ));
 
     final salesmanRows = <AnalyticsSalesmanWeekRow>[];
 

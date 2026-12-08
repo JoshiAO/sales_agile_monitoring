@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/screens/encoder/encoder_home_screen.dart';
+import 'package:compact_sales_monitoring/screens/shared/web_analytics_page.dart';
 import 'package:compact_sales_monitoring/screens/shared/web_transactions_page.dart';
 
 class EncoderTabsScreen extends StatefulWidget {
@@ -16,11 +17,20 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
   int _currentIndex = 0;
   String? _selectedSalesmanId;
   int _refreshTick = 0;
+  final Set<int> _visitedTabs = {0};
+
+  void _selectTab(int idx) {
+    setState(() {
+      _currentIndex = idx;
+      _visitedTabs.add(idx);
+    });
+  }
 
   void _openSalesmanTransactions(String salesmanId) {
     setState(() {
       _selectedSalesmanId = salesmanId;
       _currentIndex = 1;
+      _visitedTabs.add(1);
     });
   }
 
@@ -97,10 +107,17 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
         key: ValueKey('enc-home-$_refreshTick'),
         onOpenSalesmanTransactions: _openSalesmanTransactions,
       ),
-      WebTransactionsPage(
-        key: ValueKey('enc-tx-$_refreshTick'),
-        initialSelectedSalesmanId: _selectedSalesmanId,
-      ),
+      _visitedTabs.contains(1)
+          ? WebTransactionsPage(
+              key: ValueKey('enc-tx-$_refreshTick'),
+              initialSelectedSalesmanId: _selectedSalesmanId,
+            )
+          : const SizedBox.shrink(),
+      _visitedTabs.contains(2)
+          ? WebAnalyticsPage(
+              key: ValueKey('enc-analytics-$_refreshTick'),
+            )
+          : const SizedBox.shrink(),
     ];
 
     if (kIsWeb) {
@@ -117,8 +134,7 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
                       Expanded(
                         child: NavigationRail(
                           selectedIndex: _currentIndex,
-                          onDestinationSelected: (idx) =>
-                              setState(() => _currentIndex = idx),
+                          onDestinationSelected: _selectTab,
                           leading: _buildMenuHeader(isExpandedRail),
                           extended: isExpandedRail,
                           labelType: NavigationRailLabelType.none,
@@ -134,6 +150,11 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
                               icon: Icon(Icons.receipt_long_outlined),
                               selectedIcon: Icon(Icons.receipt_long),
                               label: Text('Transactions'),
+                            ),
+                            NavigationRailDestination(
+                              icon: Icon(Icons.analytics_outlined),
+                              selectedIcon: Icon(Icons.analytics),
+                              label: Text('Analytics'),
                             ),
                           ],
                         ),
@@ -180,7 +201,7 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
       bottomNavigationBar: BottomNavigationBar(
         type: BottomNavigationBarType.fixed,
         currentIndex: _currentIndex,
-        onTap: (idx) => setState(() => _currentIndex = idx),
+        onTap: _selectTab,
         items: const [
           BottomNavigationBarItem(
             icon: Icon(Icons.home_outlined),
@@ -191,6 +212,11 @@ class _EncoderTabsScreenState extends State<EncoderTabsScreen> {
             icon: Icon(Icons.receipt_long_outlined),
             activeIcon: Icon(Icons.receipt_long),
             label: 'Transactions',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.analytics_outlined),
+            activeIcon: Icon(Icons.analytics),
+            label: 'Analytics',
           ),
         ],
       ),

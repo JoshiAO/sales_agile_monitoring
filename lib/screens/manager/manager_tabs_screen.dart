@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/screens/shared/web_analytics_page.dart';
 import 'package:compact_sales_monitoring/screens/shared/web_transactions_page.dart';
 import 'package:compact_sales_monitoring/screens/superuser/superuser_dashboard.dart';
 import 'package:compact_sales_monitoring/screens/superuser/superuser_home_screen.dart';
@@ -42,6 +43,8 @@ class _ManagerTabsScreenState extends State<ManagerTabsScreen> {
       case 2:
         return WebTransactionsPage(key: ValueKey('mgr-tx-$_refreshTick'));
       case 3:
+        return WebAnalyticsPage(key: ValueKey('mgr-analytics-$_refreshTick'));
+      case 4:
         return SuperuserAgilePage(key: ValueKey('mgr-agile-$_refreshTick'));
       default:
         return const SizedBox.shrink();
@@ -50,7 +53,7 @@ class _ManagerTabsScreenState extends State<ManagerTabsScreen> {
 
   List<Widget> _buildPages() {
     return List<Widget>.generate(
-      4,
+      5,
       (index) => _visitedTabs.contains(index)
           ? _buildTabPage(index)
           : const SizedBox.shrink(),
@@ -278,6 +281,11 @@ class _ManagerTabsScreenState extends State<ManagerTabsScreen> {
                               label: Text('Transactions'),
                             ),
                             NavigationRailDestination(
+                              icon: Icon(Icons.analytics_outlined),
+                              selectedIcon: Icon(Icons.analytics),
+                              label: Text('Analytics'),
+                            ),
+                            NavigationRailDestination(
                               icon: Icon(Icons.auto_graph_outlined),
                               selectedIcon: Icon(Icons.auto_graph),
                               label: Text('Agile'),
@@ -335,6 +343,11 @@ class _ManagerTabsScreenState extends State<ManagerTabsScreen> {
             icon: Icon(Icons.receipt_long_outlined),
             activeIcon: Icon(Icons.receipt_long),
             label: 'Transactions',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.analytics_outlined),
+            activeIcon: Icon(Icons.analytics),
+            label: 'Analytics',
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.auto_graph_outlined),

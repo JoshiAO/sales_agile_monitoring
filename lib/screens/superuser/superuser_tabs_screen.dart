@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/screens/shared/web_analytics_page.dart';
 import 'package:compact_sales_monitoring/screens/shared/web_transactions_page.dart';
 import 'package:compact_sales_monitoring/screens/superuser/database_management_screen.dart';
 import 'package:compact_sales_monitoring/screens/superuser/superuser_dashboard.dart';
@@ -91,14 +92,16 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
       case 2:
         return WebTransactionsPage(key: ValueKey('su-tx-$_refreshTick'));
       case 3:
-        return SuperuserAgilePage(key: ValueKey('su-agile-$_refreshTick'));
+        return WebAnalyticsPage(key: ValueKey('su-analytics-$_refreshTick'));
       case 4:
-        return UserManagementScreen(key: ValueKey('su-users-$_refreshTick'));
+        return SuperuserAgilePage(key: ValueKey('su-agile-$_refreshTick'));
       case 5:
+        return UserManagementScreen(key: ValueKey('su-users-$_refreshTick'));
+      case 6:
         return DatabaseManagementScreen(
           key: ValueKey('su-database-$_refreshTick'),
         );
-      case 6:
+      case 7:
         return const AppVersionSettingsScreen(key: ValueKey('su-appversion'));
       default:
         return const SizedBox.shrink();
@@ -107,7 +110,7 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
 
   List<Widget> _buildPages() {
     return List<Widget>.generate(
-      7,
+      8,
       (index) => _visitedTabs.contains(index)
           ? _buildTabPage(index)
           : const SizedBox.shrink(),
@@ -340,6 +343,11 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
                                   label: Text('Transactions'),
                                 ),
                                 const NavigationRailDestination(
+                                  icon: Icon(Icons.analytics_outlined),
+                                  selectedIcon: Icon(Icons.analytics),
+                                  label: Text('Analytics'),
+                                ),
+                                const NavigationRailDestination(
                                   icon: Icon(Icons.auto_graph_outlined),
                                   selectedIcon: Icon(Icons.auto_graph),
                                   label: Text('Agile'),
@@ -408,7 +416,7 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
             selectedItemColor: Theme.of(context).colorScheme.primary,
             unselectedItemColor: Colors.grey.shade700,
             selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600),
-            currentIndex: _currentIndex.clamp(0, 5),
+            currentIndex: _currentIndex.clamp(0, 6),
             onTap: _selectTab,
             items: [
               const BottomNavigationBarItem(
@@ -425,6 +433,11 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
                 icon: Icon(Icons.receipt_long_outlined),
                 activeIcon: Icon(Icons.receipt_long),
                 label: 'Transactions',
+              ),
+              const BottomNavigationBarItem(
+                icon: Icon(Icons.analytics_outlined),
+                activeIcon: Icon(Icons.analytics),
+                label: 'Analytics',
               ),
               const BottomNavigationBarItem(
                 icon: Icon(Icons.auto_graph_outlined),

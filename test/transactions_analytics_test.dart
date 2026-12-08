@@ -12,6 +12,7 @@ import 'package:compact_sales_monitoring/services/ph_address_parser.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_export_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
+import 'package:compact_sales_monitoring/widgets/analytics_scope_selector_dialog.dart';
 
 void main() {
   group('PhAddressParser', () {
@@ -712,6 +713,119 @@ void main() {
         expect(snap.totalInvoices, 1);
         expect(snap.totalWeeklySales, closeTo(513.18, 0.01));
         expect(snap.assignedSiPages, 1);
+      },
+    );
+
+    test(
+      'AnalyticsSalesmanQuickStat filters and sorts salesmen accurately for the Selector Modal',
+      () {
+        AppUser makeRep(String uid, String name) => AppUser(
+              uid: uid,
+              email: '$uid@kenea.com',
+              name: name,
+              role: UserRole.salesman,
+              salesmanClassification: SalesmanClassification.vanExTruck,
+              companyId: 'COMP1',
+              supervisorId: 'sup1',
+              active: true,
+              logoutRequestPending: false,
+              logoutRequestApproved: false,
+            );
+
+        final stats = [
+          AnalyticsSalesmanQuickStat(
+            salesman: makeRep('s1', 'Alpha'),
+            weeklySales: 15000,
+            weeklyTargetStt: 10000, // Hit (>=100%)
+            weeklyProdCalls: 12,
+            invoiceCount: 14,
+          ),
+          AnalyticsSalesmanQuickStat(
+            salesman: makeRep('s2', 'Beta'),
+            weeklySales: 4000,
+            weeklyTargetStt: 10000, // Below target
+            weeklyProdCalls: 25,
+            invoiceCount: 25,
+          ),
+          AnalyticsSalesmanQuickStat(
+            salesman: makeRep('s3', 'Gamma'),
+            weeklySales: 0,
+            weeklyTargetStt: 5000, // No sales & below target
+            weeklyProdCalls: 0,
+            invoiceCount: 0,
+          ),
+        ];
+
+        expect(
+          stats
+              .where((s) => s.matchesFilter(AnalyticsSalesmanFilter.withSales))
+              .map((s) => s.salesman.uid),
+          ['s1', 's2'],
+        );
+        expect(
+          stats
+              .where(
+                (s) => s.matchesFilter(AnalyticsSalesmanFilter.withNoSales),
+              )
+              .map((s) => s.salesman.uid),
+          ['s3'],
+        );
+        expect(
+          stats
+              .where(
+                (s) => s.matchesFilter(AnalyticsSalesmanFilter.hitSttTarget),
+              )
+              .map((s) => s.salesman.uid),
+          ['s1'],
+        );
+        expect(
+          stats
+              .where(
+                (s) => s.matchesFilter(AnalyticsSalesmanFilter.belowSttTarget),
+              )
+              .map((s) => s.salesman.uid),
+          ['s2', 's3'],
+        );
+
+        final bySalesDesc = List.of(stats)
+          ..sort(
+            (a, b) => AnalyticsSalesmanQuickStat.compare(
+              a,
+              b,
+              AnalyticsSalesmanSort.salesDesc,
+            ),
+          );
+        expect(bySalesDesc.map((s) => s.salesman.uid), ['s1', 's2', 's3']);
+
+        final bySalesAsc = List.of(stats)
+          ..sort(
+            (a, b) => AnalyticsSalesmanQuickStat.compare(
+              a,
+              b,
+              AnalyticsSalesmanSort.salesAsc,
+            ),
+          );
+        expect(bySalesAsc.map((s) => s.salesman.uid), ['s3', 's2', 's1']);
+
+        final byProdDesc = List.of(stats)
+          ..sort(
+            (a, b) => AnalyticsSalesmanQuickStat.compare(
+              a,
+              b,
+              AnalyticsSalesmanSort.prodCallsDesc,
+            ),
+          );
+        expect(byProdDesc.map((s) => s.salesman.uid), ['s2', 's1', 's3']);
+
+        final byProdAsc = List.of(stats)
+          ..sort(
+            (a, b) => AnalyticsSalesmanQuickStat.compare(
+              a,
+              b,
+              AnalyticsSalesmanSort.prodCallsAsc,
+            ),
+          );
+        expect(byProdAsc.map((s) => s.salesman.uid), ['s3', 's1', 's2']);
       },
     );
   });
