@@ -134,8 +134,9 @@ class PendingOfflineBanner extends StatelessWidget {
   }
 }
 
-/// Modal bottom sheet giving salesmen live visibility and one-tap chunked
-/// upload rescue for all offline captures (today and prior days).
+/// Centered modal dialog giving salesmen live visibility and one-tap chunked
+/// upload rescue for all offline captures (today and prior days), clear of
+/// Android navigation bars and tablet taskbars.
 class OfflineRescueSheet extends StatefulWidget {
   final VoidCallback? onRescueCompleted;
 
@@ -145,14 +146,20 @@ class OfflineRescueSheet extends StatefulWidget {
     BuildContext context, {
     VoidCallback? onRescueCompleted,
   }) {
-    return showModalBottomSheet<void>(
+    return showDialog<void>(
       context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      barrierDismissible: true,
+      builder: (_) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: OfflineRescueSheet(onRescueCompleted: onRescueCompleted),
+        ),
       ),
-      builder: (_) => OfflineRescueSheet(onRescueCompleted: onRescueCompleted),
     );
   }
 
@@ -241,32 +248,16 @@ class _OfflineRescueSheetState extends State<OfflineRescueSheet> {
     final colorScheme = Theme.of(context).colorScheme;
     final summary = _summary;
 
-    return Padding(
-      padding: EdgeInsets.only(
-        left: 18,
-        right: 18,
-        top: 12,
-        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
-      ),
+    return SafeArea(
+      minimum: const EdgeInsets.all(18),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.82,
+          maxHeight: MediaQuery.of(context).size.height * 0.78,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade300,
-                  borderRadius: BorderRadius.circular(99),
-                ),
-              ),
-            ),
-            const SizedBox(height: 14),
             Row(
               children: [
                 Container(

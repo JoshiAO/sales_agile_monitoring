@@ -55,7 +55,6 @@ class SalesmanHomeScreen extends StatefulWidget {
 class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     with WidgetsBindingObserver {
   static const double _maxCheckpointAccuracyMeters = 80.0;
-  static const double _maxOfflineAccuracyMeters = 150.0;
   static const int _maxUploadBytes = 300 * 1024;
 
   final LocationService _locationService = LocationService();
@@ -77,6 +76,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   String? _lastLocalImagePath;
   bool _isUploading = false;
   bool _isConnectivityChecking = false;
+  bool _isCapturingLocation = false;
   bool _isRescuing = false;
   OfflineRescueSummary _offlineSummary = const OfflineRescueSummary(days: []);
   String? _loadedForDate;
@@ -1564,8 +1564,95 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
 
       if (capturedImagePath == null || capturedImagePath.isEmpty) return;
 
-      final position = await _locationService.getCurrentLocation();
-      if (position == null) {
+      Position? position;
+      while (true) {
+        if (mounted) setState(() => _isCapturingLocation = true);
+        position = await _locationService.getCurrentLocation(
+          allowStaleFallback: isOfflineCapture,
+        );
+        if (mounted) setState(() => _isCapturingLocation = false);
+
+        if (position != null) break;
+
+        if (isOfflineCapture) {
+          // Offline indoor fallback: check cached coordinates in SharedPreferences
+          // before asking the user whether to retry GPS or save without coordinates.
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.reload();
+            final fallbackLat = prefs.getDouble('last_checkpoint_lat') ??
+                prefs.getDouble('first_point_lat');
+            final fallbackLon = prefs.getDouble('last_checkpoint_lon') ??
+                prefs.getDouble('first_point_lon');
+            if (fallbackLat != null && fallbackLon != null) {
+              position = Position(
+                latitude: fallbackLat,
+                longitude: fallbackLon,
+                timestamp: DateTime.now(),
+                accuracy: 150.0,
+                altitude: 0.0,
+                altitudeAccuracy: 0.0,
+                heading: 0.0,
+                headingAccuracy: 0.0,
+                speed: 0.0,
+                speedAccuracy: 0.0,
+              );
+              break;
+            }
+          } catch (_) {}
+
+          if (!mounted) return;
+          final gpsChoice = await showDialog<String>(
+            context: context,
+            barrierDismissible: false,
+            builder: (dialogCtx) => AlertDialog(
+              icon: const Icon(Icons.location_off, color: Colors.orange, size: 38),
+              title: const Text('GPS Signal Unavailable Offline'),
+              content: const Text(
+                'Could not lock onto a GPS fix indoors while offline. You can retry GPS, or save your call offline now so tracking and transactions can start immediately.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx, 'cancel'),
+                  child: const Text('Cancel'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogCtx, 'save_anyway'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.orange.shade800,
+                  ),
+                  child: const Text('Save Offline Now'),
+                ),
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(dialogCtx, 'retry'),
+                  icon: const Icon(Icons.my_location, size: 18),
+                  label: const Text('Retry GPS'),
+                ),
+              ],
+            ),
+          );
+
+          if (gpsChoice == 'retry') {
+            continue;
+          }
+          if (gpsChoice == 'save_anyway') {
+            position = Position(
+              latitude: 0.0,
+              longitude: 0.0,
+              timestamp: DateTime.now(),
+              accuracy: 999.0,
+              altitude: 0.0,
+              altitudeAccuracy: 0.0,
+              heading: 0.0,
+              headingAccuracy: 0.0,
+              speed: 0.0,
+              speedAccuracy: 0.0,
+            );
+            break;
+          }
+          return;
+        }
+
         if (!mounted) return;
         ScaffoldMessenger.of(
           context,
@@ -1573,10 +1660,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         return;
       }
 
-      final maxAllowedAccuracy = isOfflineCapture
-          ? _maxOfflineAccuracyMeters
-          : _maxCheckpointAccuracyMeters;
-      if (position.accuracy > maxAllowedAccuracy) {
+      // Enforce strict 80m accuracy when online; when offline indoors, accept
+      // the best available fix so offline calls are never silently discarded.
+      if (!isOfflineCapture && position.accuracy > _maxCheckpointAccuracyMeters) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1638,9 +1724,19 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         isFirst: isFirst,
       );
 
-      // Fetch Device Telemetry and Data Usage once per capture
-      final telemetry = await TelemetryService.getDeviceTelemetry();
-      final dataUsage = await TelemetryService.getDataUsage();
+      // Fetch Device Telemetry and Data Usage once per capture (bounded so
+      // slow Android UsageStats queries can never stall offline call saving).
+      final telemetry = await TelemetryService.getDeviceTelemetry()
+          .timeout(const Duration(seconds: 4), onTimeout: () => <String, dynamic>{})
+          .catchError((_) => <String, dynamic>{});
+      final dataUsage = await TelemetryService.getDataUsage()
+          .timeout(
+            const Duration(seconds: 4),
+            onTimeout: () => {'mobile': <Map<String, dynamic>>[], 'wifi': <Map<String, dynamic>>[]},
+          )
+          .catchError(
+            (_) => {'mobile': <Map<String, dynamic>>[], 'wifi': <Map<String, dynamic>>[]},
+          );
 
       final mobileDataEntries = (dataUsage['mobile'] as List<dynamic>?)
           ?.map((e) => DataUsageEntry.fromMap(e as Map<String, dynamic>))
@@ -2194,11 +2290,13 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     final canTakeFirstCall =
         !_isUploading &&
         !_isConnectivityChecking &&
+        !_isCapturingLocation &&
         !lastCallTaken &&
         (!firstCallTaken || _firstRetakeApproved);
     final canTakeLastCall =
         !_isUploading &&
         !_isConnectivityChecking &&
+        !_isCapturingLocation &&
         firstCallTaken &&
         (!lastCallTaken || _lastRetakeApproved);
     final currentUser = context.watch<AuthProvider>().currentUser;
@@ -3103,6 +3201,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     if (hasLocalFile) {
       imageWidget = Image.file(
         File(localImagePath),
+        key: ValueKey(localImagePath),
         fit: BoxFit.cover,
         errorBuilder: (_, _, _) => _buildThumbnailFallback(),
       );
@@ -3176,7 +3275,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   }) {
     final colorScheme = Theme.of(context).colorScheme;
 
-    if (_isUploading || _isConnectivityChecking) {
+    if (_isUploading || _isConnectivityChecking || _isCapturingLocation) {
       return SizedBox(
         key: const ValueKey('cta_loading'),
         height: 54,
@@ -3197,9 +3296,11 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
               ),
               const SizedBox(width: 12),
               Text(
-                _isUploading
-                    ? 'Uploading call photo...'
-                    : 'Checking connection...',
+                _isCapturingLocation
+                    ? 'Getting GPS location...'
+                    : (_isUploading
+                        ? 'Saving call photo...'
+                        : 'Checking connection...'),
                 style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w600,

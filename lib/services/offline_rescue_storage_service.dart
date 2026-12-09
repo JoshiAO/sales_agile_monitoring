@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -509,6 +510,11 @@ class OfflineRescueStorageService {
   static const String _metaLastSyncAtKey = 'offline_rescue_last_sync_at';
   static const String _metaLastSyncErrorKey = 'offline_rescue_last_sync_error';
 
+  // In-isolate async mutex chain: guarantees concurrent async calls within the
+  // same Flutter engine serialize cleanly before acquiring the OS file lock
+  // (preventing POSIX per-process fcntl unlock hazards on Android).
+  static Future<void> _isolateLockChain = Future<void>.value();
+
   final Future<Directory?> Function()? _baseDirProvider;
   final TransactionStorageService _transactionStorage;
 
@@ -531,22 +537,52 @@ class OfflineRescueStorageService {
     return dir;
   }
 
-  /// Exclusive OS file lock serializing read-modify-write cycles across
-  /// Main, Background, and PDF Overlay isolates.
+  /// Serializes read-modify-write cycles both within the current Dart isolate
+  /// (via [_isolateLockChain]) and across Main, Background, and PDF Overlay
+  /// isolates (via a non-truncating OS file lock with safe fallback).
   Future<T> _withFileLock<T>(Future<T> Function() action) async {
     if (kIsWeb) return action();
-    final dir = await _storageDir();
-    if (dir == null) return action();
-    final lockFile = File('${dir.path}/.rescue.lock');
-    final raf = await lockFile.open(mode: FileMode.write);
+
+    final previous = _isolateLockChain;
+    final gate = Completer<void>();
+    _isolateLockChain = gate.future;
+    await previous.catchError((_) {});
+
     try {
-      await raf.lock(FileLock.blockingExclusive);
-      return await action();
-    } finally {
+      final dir = await _storageDir();
+      if (dir == null) return await action();
+
+      RandomAccessFile? raf;
+      var osLocked = false;
       try {
-        await raf.unlock();
-      } catch (_) {}
-      await raf.close();
+        final lockFile = File('${dir.path}/.rescue.lock');
+        raf = await lockFile.open(mode: FileMode.append);
+        await raf.lock(FileLock.blockingExclusive);
+        osLocked = true;
+      } catch (e) {
+        // On some Android filesystems/emulators fcntl locking may fail; the
+        // in-isolate mutex + atomic temp-file rename still protect writes safely.
+        debugPrint('[OfflineRescueStorage] OS file lock fallback: $e');
+      }
+
+      try {
+        return await action();
+      } finally {
+        if (raf != null) {
+          if (osLocked) {
+            try {
+              await raf.unlock();
+            } catch (_) {}
+          }
+          try {
+            await raf.close();
+          } catch (_) {}
+        }
+      }
+    } finally {
+      if (!gate.isCompleted) {
+        gate.complete();
+      }
     }
   }
 
