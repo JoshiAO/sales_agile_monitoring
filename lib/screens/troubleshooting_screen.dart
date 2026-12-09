@@ -1,7 +1,12 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../services/device_permissions_service.dart';
 import '../services/offline_rescue_storage_service.dart';
 import '../widgets/offline_rescue_sheet.dart';
+import 'salesman/permission_settings_screen.dart';
 
 class TroubleshootingScreen extends StatefulWidget {
   const TroubleshootingScreen({super.key});
@@ -82,6 +87,93 @@ class _TroubleshootingScreenState extends State<TroubleshootingScreen> {
               ),
             ),
           ),
+          if (!kIsWeb && Platform.isAndroid) ...[
+            const SizedBox(height: 16),
+            FutureBuilder<DevicePermissionsSnapshot>(
+              key: ValueKey('perms_$_refreshTick'),
+              future: DevicePermissionsService.fetchSnapshot(),
+              builder: (context, snapshot) {
+                final data = snapshot.data;
+                final allOk = data?.allGranted ?? false;
+                final missingCount = data?.missingItems.length ?? 0;
+                final accent = allOk
+                    ? Colors.green.shade700
+                    : Colors.red.shade700;
+                return Card(
+                  elevation: 0,
+                  color: (allOk ? Colors.green : Colors.red).withValues(
+                    alpha: 0.06,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: BorderSide(
+                      color: (allOk ? Colors.green : Colors.red).withValues(
+                        alpha: 0.25,
+                      ),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              allOk
+                                  ? Icons.verified_user_rounded
+                                  : Icons.gpp_maybe_rounded,
+                              color: accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                data == null
+                                    ? 'App Permission Settings'
+                                    : (allOk
+                                        ? 'All ${data.totalCount} Permissions Ready'
+                                        : '$missingCount Permission${missingCount == 1 ? '' : 's'} Denied / Incomplete'),
+                                style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.bold,
+                                  color: accent,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Inspect and fix Notifications, Camera, Location (Allow all the time), Phone, Photos & Videos (Always allow all), Manage app if unused, Battery (Unrestricted), and Install unknown apps.',
+                          style: TextStyle(fontSize: 13.5),
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: () async {
+                              await Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const PermissionSettingsScreen(),
+                                ),
+                              );
+                              if (mounted) {
+                                setState(() => _refreshTick++);
+                              }
+                            },
+                            icon: const Icon(Icons.admin_panel_settings_outlined),
+                            label: const Text('Open Permission Settings'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
           const SizedBox(height: 24),
           const Text(
             'Keep Route Tracking Active',

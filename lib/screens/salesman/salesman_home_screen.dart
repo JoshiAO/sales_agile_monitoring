@@ -23,9 +23,11 @@ import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/version_provider.dart';
+import 'package:compact_sales_monitoring/screens/salesman/permission_settings_screen.dart';
 import 'package:compact_sales_monitoring/screens/salesman/salesman_debug_screen.dart';
 import 'package:compact_sales_monitoring/screens/salesman/camera_screen.dart';
 import 'package:compact_sales_monitoring/services/checkpoint_queue_service.dart';
+import 'package:compact_sales_monitoring/services/device_permissions_service.dart';
 import 'package:compact_sales_monitoring/services/location_service.dart';
 import 'package:compact_sales_monitoring/services/storage_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
@@ -79,6 +81,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   bool _isCapturingLocation = false;
   bool _isRescuing = false;
   OfflineRescueSummary _offlineSummary = const OfflineRescueSummary(days: []);
+  DevicePermissionsSnapshot? _permissionsSnapshot;
+  bool _hasPromptedDataRadioOff = false;
+  bool _isShowingDataRadioDialog = false;
   String? _loadedForDate;
   AgileTarget? _todayTarget;
   bool _isLoadingTarget = true;
@@ -640,6 +645,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
       results,
     ) {
+      if (mounted) {
+        _refreshDevicePermissions();
+      }
       final hasRadio = results.any((r) => r != ConnectivityResult.none);
       if (!hasRadio) return;
       _connectivityDebounceTimer?.cancel();
@@ -666,6 +674,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     WidgetsBinding.instance.addObserver(this);
     _scheduleMidnightRollover();
     _startAutoRescueListeners();
+    _refreshDevicePermissions(promptIfRadioOff: true);
     // Guard first — detect and clean stale sessions before loading today's route.
     _guardAgainstStaleSession().then((_) async {
       await _rescueStorage.migrateLegacySharedPreferences().catchError((_) {});
@@ -720,6 +729,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         (_) => <String>{},
       );
       _refreshOfflineSummary();
+      _refreshDevicePermissions();
 
       if (_loadedForDate != null && _loadedForDate != _todayDate) {
         _loadTodayRoute();
@@ -1335,6 +1345,216 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     );
   }
 
+  Future<void> _refreshDevicePermissions({bool promptIfRadioOff = false}) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final snapshot = await DevicePermissionsService.fetchSnapshot();
+    if (!mounted) return;
+    setState(() => _permissionsSnapshot = snapshot);
+
+    if (promptIfRadioOff &&
+        !_hasPromptedDataRadioOff &&
+        !snapshot.network.hasAnyDataRadioOn) {
+      _hasPromptedDataRadioOff = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _showEnableDataRadioDialog(
+          blocking: false,
+          initialStatus: snapshot.network,
+        );
+      });
+    }
+  }
+
+  Future<void> _openPermissionSettings() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const PermissionSettingsScreen(),
+      ),
+    );
+    if (mounted) {
+      await _refreshDevicePermissions();
+    }
+  }
+
+  /// Ensures Mobile Data or Wi-Fi radio is switched ON before taking a call so
+  /// A-GPS / Wi-Fi-assisted positioning can accurately lock the GPS location.
+  /// Returns `true` when at least one radio is ON, or `false` if cancelled.
+  Future<bool> _ensureDataRadioEnabledForCall() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    final status = await DevicePermissionsService.checkNetworkStatus();
+    if (!mounted) return false;
+    if (status.hasAnyDataRadioOn) return true;
+
+    return _showEnableDataRadioDialog(
+      blocking: true,
+      initialStatus: status,
+    );
+  }
+
+  Future<bool> _showEnableDataRadioDialog({
+    required bool blocking,
+    DeviceNetworkStatus? initialStatus,
+  }) async {
+    if (_isShowingDataRadioDialog || !mounted) return !blocking;
+    _isShowingDataRadioDialog = true;
+
+    var currentStatus =
+        initialStatus ?? await DevicePermissionsService.checkNetworkStatus();
+    if (!mounted) {
+      _isShowingDataRadioDialog = false;
+      return false;
+    }
+    if (currentStatus.hasAnyDataRadioOn) {
+      _isShowingDataRadioDialog = false;
+      return true;
+    }
+
+    bool isChecking = false;
+    String? recheckError;
+
+    try {
+      final result = await showDialog<bool>(
+        context: context,
+        barrierDismissible: !blocking,
+        builder: (dialogContext) {
+          return StatefulBuilder(
+            builder: (sbContext, setDialogState) {
+              final airplane = currentStatus.isAirplaneModeOn;
+              final hasCellular = currentStatus.hasCellularHardware;
+              final targetRadios =
+                  hasCellular ? 'Mobile Data or Wi-Fi' : 'Wi-Fi';
+
+              return AlertDialog(
+                icon: Icon(
+                  airplane
+                      ? Icons.airplanemode_active_rounded
+                      : Icons.signal_cellular_off_rounded,
+                  color: Colors.orange.shade800,
+                  size: 40,
+                ),
+                title: Text(
+                  airplane
+                      ? 'Turn Off Airplane Mode'
+                      : 'Turn On $targetRadios',
+                ),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      airplane
+                          ? 'Airplane Mode is currently ON. Please turn OFF Airplane Mode and enable $targetRadios so the app can accurately lock your GPS location.'
+                          : '$targetRadios is currently turned OFF. Please keep $targetRadios turned ON (even if you have no load or weak signal) so your device can lock an accurate GPS location.',
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.orange.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.orange.shade200),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.gps_fixed_rounded,
+                            size: 18,
+                            color: Colors.orange.shade800,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Current status: ${currentStatus.summaryLabel}',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.orange.shade900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (recheckError != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        recheckError!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.red.shade700,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: isChecking
+                        ? null
+                        : () => Navigator.pop(dialogContext, false),
+                    child: Text(blocking ? 'Cancel' : 'Later'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: isChecking
+                        ? null
+                        : () async {
+                            await DevicePermissionsService
+                                .openInternetSettings();
+                          },
+                    icon: const Icon(Icons.settings_rounded, size: 18),
+                    label: const Text('Open Data / Wi-Fi'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: isChecking
+                        ? null
+                        : () async {
+                            setDialogState(() {
+                              isChecking = true;
+                              recheckError = null;
+                            });
+                            final next = await DevicePermissionsService
+                                .checkNetworkStatus();
+                            if (!dialogContext.mounted) return;
+                            if (next.hasAnyDataRadioOn) {
+                              Navigator.pop(dialogContext, true);
+                              return;
+                            }
+                            setDialogState(() {
+                              currentStatus = next;
+                              isChecking = false;
+                              recheckError =
+                                  'Still OFF (${next.summaryLabel}). Turn on $targetRadios first, then tap Re-check.';
+                            });
+                          },
+                    icon: isChecking
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.check_circle_outline, size: 18),
+                    label: Text(isChecking ? 'Checking...' : 'Re-check'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+
+      await _refreshDevicePermissions();
+      return result == true;
+    } finally {
+      _isShowingDataRadioDialog = false;
+    }
+  }
+
   /// Performs a single real internet connectivity check before proceeding with
   /// camera capture, showing a retry dialog if offline.
   /// Returns `(allowed: true, isOffline: false)` when online,
@@ -1407,6 +1627,14 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                       : () => Navigator.pop(dialogContext, false),
                   child: const Text('Cancel'),
                 ),
+                if (!kIsWeb && Platform.isAndroid)
+                  TextButton.icon(
+                    onPressed: isRetryingInDialog
+                        ? null
+                        : () => DevicePermissionsService.openInternetSettings(),
+                    icon: const Icon(Icons.network_cell_rounded, size: 16),
+                    label: const Text('Data / Wi-Fi'),
+                  ),
                 // "Continue Offline" — available for both First Call and Last Call
                 // (non-retake) after exhausting retries.
                 if (allowOffline && exhausted)
@@ -1540,11 +1768,16 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
         return;
       }
 
-      // ── Stale session guard & single unified connectivity check ───────────
+      // ── Stale session guard, Data/Wi-Fi radio gate & connectivity check ───
       if (isFirst && _firstPoint == null) {
         // Ensure any prior-day orphaned session is flushed and cleaned up first.
         await _guardAgainstStaleSession();
       }
+
+      // Require Mobile Data or Wi-Fi radio ON so A-GPS / assisted positioning
+      // can lock accurately even when signal/load is unavailable.
+      final dataRadioReady = await _ensureDataRadioEnabledForCall();
+      if (!dataRadioReady) return;
 
       final isRetakeCapture = (isFirst && _firstRetakeApproved && _todayRouteId != null) ||
           (!isFirst && _lastRetakeApproved && _todayRouteId != null);
@@ -2399,7 +2632,9 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             PopupMenuButton<String>(
               tooltip: 'More options',
               onSelected: (value) {
-                if (value == 'rescue') {
+                if (value == 'permissions') {
+                  _openPermissionSettings();
+                } else if (value == 'rescue') {
                   _openOfflineRescueSheet();
                 } else if (value == 'troubleshooting') {
                   Navigator.push(
@@ -2410,6 +2645,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   ).then((_) {
                     if (mounted) {
                       _refreshOfflineSummary();
+                      _refreshDevicePermissions();
                       _loadTodayRoute();
                     }
                   });
@@ -2422,40 +2658,82 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   ).then((_) {
                     if (mounted) {
                       _refreshOfflineSummary();
+                      _refreshDevicePermissions();
                       _loadTodayRoute();
                     }
                   });
                 }
               },
-              itemBuilder: (context) => const [
-                PopupMenuItem<String>(
-                  value: 'rescue',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.health_and_safety_outlined, size: 20),
-                    title: Text('Offline Data Rescue'),
+              itemBuilder: (context) {
+                final missingPerms =
+                    _permissionsSnapshot?.missingItems.length ?? 0;
+                return [
+                  PopupMenuItem<String>(
+                    value: 'permissions',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        missingPerms > 0
+                            ? Icons.gpp_maybe_rounded
+                            : Icons.verified_user_outlined,
+                        size: 20,
+                        color: missingPerms > 0
+                            ? Colors.red.shade700
+                            : Colors.green.shade700,
+                      ),
+                      title: const Text('Permission Settings'),
+                      trailing: missingPerms > 0
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.red.shade700,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '$missingPerms',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            )
+                          : null,
+                    ),
                   ),
-                ),
-                PopupMenuItem<String>(
-                  value: 'troubleshooting',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.help_outline, size: 20),
-                    title: Text('Troubleshooting Guide'),
+                  const PopupMenuItem<String>(
+                    value: 'rescue',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.health_and_safety_outlined, size: 20),
+                      title: Text('Offline Data Rescue'),
+                    ),
                   ),
-                ),
-                PopupMenuItem<String>(
-                  value: 'debug',
-                  child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.bug_report_outlined, size: 20),
-                    title: Text('Debug Dashboard'),
+                  const PopupMenuItem<String>(
+                    value: 'troubleshooting',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.help_outline, size: 20),
+                      title: Text('Troubleshooting Guide'),
+                    ),
                   ),
-                ),
-              ],
+                  const PopupMenuItem<String>(
+                    value: 'debug',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.bug_report_outlined, size: 20),
+                      title: Text('Debug Dashboard'),
+                    ),
+                  ),
+                ];
+              },
             ),
           ],
         ],
@@ -2465,6 +2743,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           child: RefreshIndicator(
           onRefresh: () async {
             await context.read<AuthProvider>().checkCurrentUser();
+            await _refreshDevicePermissions();
             await _loadTodayRoute();
           },
           child: SingleChildScrollView(
@@ -2478,6 +2757,24 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                     alignment: Alignment.centerLeft,
                     child: widget.logoutStatusPill!,
                   ),
+                  const SizedBox(height: 12),
+                ],
+
+                // ── Mobile Data / Wi-Fi Radio OFF Banner ──
+                if (!kIsWeb &&
+                    Platform.isAndroid &&
+                    _permissionsSnapshot != null &&
+                    !_permissionsSnapshot!.network.hasAnyDataRadioOn) ...[
+                  _buildDataRadioOffBanner(_permissionsSnapshot!.network),
+                  const SizedBox(height: 12),
+                ],
+
+                // ── Missing App Permissions Warning Banner ──
+                if (!kIsWeb &&
+                    Platform.isAndroid &&
+                    _permissionsSnapshot != null &&
+                    !_permissionsSnapshot!.allGranted) ...[
+                  _buildMissingPermissionsBanner(_permissionsSnapshot!),
                   const SizedBox(height: 12),
                 ],
 
@@ -2653,6 +2950,126 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           ),
         ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildDataRadioOffBanner(DeviceNetworkStatus network) {
+    final targetRadios =
+        network.hasCellularHardware ? 'Mobile Data or Wi-Fi' : 'Wi-Fi';
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.orange.shade300),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            network.isAirplaneModeOn
+                ? Icons.airplanemode_active_rounded
+                : Icons.signal_cellular_off_rounded,
+            color: Colors.orange.shade800,
+            size: 24,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  network.summaryLabel,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.orange.shade900,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Keep $targetRadios turned ON (even without load/signal) so GPS can lock your location accurately.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.orange.shade900.withValues(alpha: 0.85),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            onPressed: () async {
+              await DevicePermissionsService.openInternetSettings();
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.orange.shade800,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: const Size(0, 36),
+            ),
+            child: const Text('Turn On', style: TextStyle(fontSize: 12.5)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMissingPermissionsBanner(DevicePermissionsSnapshot snapshot) {
+    final missing = snapshot.missingItems;
+    final previewNames = missing.take(3).map((e) => e.title).join(', ');
+    final extra = missing.length > 3 ? ' +${missing.length - 3} more' : '';
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.red.shade200),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.gpp_maybe_rounded,
+            color: Colors.red.shade700,
+            size: 24,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${missing.length} Permission${missing.length == 1 ? '' : 's'} Need Attention',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.red.shade800,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Missing: $previewNames$extra',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.red.shade900.withValues(alpha: 0.85),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            onPressed: _openPermissionSettings,
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: const Size(0, 36),
+            ),
+            child: const Text('Fix Now', style: TextStyle(fontSize: 12.5)),
+          ),
+        ],
       ),
     );
   }
