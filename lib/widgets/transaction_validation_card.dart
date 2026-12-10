@@ -10,6 +10,7 @@ import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_export_service.dart';
 import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
+import 'package:compact_sales_monitoring/widgets/bulk_transaction_import_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/transaction_import_dialog.dart';
 
 /// Self-contained Card 6 in Database Management:
@@ -423,6 +424,44 @@ class _TransactionValidationCardState extends State<TransactionValidationCard> {
       );
       return;
     }
+
+    // Default directly to Bulk Multi-Salesman Import (by Salesman Code & Date),
+    // with a 1-click switch to Single Salesman mode inside the header.
+    final bulkOutcome = await showBulkTransactionImportDialog(
+      context: context,
+      salesmen: pool,
+      initialFallbackDate: _startDate,
+      branchNamesById: _branchNamesById,
+      companyId: currentUser.companyId,
+      actorUid: currentUser.uid,
+      actorName: currentUser.name?.trim().isNotEmpty == true
+          ? currentUser.name!.trim()
+          : currentUser.email,
+      allowSwitchToSingleMode: true,
+    );
+
+    if (bulkOutcome == null || !mounted) return;
+    if (bulkOutcome.switchedToSingleMode) {
+      await _handleSingleSalesmanImport(currentUser, pool);
+      return;
+    }
+
+    if (bulkOutcome.importedInvoices > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Bulk imported ${bulkOutcome.importedInvoices} missing invoice(s) across ${bulkOutcome.affectedSalesmen} salesman(s).',
+          ),
+        ),
+      );
+      await _scanTransactions();
+    }
+  }
+
+  Future<void> _handleSingleSalesmanImport(
+    AppUser currentUser,
+    List<AppUser> pool,
+  ) async {
 
     DateTime chosenDate = _startDate;
     String? chosenSalesmanId =

@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
+import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/invoice_paginator.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/sfa_invoice_parser.dart';
@@ -90,6 +91,49 @@ class TransactionImportParseResult {
   bool get hasReadyInvoices => readyInvoices.isNotEmpty;
 }
 
+/// Per-salesman result bucket produced by bulk multi-salesman Excel/CSV import.
+class BulkSalesmanImportBucket {
+  final AppUser salesman;
+  final TransactionImportParseResult result;
+
+  const BulkSalesmanImportBucket({
+    required this.salesman,
+    required this.result,
+  });
+}
+
+/// Aggregate parse + validation result for a bulk multi-salesman import file.
+class BulkTransactionImportParseResult {
+  final List<BulkSalesmanImportBucket> buckets;
+  final List<ImportRowIssue> globalErrors;
+  final int totalRowsRead;
+  final bool headerDetected;
+
+  const BulkTransactionImportParseResult({
+    required this.buckets,
+    required this.globalErrors,
+    required this.totalRowsRead,
+    required this.headerDetected,
+  });
+
+  int get matchedSalesmanCount => buckets.length;
+  int get readySalesmanCount =>
+      buckets.where((b) => b.result.hasReadyInvoices).length;
+  int get totalReadyInvoices =>
+      buckets.fold<int>(0, (s, b) => s + b.result.totalReadyInvoices);
+  int get totalReadyLineItems =>
+      buckets.fold<int>(0, (s, b) => s + b.result.totalReadyLineItems);
+  double get totalReadySales => InvoicePaginator.round2(
+        buckets.fold<double>(0.0, (s, b) => s + b.result.totalReadySales),
+      );
+  int get totalSkippedDuplicates =>
+      buckets.fold<int>(0, (s, b) => s + b.result.skippedDuplicates.length);
+  int get totalErrors =>
+      globalErrors.length +
+      buckets.fold<int>(0, (s, b) => s + b.result.errors.length);
+  bool get hasReadyInvoices => totalReadyInvoices > 0;
+}
+
 class _RawImportedLine {
   final int rowNumber;
   final String routeDate;
@@ -137,8 +181,11 @@ class _RawImportedLine {
 /// skipping, and optional SI booklet validation.
 class TransactionImportService {
   static const String templateSheetName = 'Transactions Import';
+  static const String bulkTemplateSheetName = 'Bulk Transactions Import';
   static const String instructionsSheetName = 'Instructions';
   static const String templateFileName = 'transactions_import_template.xlsx';
+  static const String bulkTemplateFileName =
+      'bulk_transactions_import_template.xlsx';
 
   static final DateFormat _routeDateFmt = DateFormat('yyyy-MM-dd');
   static final DateFormat _invoiceDateFmt =
@@ -312,6 +359,381 @@ class TransactionImportService {
     return encoded;
   }
 
+  /// Builds a downloadable 2-sheet `.xlsx` template for **Bulk Multi-Salesman**
+  /// transaction imports, with `Salesman Code` as Column 1 so missing DMS
+  /// invoices for multiple salesmen and dates can be uploaded in one file.
+  static List<int> buildBulkTemplateWorkbookBytes({
+    String? sampleDate,
+    List<String> sampleSalesmanCodes = const [],
+  }) {
+    final dateStr = (sampleDate?.trim().isNotEmpty == true)
+        ? sampleDate!.trim()
+        : _routeDateFmt.format(DateTime.now());
+    final sampleCode1 = sampleSalesmanCodes.isNotEmpty
+        ? sampleSalesmanCodes.first
+        : 'KEA0004';
+    final sampleCode2 = sampleSalesmanCodes.length >= 2
+        ? sampleSalesmanCodes[1]
+        : 'KEA0005';
+
+    final excel = Excel.createExcel();
+    final defaultSheet = excel.getDefaultSheet();
+    if (defaultSheet != null && defaultSheet != bulkTemplateSheetName) {
+      excel.rename(defaultSheet, bulkTemplateSheetName);
+    }
+
+    final sheet = excel[bulkTemplateSheetName];
+    sheet.appendRow([
+      TextCellValue('Salesman Code'),
+      TextCellValue('Invoice Date'),
+      TextCellValue('Invoice Code'),
+      TextCellValue('Customer Code'),
+      TextCellValue('Customer Name'),
+      TextCellValue('Address'),
+      TextCellValue('TIN'),
+      TextCellValue('Item Code'),
+      TextCellValue('Item Description'),
+      TextCellValue('Qty'),
+      TextCellValue('UOM'),
+      TextCellValue('Unit Price'),
+      TextCellValue('Line Amount'),
+      TextCellValue('SI No.'),
+    ]);
+
+    sheet.appendRow([
+      TextCellValue(sampleCode1),
+      TextCellValue(dateStr),
+      TextCellValue('CBINV-BULK-001'),
+      TextCellValue('MDIC1000649'),
+      TextCellValue('SAMPLE SARI-SARI STORE'),
+      TextCellValue('CABANATUAN CITY NUEVA ECIJA'),
+      TextCellValue(''),
+      TextCellValue('6801'),
+      TextCellValue('C2 SOLO APPLE SW 230ML x 24'),
+      const IntCellValue(2),
+      TextCellValue('CS'),
+      const DoubleCellValue(326.31),
+      const DoubleCellValue(652.62),
+      TextCellValue(''),
+    ]);
+    sheet.appendRow([
+      TextCellValue(sampleCode1),
+      TextCellValue(dateStr),
+      TextCellValue('CBINV-BULK-001'),
+      TextCellValue('MDIC1000649'),
+      TextCellValue('SAMPLE SARI-SARI STORE'),
+      TextCellValue('CABANATUAN CITY NUEVA ECIJA'),
+      TextCellValue(''),
+      TextCellValue('6801'),
+      TextCellValue('C2 SOLO APPLE SW 230ML x 24'),
+      const IntCellValue(4),
+      TextCellValue('PC'),
+      const DoubleCellValue(13.60),
+      const DoubleCellValue(54.39),
+      TextCellValue(''),
+    ]);
+    sheet.appendRow([
+      TextCellValue(sampleCode2),
+      TextCellValue(dateStr),
+      TextCellValue('CBINV-BULK-002'),
+      TextCellValue('NEW'),
+      TextCellValue('SECOND SALESMAN STORE'),
+      TextCellValue('SANTA ROSA NUEVA ECIJA'),
+      TextCellValue(''),
+      TextCellValue('10001'),
+      TextCellValue(''),
+      const IntCellValue(5),
+      TextCellValue('PC'),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+    ]);
+
+    final guide = excel[instructionsSheetName];
+    guide.appendRow([
+      TextCellValue('Column'),
+      TextCellValue('Required?'),
+      TextCellValue('Notes / Accepted Formats'),
+    ]);
+    const rows = [
+      [
+        'Salesman Code',
+        'Required',
+        'Matches each salesman\'s DMS Reference Code (set in Users -> + -> Salesmen Reference Code Management), email prefix (e.g. KEA0004), or email.',
+      ],
+      [
+        'Invoice Date',
+        'Recommended',
+        'YYYY-MM-DD (e.g. 2026-12-10), MM/DD/YYYY, DD-MMM-YYYY, or Excel Date. Blank defaults to the fallback date chosen in the import dialog.',
+      ],
+      [
+        'Invoice Code',
+        'Required',
+        'Rows sharing (Salesman Code + Invoice Date + Invoice Code) are grouped into one invoice. Existing invoices on that salesman & date are skipped automatically.',
+      ],
+      ['Customer Code', 'Optional', 'SFA customer code. Defaults to NEW if blank.'],
+      ['Customer Name', 'Required', 'Registered customer / store name.'],
+      ['Address', 'Optional', 'Customer address displayed on the Sales Invoice.'],
+      ['TIN', 'Optional', 'Customer TIN if applicable.'],
+      ['Item Code', 'Required', 'Product SKU code matched against company Item Masterdata.'],
+      [
+        'Item Description',
+        'Optional*',
+        'Auto-filled from Item Masterdata when Item Code matches.',
+      ],
+      ['Qty', 'Required', 'Positive quantity (> 0).'],
+      ['UOM', 'Required', 'CS (Case), SC (Subcase), or PC (Piece).'],
+      [
+        'Unit Price',
+        'Optional*',
+        'VAT-inclusive unit price. Blank pulls from Item Masterdata (CS/SC/PC).',
+      ],
+      [
+        'Line Amount',
+        'Optional*',
+        'Exact line total from DMS/SFA. Blank auto-calculates Qty x Unit Price.',
+      ],
+      [
+        'SI No.',
+        'Optional',
+        'Optional SI series from that salesman\'s active booklets (leave blank to assign later).',
+      ],
+    ];
+    for (final r in rows) {
+      guide.appendRow([
+        TextCellValue(r[0]),
+        TextCellValue(r[1]),
+        TextCellValue(r[2]),
+      ]);
+    }
+
+    final encoded = excel.encode();
+    if (encoded == null) {
+      throw StateError('Failed to generate Bulk Transactions Import template.');
+    }
+    return encoded;
+  }
+
+  /// Builds a case-insensitive lookup map from DMS Reference Code, email
+  /// prefix, and full email to [AppUser].
+  static Map<String, AppUser> _buildSalesmanCodeLookup(List<AppUser> salesmen) {
+    final lookup = <String, AppUser>{};
+    // Register full email & prefix first so explicit DMS ref codes take priority.
+    for (final s in salesmen) {
+      final emailKey = _normalizeCode(s.email);
+      if (emailKey.isNotEmpty) lookup.putIfAbsent(emailKey, () => s);
+      final prefixKey = _normalizeCode(s.emailPrefix);
+      if (prefixKey.isNotEmpty) lookup.putIfAbsent(prefixKey, () => s);
+    }
+    for (final s in salesmen) {
+      final ref = s.salesmanRefCode?.trim();
+      if (ref != null && ref.isNotEmpty) {
+        lookup[_normalizeCode(ref)] = s;
+      }
+    }
+    return lookup;
+  }
+
+  /// Scans a bulk multi-salesman spreadsheet and returns the affected
+  /// `salesmanUid -> Set<YYYY-MM-DD>` pairs so the caller can fetch only the
+  /// needed existing routes & SI booklets from Firestore before full parsing.
+  static Map<String, Set<String>> extractBulkAffectedSalesmenAndDates({
+    required Uint8List bytes,
+    required String fileName,
+    required String defaultRouteDate,
+    required List<AppUser> salesmen,
+  }) {
+    final rows = _decodeSpreadsheetRows(bytes: bytes, fileName: fileName);
+    if (rows.isEmpty) return const {};
+
+    final headerMap = _detectHeaderColumns(rows.first);
+    final hasHeader = headerMap != null;
+    final startIdx = hasHeader ? 1 : 0;
+    final colSalesman = headerMap?['salesmanCode'] ?? 0;
+    final colDate = headerMap?['invoiceDate'] ?? 1;
+    final lookup = _buildSalesmanCodeLookup(salesmen);
+
+    final out = <String, Set<String>>{};
+    for (var i = startIdx; i < rows.length; i++) {
+      final row = rows[i];
+      if (_isRowBlank(row)) continue;
+      final rawCode = colSalesman < row.length
+          ? _cellToString(row[colSalesman]).trim()
+          : '';
+      if (rawCode.isEmpty) continue;
+      final salesman = lookup[_normalizeCode(rawCode)];
+      if (salesman == null) continue;
+
+      final rawDate = colDate < row.length ? row[colDate] : null;
+      final parsedDate = _parseDateCell(rawDate);
+      final routeDate =
+          parsedDate != null ? _routeDateFmt.format(parsedDate) : defaultRouteDate;
+      out.putIfAbsent(salesman.uid, () => <String>{}).add(routeDate);
+    }
+    return out;
+  }
+
+  /// Parses and validates a **Bulk Multi-Salesman** `.xlsx` or `.csv` file,
+  /// matching each row's `Salesman Code` to a salesman in [salesmen] and
+  /// validating/paginating each salesman's transactions with Item Masterdata,
+  /// duplicate skipping, and optional SI booklet checking.
+  static BulkTransactionImportParseResult parseBulkImportBytes({
+    required Uint8List bytes,
+    required String fileName,
+    required String defaultRouteDate,
+    required List<AppUser> salesmen,
+    Map<String, List<RouteTransaction>> existingTransactionsBySalesman =
+        const {},
+    Map<String, SalesmanSiBookletState?> bookletStatesBySalesman = const {},
+    ItemMasterdata? itemMasterdata,
+    String? actorUid,
+    String? actorName,
+    DateTime? now,
+  }) {
+    final rows = _decodeSpreadsheetRows(bytes: bytes, fileName: fileName);
+    if (rows.isEmpty) {
+      return const BulkTransactionImportParseResult(
+        buckets: [],
+        globalErrors: [
+          ImportRowIssue(
+            rowNumber: 1,
+            message: 'The selected file has no rows.',
+          ),
+        ],
+        totalRowsRead: 0,
+        headerDetected: false,
+      );
+    }
+
+    final headerMap = _detectHeaderColumns(rows.first);
+    final headerDetected = headerMap != null;
+    if (headerDetected && !headerMap.containsKey('salesmanCode')) {
+      return const BulkTransactionImportParseResult(
+        buckets: [],
+        globalErrors: [
+          ImportRowIssue(
+            rowNumber: 1,
+            message:
+                'Missing "Salesman Code" column header. Download the Bulk Template (.xlsx) or switch to Single Salesman mode.',
+          ),
+        ],
+        totalRowsRead: 0,
+        headerDetected: true,
+      );
+    }
+
+    final startIdx = headerDetected ? 1 : 0;
+    final colSalesman = headerMap?['salesmanCode'] ?? 0;
+    final colDate = headerMap?['invoiceDate'] ?? 1;
+    final colInvCode = headerMap?['invoiceCode'] ?? 2;
+    final colCustCode = headerMap?['customerCode'] ?? 3;
+    final colCustName = headerMap?['customerName'] ?? 4;
+    final colAddress = headerMap?['address'] ?? 5;
+    final colTin = headerMap?['tin'] ?? 6;
+    final colItemCode = headerMap?['itemCode'] ?? 7;
+    final colItemDesc = headerMap?['itemDescription'] ?? 8;
+    final colQty = headerMap?['qty'] ?? 9;
+    final colUom = headerMap?['uom'] ?? 10;
+    final colUnitPrice = headerMap?['unitPrice'] ?? 11;
+    final colLineAmount = headerMap?['lineAmount'] ?? 12;
+    final colSiNo = headerMap?['siNo'] ?? 13;
+
+    final lookup = _buildSalesmanCodeLookup(salesmen);
+    final globalErrors = <ImportRowIssue>[];
+    final salesmanOrder = <String>[];
+    final salesmanByUid = <String, AppUser>{};
+    final rowsBySalesman = <String, List<({int excelRowNo, List<dynamic> row})>>{};
+    var totalRowsRead = 0;
+
+    for (var i = startIdx; i < rows.length; i++) {
+      final row = rows[i];
+      if (_isRowBlank(row)) continue;
+      totalRowsRead++;
+      final excelRowNo = i + 1;
+      final rawCode = colSalesman < row.length
+          ? _cellToString(row[colSalesman]).trim()
+          : '';
+      final rawInv = colInvCode < row.length
+          ? _cellToString(row[colInvCode]).trim()
+          : '';
+
+      if (rawCode.isEmpty) {
+        globalErrors.add(
+          ImportRowIssue(
+            rowNumber: excelRowNo,
+            invoiceCode: rawInv.isEmpty ? null : rawInv,
+            message: 'Missing Salesman Code.',
+          ),
+        );
+        continue;
+      }
+
+      final matched = lookup[_normalizeCode(rawCode)];
+      if (matched == null) {
+        globalErrors.add(
+          ImportRowIssue(
+            rowNumber: excelRowNo,
+            invoiceCode: rawInv.isEmpty ? null : rawInv,
+            message:
+                'Unknown Salesman Code "$rawCode". Check Users -> Salesmen Reference Code Management or enable "Include Booking".',
+          ),
+        );
+        continue;
+      }
+
+      if (!rowsBySalesman.containsKey(matched.uid)) {
+        salesmanOrder.add(matched.uid);
+        salesmanByUid[matched.uid] = matched;
+        rowsBySalesman[matched.uid] = [];
+      }
+      rowsBySalesman[matched.uid]!.add((excelRowNo: excelRowNo, row: row));
+    }
+
+    final buckets = <BulkSalesmanImportBucket>[];
+    for (final uid in salesmanOrder) {
+      final salesman = salesmanByUid[uid]!;
+      final repName = (salesman.name?.trim().isNotEmpty == true)
+          ? salesman.name!.trim().toUpperCase()
+          : salesman.displaySalesmanCode;
+      final repCode = salesman.displaySalesmanCode;
+
+      final res = _parseIndexedRowsForSalesman(
+        indexedRows: rowsBySalesman[uid]!,
+        headerDetected: headerDetected,
+        colDate: colDate,
+        colInvCode: colInvCode,
+        colCustCode: colCustCode,
+        colCustName: colCustName,
+        colAddress: colAddress,
+        colTin: colTin,
+        colItemCode: colItemCode,
+        colItemDesc: colItemDesc,
+        colQty: colQty,
+        colUom: colUom,
+        colUnitPrice: colUnitPrice,
+        colLineAmount: colLineAmount,
+        colSiNo: colSiNo,
+        defaultRouteDate: defaultRouteDate,
+        salesRepName: repName,
+        salesRepCode: repCode,
+        actorUid: actorUid,
+        actorName: actorName,
+        itemMasterdata: itemMasterdata,
+        existingTransactions: existingTransactionsBySalesman[uid] ?? const [],
+        bookletState: bookletStatesBySalesman[uid],
+        now: now,
+      );
+      buckets.add(BulkSalesmanImportBucket(salesman: salesman, result: res));
+    }
+
+    return BulkTransactionImportParseResult(
+      buckets: List.unmodifiable(buckets),
+      globalErrors: List.unmodifiable(globalErrors),
+      totalRowsRead: totalRowsRead,
+      headerDetected: headerDetected,
+    );
+  }
+
   /// Extracts all unique `YYYY-MM-DD` route dates present in the uploaded file
   /// so the caller can fetch existing routes for those exact dates before
   /// running full duplicate & SI validation.
@@ -393,6 +815,67 @@ class TransactionImportService {
     final colLineAmount = headerMap?['lineAmount'] ?? 11;
     final colSiNo = headerMap?['siNo'] ?? 12;
 
+    final indexedRows = <({int excelRowNo, List<dynamic> row})>[];
+    for (var i = startIdx; i < rows.length; i++) {
+      final row = rows[i];
+      if (_isRowBlank(row)) continue;
+      indexedRows.add((excelRowNo: i + 1, row: row));
+    }
+
+    return _parseIndexedRowsForSalesman(
+      indexedRows: indexedRows,
+      headerDetected: headerDetected,
+      colDate: colDate,
+      colInvCode: colInvCode,
+      colCustCode: colCustCode,
+      colCustName: colCustName,
+      colAddress: colAddress,
+      colTin: colTin,
+      colItemCode: colItemCode,
+      colItemDesc: colItemDesc,
+      colQty: colQty,
+      colUom: colUom,
+      colUnitPrice: colUnitPrice,
+      colLineAmount: colLineAmount,
+      colSiNo: colSiNo,
+      defaultRouteDate: defaultRouteDate,
+      salesRepName: salesRepName,
+      salesRepCode: salesRepCode,
+      actorUid: actorUid,
+      actorName: actorName,
+      itemMasterdata: itemMasterdata,
+      existingTransactions: existingTransactions,
+      bookletState: bookletState,
+      now: now,
+    );
+  }
+
+  static TransactionImportParseResult _parseIndexedRowsForSalesman({
+    required List<({int excelRowNo, List<dynamic> row})> indexedRows,
+    required bool headerDetected,
+    required int colDate,
+    required int colInvCode,
+    required int colCustCode,
+    required int colCustName,
+    required int colAddress,
+    required int colTin,
+    required int colItemCode,
+    required int colItemDesc,
+    required int colQty,
+    required int colUom,
+    required int colUnitPrice,
+    required int colLineAmount,
+    required int colSiNo,
+    required String defaultRouteDate,
+    required String salesRepName,
+    required String salesRepCode,
+    String? actorUid,
+    String? actorName,
+    ItemMasterdata? itemMasterdata,
+    List<RouteTransaction> existingTransactions = const [],
+    SalesmanSiBookletState? bookletState,
+    DateTime? now,
+  }) {
     final masterByCode = _buildMasterEntryLookup(itemMasterdata);
     final defaultDateObj =
         _parseDateString(defaultRouteDate) ?? (now ?? DateTime.now());
@@ -403,11 +886,11 @@ class TransactionImportService {
     final affectedDates = <String>{};
     var totalRowsRead = 0;
 
-    for (var i = startIdx; i < rows.length; i++) {
-      final row = rows[i];
+    for (final entry in indexedRows) {
+      final row = entry.row;
       if (_isRowBlank(row)) continue;
       totalRowsRead++;
-      final excelRowNo = i + 1;
+      final excelRowNo = entry.excelRowNo;
 
       String cellStr(int idx) {
         if (idx < 0 || idx >= row.length) return '';
@@ -868,8 +1351,9 @@ class TransactionImportService {
     final excel = Excel.decodeBytes(bytes);
     if (excel.tables.isEmpty) return const [];
 
-    // Prefer our template sheet name if present, else first non-instructions sheet
-    Sheet? targetSheet = excel.tables[templateSheetName];
+    // Prefer our template sheet names if present, else first non-instructions sheet
+    Sheet? targetSheet =
+        excel.tables[bulkTemplateSheetName] ?? excel.tables[templateSheetName];
     if (targetSheet == null) {
       for (final entry in excel.tables.entries) {
         if (entry.key.trim().toLowerCase() != 'instructions') {
@@ -948,7 +1432,17 @@ class TransactionImportService {
           .trim();
       if (h.isEmpty) continue;
 
-      if (h == 'invoice date' ||
+      if (h == 'salesman code' ||
+          h == 'salesman ref code' ||
+          h == 'salesman ref' ||
+          h == 'sales rep code' ||
+          h == 'salesrep code' ||
+          h == 'rep code' ||
+          h == 'dsp code' ||
+          h == 'salesman id' ||
+          h == 'salesman') {
+        map.putIfAbsent('salesmanCode', () => i);
+      } else if (h == 'invoice date' ||
           h == 'invoiced date' ||
           h == 'route date' ||
           h == 'date') {
