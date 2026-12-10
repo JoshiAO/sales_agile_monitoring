@@ -86,6 +86,7 @@ class _AppRouterState extends State<AppRouter> {
         case UserRole.encoder:
           return const EncoderTabsScreen();
         case UserRole.superuser:
+        case UserRole.admin:
           return const SuperuserTabsScreen();
       }
     }

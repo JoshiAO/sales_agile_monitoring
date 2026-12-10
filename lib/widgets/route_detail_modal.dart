@@ -302,7 +302,8 @@ class _RouteDetailModalState extends State<RouteDetailModal> {
     final currentUser = context.watch<AuthProvider>().currentUser;
     final canApprove =
         currentUser?.role == UserRole.supervisor ||
-        currentUser?.role == UserRole.superuser;
+        currentUser?.role == UserRole.superuser ||
+        currentUser?.role == UserRole.admin;
 
     final size = MediaQuery.sizeOf(context);
     final isWide = size.width >= 900;
@@ -509,7 +510,7 @@ class _RouteDetailModalState extends State<RouteDetailModal> {
                 const SizedBox(height: 2),
                 Text(
                   showEmailSubtitle
-                      ? '${salesman.email}  •  $routeDateStr'
+                      ? '${salesman.displaySalesmanCode}  •  $routeDateStr'
                       : 'Salesman  •  $routeDateStr',
                   style: TextStyle(
                     fontSize: 12,

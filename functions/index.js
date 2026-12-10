@@ -249,8 +249,9 @@ exports.adminUpdateUserCredentials = onCall(
     const callerDoc = await admin.firestore().collection('users').doc(callerUid).get();
     const callerData = callerDoc.data() || {};
 
-    if (!callerDoc.exists || callerData.active !== true || callerData.role !== 'superuser') {
-      throw new HttpsError('permission-denied', 'Only active superusers can update credentials.');
+    const callerRole = callerData.role;
+    if (!callerDoc.exists || callerData.active !== true || (callerRole !== 'superuser' && callerRole !== 'admin')) {
+      throw new HttpsError('permission-denied', 'Only active superusers or admins can update credentials.');
     }
 
     const data = request.data;
@@ -267,13 +268,44 @@ exports.adminUpdateUserCredentials = onCall(
       throw new HttpsError('not-found', 'Target user was not found.');
     }
 
+    const targetData = targetDoc.data() || {};
     const callerCompanyId = callerData.company_ID;
-    const targetCompanyId = targetDoc.data()?.company_ID;
+    const targetCompanyId = targetData.company_ID;
     if (!callerCompanyId || targetCompanyId !== callerCompanyId) {
       throw new HttpsError(
         'permission-denied',
         'You can only manage credentials for users in your own company.'
       );
+    }
+
+    if (callerRole === 'admin') {
+      const targetRole = targetData.role;
+      if (targetRole === 'superuser' || targetRole === 'admin') {
+        throw new HttpsError(
+          'permission-denied',
+          'Admins cannot modify Superuser or Admin credentials.'
+        );
+      }
+
+      const adminBranchIds = Array.isArray(callerData.branchIds)
+        ? callerData.branchIds.filter((b) => typeof b === 'string' && b.trim().length > 0)
+        : [];
+      const targetBranchSet = new Set();
+      if (typeof targetData.branchId === 'string' && targetData.branchId.trim().length > 0) {
+        targetBranchSet.add(targetData.branchId.trim());
+      }
+      if (Array.isArray(targetData.branchIds)) {
+        for (const b of targetData.branchIds) {
+          if (typeof b === 'string' && b.trim().length > 0) targetBranchSet.add(b.trim());
+        }
+      }
+      const sharesBranch = adminBranchIds.some((b) => targetBranchSet.has(b));
+      if (!sharesBranch) {
+        throw new HttpsError(
+          'permission-denied',
+          'Admins can only update credentials for users within their assigned branches.'
+        );
+      }
     }
 
     const updates = {};

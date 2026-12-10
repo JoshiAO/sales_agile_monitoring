@@ -4,16 +4,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import 'package:compact_sales_monitoring/models/approval_request_model.dart';
 import 'package:compact_sales_monitoring/models/customer_masterdata_model.dart';
 import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
+import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/archive_service.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/customer_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/file_picker_helper.dart';
+import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/geo_hierarchy_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
+import 'package:compact_sales_monitoring/widgets/approval_requests_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/transaction_validation_card.dart';
 
 class DatabaseManagementScreen extends StatefulWidget {
   const DatabaseManagementScreen({super.key});
@@ -28,6 +34,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
   static final DateFormat _dateTimeFormat = DateFormat('MMM d, yyyy h:mm a');
 
   final ArchiveService _archiveService = ArchiveService();
+  final FirestoreService _firestoreService = FirestoreService();
   final ItemMasterdataService _itemMasterdataService = ItemMasterdataService();
   final CustomerMasterdataService _customerMasterdataService =
       CustomerMasterdataService();
@@ -545,6 +552,25 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
     return '${_displayDateFormat.format(_startDate)} – ${_displayDateFormat.format(_endDate)}';
   }
 
+  Future<Set<String>?> _resolveAllowedSalesmanIdsForViewer() async {
+    final currentUser = context.read<AuthProvider>().currentUser;
+    if (currentUser == null || currentUser.role == UserRole.superuser) {
+      return null;
+    }
+    final companyId = currentUser.companyId?.trim();
+    final rawSalesmen = (companyId != null && companyId.isNotEmpty)
+        ? await _firestoreService.getUsersByRoleAndCompany(
+            UserRole.salesman,
+            companyId,
+          )
+        : await _firestoreService.getUsersByRole(UserRole.salesman);
+    final scoped = BranchScopeHelper.filterUsersForViewer(
+      rawSalesmen,
+      viewer: currentUser,
+    );
+    return scoped.map((u) => u.uid).toSet();
+  }
+
   Future<void> _loadPreview() async {
     setState(() {
       _isLoadingPreview = true;
@@ -553,10 +579,12 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
 
     try {
       final companyId = context.read<AuthProvider>().currentUser?.companyId;
+      final allowedSalesmanIds = await _resolveAllowedSalesmanIdsForViewer();
       final preview = await _archiveService.previewSavedImages(
         startDate: _startDate,
         endDate: _endDate,
         companyId: companyId,
+        allowedSalesmanIds: allowedSalesmanIds,
       );
       if (!mounted) return;
       setState(() {
@@ -611,11 +639,13 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
     setState(() => _isArchiving = true);
     try {
       final companyId = context.read<AuthProvider>().currentUser?.companyId;
+      final allowedSalesmanIds = await _resolveAllowedSalesmanIdsForViewer();
       final result = await _archiveService.archiveRoutes(
         startDate: _startDate,
         endDate: _endDate,
         deleteAfterArchive: false,
         companyId: companyId,
+        allowedSalesmanIds: allowedSalesmanIds,
       );
       if (!mounted) return;
       await _showArchiveCompleteDialog(result);
@@ -633,6 +663,9 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
 
   Future<void> _handleDeleteSavedImages() async {
     if (_isArchiving || _isDeleting) return;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    if (currentUser == null) return;
+    final isAdmin = currentUser.role == UserRole.admin;
     final imageCount = _preview?.imageCount ?? 0;
     final routeCount = _preview?.routeCount ?? 0;
 
@@ -642,6 +675,83 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
           content: Text('No saved images found for the selected date/range.'),
         ),
       );
+      return;
+    }
+
+    if (isAdmin) {
+      final confirmRequest = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.approval_outlined, color: Colors.deepOrange),
+              SizedBox(width: 8),
+              Expanded(child: Text('Request Image Deletion Approval?')),
+            ],
+          ),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Date Range: ${_rangeLabel()}',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'This will submit an approval request to Superuser to permanently delete $imageCount saved call image(s) across $routeCount route(s) within your assigned branch(es).',
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Submit Approval Request'),
+            ),
+          ],
+        ),
+      );
+      if (confirmRequest != true || !mounted) return;
+
+      setState(() => _isDeleting = true);
+      try {
+        final isoFmt = DateFormat('yyyy-MM-dd');
+        await _firestoreService.createApprovalRequest(
+          companyId: currentUser.companyId?.trim() ?? '',
+          type: ApprovalRequestType.deleteSavedImages,
+          requester: currentUser,
+          payload: {
+            'startDate': isoFmt.format(_startDate),
+            'endDate': isoFmt.format(_endDate),
+            'routeCount': routeCount,
+            'imageCount': imageCount,
+            'branchIds': currentUser.effectiveBranchIds.toList(),
+          },
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Delete Saved Images request submitted for Superuser approval.',
+            ),
+          ),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to submit request: $e')),
+        );
+      } finally {
+        if (mounted) setState(() => _isDeleting = false);
+      }
       return;
     }
 
@@ -1094,6 +1204,82 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                         ],
                       ),
                       const SizedBox(height: 14),
+                      if (context.watch<AuthProvider>().currentUser != null)
+                        StreamBuilder<List<ApprovalRequest>>(
+                          stream: _firestoreService.watchApprovalRequests(
+                            companyId: context
+                                .read<AuthProvider>()
+                                .currentUser
+                                ?.companyId,
+                            requesterUid: context
+                                        .read<AuthProvider>()
+                                        .currentUser
+                                        ?.role ==
+                                    UserRole.superuser
+                                ? null
+                                : context.read<AuthProvider>().currentUser?.uid,
+                          ),
+                          builder: (context, snap) {
+                            final pendingImgReqs = (snap.data ?? const [])
+                                .where(
+                                  (r) =>
+                                      r.isPending &&
+                                      r.type ==
+                                          ApprovalRequestType.deleteSavedImages,
+                                )
+                                .toList();
+                            if (pendingImgReqs.isEmpty) {
+                              return const SizedBox.shrink();
+                            }
+                            final isSu = context
+                                    .read<AuthProvider>()
+                                    .currentUser
+                                    ?.role ==
+                                UserRole.superuser;
+                            return Container(
+                              margin: const EdgeInsets.only(bottom: 12),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                                border:
+                                    Border.all(color: Colors.amber.shade200),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.approval_outlined,
+                                    size: 18,
+                                    color: Colors.amber.shade900,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      isSu
+                                          ? '${pendingImgReqs.length} pending Admin image deletion request(s) awaiting approval.'
+                                          : 'You have ${pendingImgReqs.length} pending image deletion request(s) awaiting Superuser approval.',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.amber.shade900,
+                                      ),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: () => showApprovalRequestsDialog(
+                                      context,
+                                      onResolved: _loadPreview,
+                                    ),
+                                    child: const Text('Review'),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
                       Align(
                         alignment: Alignment.centerRight,
                         child: FilledButton.icon(
@@ -1114,11 +1300,31 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                                     color: Colors.white,
                                   ),
                                 )
-                              : const Icon(Icons.delete_forever_outlined),
+                              : Icon(
+                                  context
+                                              .watch<AuthProvider>()
+                                              .currentUser
+                                              ?.role ==
+                                          UserRole.admin
+                                      ? Icons.approval_outlined
+                                      : Icons.delete_forever_outlined,
+                                ),
                           label: Text(
                             _isDeleting
-                                ? 'Deleting Images...'
-                                : 'Delete Saved Images',
+                                ? (context
+                                            .read<AuthProvider>()
+                                            .currentUser
+                                            ?.role ==
+                                        UserRole.admin
+                                    ? 'Submitting Request...'
+                                    : 'Deleting Images...')
+                                : (context
+                                            .watch<AuthProvider>()
+                                            .currentUser
+                                            ?.role ==
+                                        UserRole.admin
+                                    ? 'Request Image Deletion Approval'
+                                    : 'Delete Saved Images'),
                           ),
                         ),
                       ),
@@ -1672,6 +1878,11 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+
+              // Card 6: Transaction Validation (DMS Reconciliation)
+              const TransactionValidationCard(),
+              const SizedBox(height: 24),
             ],
           ),
         ),

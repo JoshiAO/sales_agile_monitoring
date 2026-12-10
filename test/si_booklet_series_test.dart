@@ -327,22 +327,24 @@ void main() {
       final itemizedRows = decoded.tables['Itemized Details']!.rows;
 
       // Summary headers & values
-      expect(summaryRows[0][16]?.value.toString(), 'SI Series');
-      expect(summaryRows[0][17]?.value.toString(), 'Voided SI');
-      expect(summaryRows[1][16]?.value.toString(), '123456-458,123460-461');
-      expect(summaryRows[1][17]?.value.toString(), '123459');
+      expect(summaryRows[0][1]?.value.toString(), 'Salesman Code');
+      expect(summaryRows[0][3]?.value.toString(), 'Branch');
+      expect(summaryRows[0][17]?.value.toString(), 'SI Series');
+      expect(summaryRows[0][18]?.value.toString(), 'Voided SI');
+      expect(summaryRows[1][17]?.value.toString(), '123456-458,123460-461');
+      expect(summaryRows[1][18]?.value.toString(), '123459');
 
       // Itemized Details per-page SI series
-      expect(itemizedRows[0][13]?.value.toString(), 'SI Series');
+      expect(itemizedRows[0][14]?.value.toString(), 'SI Series');
       // Item 1 -> page 1 -> 123456
-      expect(itemizedRows[1][5]?.value.toString(), '1');
-      expect(itemizedRows[1][13]?.value.toString(), '123456');
+      expect(itemizedRows[1][6]?.value.toString(), '1');
+      expect(itemizedRows[1][14]?.value.toString(), '123456');
       // Item 10 -> page 2 -> 123457
-      expect(itemizedRows[10][5]?.value.toString(), '2');
-      expect(itemizedRows[10][13]?.value.toString(), '123457');
+      expect(itemizedRows[10][6]?.value.toString(), '2');
+      expect(itemizedRows[10][14]?.value.toString(), '123457');
       // Item 37 -> page 5 -> 123461
-      expect(itemizedRows[37][5]?.value.toString(), '5');
-      expect(itemizedRows[37][13]?.value.toString(), '123461');
+      expect(itemizedRows[37][6]?.value.toString(), '5');
+      expect(itemizedRows[37][14]?.value.toString(), '123461');
     });
 
     test('DailyInvoicePdfService builds PDF with SI series numbers', () async {

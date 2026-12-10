@@ -20,6 +20,9 @@ class UserProvisioningService {
     String? name,
     bool active = true,
     String? companyId,
+    String? branchId,
+    List<String> branchIds = const [],
+    String? salesmanRefCode,
   }) async {
     FirebaseApp? secondaryApp;
     FirebaseAuth? secondaryAuth;
@@ -54,6 +57,9 @@ class UserProvisioningService {
         name: trimmedName == null || trimmedName.isEmpty ? null : trimmedName,
         active: active,
         companyId: companyId,
+        branchId: branchId,
+        branchIds: branchIds,
+        salesmanRefCode: salesmanRefCode,
       );
     } on FirebaseAuthException catch (e) {
       throw Exception(e.message ?? 'Failed to create the authentication account.');
@@ -102,6 +108,11 @@ class UserProvisioningService {
         SalesmanClassification.booking,
     String? newEmail,
     String? newPassword,
+    String? branchId,
+    List<String>? branchIds,
+    String? salesmanRefCode,
+    bool updateBranchFields = false,
+    bool updateSalesmanRefCode = false,
   }) async {
     final normalizedCurrentEmail = currentEmail.trim().toLowerCase();
     final normalizedNewEmail = newEmail?.trim().toLowerCase();
@@ -146,7 +157,7 @@ class UserProvisioningService {
       }
     }
 
-    await _firestoreService.updateUser(uid, {
+    final updatePayload = <String, dynamic>{
       'email': shouldUpdateEmail ? normalizedNewEmail : normalizedCurrentEmail,
       'name': trimmedName == null || trimmedName.isEmpty ? null : trimmedName,
       'fsName': null,
@@ -157,7 +168,36 @@ class UserProvisioningService {
       'salesmanClassification': role == UserRole.salesman
           ? classificationToString(salesmanClassification)
           : null,
-    });
+    };
+
+    if (updateBranchFields) {
+      updatePayload['branchId'] =
+          (role == UserRole.salesman || role == UserRole.encoder)
+              ? ((branchId?.trim().isNotEmpty == true)
+                  ? branchId!.trim()
+                  : null)
+              : null;
+      updatePayload['branchIds'] =
+          (role == UserRole.admin ||
+                  role == UserRole.manager ||
+                  role == UserRole.supervisor)
+              ? (branchIds ?? const <String>[])
+                  .map((e) => e.trim())
+                  .where((e) => e.isNotEmpty)
+                  .toSet()
+                  .toList()
+              : <String>[];
+    }
+
+    if (updateSalesmanRefCode) {
+      updatePayload['salesmanRefCode'] = role == UserRole.salesman &&
+              salesmanRefCode != null &&
+              salesmanRefCode.trim().isNotEmpty
+          ? salesmanRefCode.trim().toUpperCase()
+          : null;
+    }
+
+    await _firestoreService.updateUser(uid, updatePayload);
 
     if (role == UserRole.salesman &&
         supervisorId != null &&

@@ -82,11 +82,7 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
     return (n != null && n.isNotEmpty) ? n : widget.salesman.email;
   }
 
-  String get _salesmanCode {
-    final email = widget.salesman.email.trim();
-    if (email.contains('@')) return email.split('@').first;
-    return email;
-  }
+  String get _salesmanCode => widget.salesman.displaySalesmanCode;
 
   @override
   void initState() {

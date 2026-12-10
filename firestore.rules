@@ -43,12 +43,53 @@ service cloud.firestore {
       return signedIn() && myRole() == 'superuser' && isActiveUser();
     }
 
+    function isAdmin() {
+      return signedIn() && myRole() == 'admin' && isActiveUser();
+    }
+
+    function isSuperuserOrAdmin() {
+      return isSuperuser() || isAdmin();
+    }
+
     function isManager() {
       return signedIn() && myRole() == 'manager' && isActiveUser();
     }
 
     function isSuperuserOrManager() {
-      return isSuperuser() || isManager();
+      return isSuperuser() || isAdmin() || isManager();
+    }
+
+    function myBranchIds() {
+      return myUserExists() && ('branchIds' in myUserData()) && myUserData().branchIds is list
+        ? myUserData().branchIds
+        : [];
+    }
+
+    function targetSharesAdminBranch(data) {
+      let adminBranches = myBranchIds();
+      let singleMatch = ('branchId' in data) && data.branchId is string && data.branchId in adminBranches;
+      let multiMatch = ('branchIds' in data) && data.branchIds is list && data.branchIds.hasAny(adminBranches);
+      return adminBranches.size() > 0 && (singleMatch || multiMatch);
+    }
+
+    function isSafeAdminUserUpdate() {
+      let adminBranches = myBranchIds();
+      let targetNotPrivileged = resource.data.role != 'superuser' && resource.data.role != 'admin';
+      let nextNotPrivileged = request.resource.data.role != 'superuser' && request.resource.data.role != 'admin';
+      let sameComp = sameCompany(resource.data) && sameCompany(request.resource.data);
+      let nextSingleAllowed = !('branchId' in request.resource.data) ||
+        request.resource.data.branchId == null ||
+        request.resource.data.branchId in adminBranches;
+      let nextMultiAllowed = !('branchIds' in request.resource.data) ||
+        !(request.resource.data.branchIds is list) ||
+        request.resource.data.branchIds.hasOnly(adminBranches);
+      return isAdmin() &&
+        sameComp &&
+        targetNotPrivileged &&
+        nextNotPrivileged &&
+        targetSharesAdminBranch(resource.data) &&
+        nextSingleAllowed &&
+        nextMultiAllowed;
     }
 
     function isSupervisor() {
@@ -160,7 +201,8 @@ service cloud.firestore {
       allow read: if signedIn();
 
       allow update: if (isOwner(userId) && isActiveUser() && isSafeOwnerUserUpdate()) ||
-        isSuperuser();
+        isSuperuser() ||
+        isSafeAdminUserUpdate();
 
       allow create: if isSuperuser();
       allow delete: if isSuperuser();
@@ -185,7 +227,9 @@ service cloud.firestore {
       allow create: if isActiveUser() && (
         (isSuperuserOrManager() &&
           request.resource.data.createdBy == request.auth.uid &&
-          (request.resource.data.creatorRole == 'superuser' || request.resource.data.creatorRole == 'manager') &&
+          (request.resource.data.creatorRole == 'superuser' ||
+            request.resource.data.creatorRole == 'admin' ||
+            request.resource.data.creatorRole == 'manager') &&
           isValidAnnouncementWindow(request.resource.data)) ||
         (isSupervisor() &&
           request.resource.data.createdBy == request.auth.uid &&
@@ -217,6 +261,37 @@ service cloud.firestore {
     match /settings/{document=**} {
       allow read: if signedIn();
       allow write: if isSuperuser();
+    }
+
+    match /branches/{branchId} {
+      allow read: if isActiveUser() && (isSuperuser() || sameCompany(resource.data));
+      allow create: if isSuperuser();
+      allow update: if isSuperuser();
+      allow delete: if isSuperuser();
+    }
+
+    match /approval_requests/{requestId} {
+      allow read: if isActiveUser() && (
+        (isSuperuser() && sameCompany(resource.data)) ||
+        (isAdmin() && sameCompany(resource.data) && resource.data.requestedByUid == request.auth.uid)
+      );
+
+      allow create: if isAdmin() &&
+        sameCompany(request.resource.data) &&
+        request.resource.data.requestedByUid == request.auth.uid &&
+        request.resource.data.status == 'pending';
+
+      allow update: if isActiveUser() && (
+        (isSuperuser() && sameCompany(resource.data)) ||
+        (isAdmin() &&
+          sameCompany(resource.data) &&
+          resource.data.requestedByUid == request.auth.uid &&
+          resource.data.status == 'pending' &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt']))
+      );
+
+      allow delete: if isSuperuser() && sameCompany(resource.data);
     }
 
     match /routes/{routeId} {
@@ -263,12 +338,12 @@ service cloud.firestore {
       );
 
       allow create: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         isEncoderOf(salesmanId)
       );
 
       allow update: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         isEncoderOf(salesmanId) ||
         (isOwner(salesmanId) && isSafeSalesmanBookletUpdate())
       );
@@ -283,7 +358,7 @@ service cloud.firestore {
       );
 
       allow create, update: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         (isEncoder() && myCompanyId() == companyId &&
           request.resource.data.company_ID == companyId)
       );
@@ -293,31 +368,31 @@ service cloud.firestore {
 
     match /item_masterdata/{companyId} {
       allow read: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         myCompanyId() == companyId
       );
 
-      allow create, update, delete: if isSuperuser();
+      allow create, update, delete: if isSuperuserOrAdmin();
     }
 
     match /customer_masterdata/{docId} {
       allow read: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         myCompanyId() == docId ||
         (resource != null && resource.data.company_ID == myCompanyId())
       );
 
-      allow create, update, delete: if isSuperuser();
+      allow create, update, delete: if isSuperuserOrAdmin();
     }
 
     match /geo_hierarchy/{docId} {
       allow read: if isActiveUser() && (
-        isSuperuser() ||
+        isSuperuserOrAdmin() ||
         myCompanyId() == docId ||
         (resource != null && resource.data.company_ID == myCompanyId())
       );
 
-      allow create, update, delete: if isSuperuser();
+      allow create, update, delete: if isSuperuserOrAdmin();
     }
 
     match /agile_targets/{targetId} {

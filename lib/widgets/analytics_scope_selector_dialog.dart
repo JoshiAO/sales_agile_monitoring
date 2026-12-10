@@ -235,8 +235,9 @@ class _AnalyticsScopeSelectorDialogState
       if (!stat.matchesFilter(_filter)) return false;
       if (q.isEmpty) return true;
       final name = _displayName(stat.salesman).toLowerCase();
+      final code = stat.salesman.displaySalesmanCode.toLowerCase();
       final email = stat.salesman.email.toLowerCase();
-      return name.contains(q) || email.contains(q);
+      return name.contains(q) || code.contains(q) || email.contains(q);
     }).toList();
 
     filtered.sort(
@@ -599,7 +600,7 @@ class _AnalyticsScopeSelectorDialogState
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        s.email,
+                                        s.displaySalesmanCode,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(

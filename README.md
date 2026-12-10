@@ -4,13 +4,14 @@ Sales Agile Monitoring is a multi-role Flutter + Firebase app for field sales op
 
 ## Overview
 
-The app supports five roles across Android and Web:
+The app supports six roles across Android and Web:
 
-- **Salesman (Android)** — capture first and last calls with biometric selfie guidance, view Today's Target (Productive Calls & STT), intercept/import SFA PDF invoices with multi-UOM Item Masterdata lookup and active-call SI protection, track daily transactions with automatic Sales Invoice (SI) booklet series numbering and live page voiding, and submit daily Agile actuals.
-- **Supervisor (Web)** — monitor assigned salesmen, review routes on the map, inspect weekly calls grids, review transactions and weekly **Transactions BI Analytics**, set daily Agile targets, and compare targets vs actuals.
-- **Manager (Web)** — oversee company-wide teams, routes, transactions, weekly **Transactions BI Analytics**, and Agile summaries.
-- **Encoder (Web)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets (including release/retrieval sub-ranges), review assigned salesmen's transactions, weekly **Transactions BI Analytics**, and itemized invoices, manually encode transactions for unapproved/new customer accounts, perform Bulk Edit SI re-sequencing, SI overwrites, and void/un-void cascades, and export Excel reports with SI series tracking.
-- **Superuser (Web)** — view all teams, manage users (including profile photos, classifications, assignments, and SI booklets), encode manual transactions, inspect weekly **Transactions BI Analytics** across all teams or individual salesmen, upload 5-column Item Masterdata (`CS`, `SC`, `PC` pricing), review global route activity, inspect Agile summaries, manage database/app versions, and archive route data.
+- **Salesman (Android — Single Branch)** — capture first and last calls with biometric selfie guidance, view Today's Target (Productive Calls & STT), intercept/import SFA PDF invoices with multi-UOM Item Masterdata lookup and active-call SI protection, track daily transactions with automatic Sales Invoice (SI) booklet series numbering and live page voiding, and submit daily Agile actuals.
+- **Encoder (Web — Single Branch)** — access the dedicated Encoder Portal to configure Sales Invoice (SI) booklets (including release/retrieval sub-ranges), review assigned salesmen's transactions (within the same branch), weekly **Transactions BI Analytics**, and itemized invoices, manually encode transactions for unapproved/new customer accounts, perform Bulk Edit SI re-sequencing, SI overwrites, and void/un-void cascades, and export Excel reports with SI series tracking.
+- **Supervisor (Web — Multi-Branch)** — monitor directly assigned active salesmen within their assigned branch(es), review routes on the map, inspect weekly calls grids, review transactions and weekly **Transactions BI Analytics**, set daily Agile targets, and compare targets vs actuals.
+- **Manager (Web — Multi-Branch)** — oversee active supervisors and salesmen across their assigned branch(es) across Home, Map, Transactions, weekly **Transactions BI Analytics**, Agile summaries, Team View, and Calls View.
+- **Admin (Web — Multi-Branch, assigned by Superuser)** — near-Superuser operational management strictly scoped to their Superuser-assigned branch(es). Can manage users, branch assignments (within their branches), Salesmen Reference Codes, Transactions, Analytics, Agile, and Database Management (including Transaction Validation & Masterdata), with **Superuser approval required** for **Create User**, **Delete User**, and **Delete Saved Images**, and **App Version** reserved exclusively for Superusers.
+- **Superuser (Web — Exempted / All Branches)** — company-wide visibility across all branches and unassigned users, creates/edits branches and assigns branches to Admins, reviews and executes **Superuser Approval Requests**, manages users (including profile photos, classifications, assignments, DMS reference codes, and SI booklets), reconciles DMS data via **Transaction Validation**, uploads Masterdata (`Item`, `Customer`, `Geo`), manages **App Version**, and archives/cleans saved call images.
 
 Company-aware behavior is enforced across startup branding and user management:
 
@@ -73,25 +74,23 @@ Company-aware behavior is enforced across startup branding and user management:
   - **SI Preview & Void / Un-Void Cascades**: Inspect `SI No.` on every 9-row merged invoice page, mark voided pages or un-void mistakes with a Before → After chronological cascade diff preview.
   - **Excel Export with SI Series**: Exports `SI Series` (e.g., `1223456-461` or `123456-458,123460-461`) and `Voided SI` in `Transactions Summary`, plus per-page `SI Series` in `Itemized Details` (kept unmerged per UOM line).
 
-### Superuser
+### Superuser & Admin
 
-- Home tab showing supervisor team summaries.
-- Map tab showing all routes for the selected day.
-- Archive flow for exporting route data over a date range.
-- Agile tab showing supervisor-level rollups of targets and actuals.
-- Preview pages for drilling into team and salesman performance.
-- User management:
-  - creating users and assigning supervisors, encoders, and salesman classifications
-  - uploading profile pictures with an interactive circular crop dialog and automatic 512×512 JPEG compression (≤ 150 KB)
-  - editing user assignments
-  - activating or deactivating accounts
-  - deleting accounts
-  - updating authentication credentials via Cloud Functions
-  - automatic `company_ID` inheritance for newly created users
-- **Database & App Version** management tools for data administration, force-update control, and **5-column Item Masterdata** (`Item Code`, `Item Description`, `CS`, `SC`, `PC`) Excel/CSV upload, downloadable `.xlsx` template, and live preview/viewer.
-- **Manual Transactions & Excel Import**: Full create, bulk Excel/CSV import (with downloadable `.xlsx` template), edit, and delete support for customer transactions alongside Encoders.
-- **Announcements tab** — full announcement management across all teams.
-- **Feeds tab** — global timeline with two-way heart toggle.
+- **Responsive Home, Agile, Team Preview & Calls View Cards**: Modern elevated SaaS card system (`DashboardCardTheme`) with responsive Desktop & Mobile breakpoints, avatars, color-coded KPI pills, Agile target achievement progress bars, and preserved **Wide / Compact** and **Cards / Grid** toggles.
+- **Active-Only Dashboard Filtering**: Inactive users are automatically hidden from dashboards and performance pages (Home, Map, Transactions, Analytics, Agile, Calls View, Encoder Overview) and shown only in **Manage Users** and **Team View**.
+- **User Management (`+` Full-Screen Dim Action Menu)**:
+  - **Add / Edit User**: Redesigned responsive section-card modal supporting role selection, dynamic single-branch / multi-branch / exempted assignment, salesman classification, DMS Reference Code validation, and Admin approval submission.
+  - **Branch Management**: Two-tab dialog for creating/editing company branches (Superuser) and assigning Single-Branch (`Salesman`, `Encoder`), Multi-Branch (`Admin`, `Manager`, `Supervisor`), and Exempted (`Superuser`) access with strict upward branch visibility across all upper roles.
+  - **Salesmen Reference Code Management**: Searchable, branch-filterable bulk editor with live duplicate checking, batch Firestore save, and Excel/CSV template + bulk import. Operational pages, modals, and Excel exports display each salesman's DMS Reference Code instead of raw email (falling back to email prefix when unset), while User Management displays both code badge and login email.
+  - Profile photo upload with interactive circular crop dialog and automatic 512×512 JPEG compression (≤ 150 KB), account activation/deactivation, credential updates via Cloud Functions, and automatic `company_ID` inheritance.
+- **Superuser Approval Requests Center**: Live sidebar badge and inline pending banners in User Management and Database Management. Admins submit requests for **Create User** (Superuser sets initial password upon Approve & Execute — zero plaintext passwords stored in Firestore), **Delete User**, and **Delete Saved Images** (branch-scoped), with full Pending/History tracking and Cancel/Reject notes.
+- **Database Management & Transaction Validation (DMS Reconciliation)**:
+  - Card 1–2: Date/range Saved Call Images archive (ZIP + Excel) and cleanup (gated by Superuser approval for Admins).
+  - Card 3–5: **Item Masterdata** (5-column `CS`/`SC`/`PC`), **Customer Reference Data**, and **Geo Hierarchy Data** uploads with templates and viewers.
+  - Card 6 (**Transaction Validation**): Independent Single Date / Date Range picker, Branch filter, All / Multi-select Salesmen picker (with `Include Booking` toggle), 2-sheet Excel export with `Salesman Code` and `Branch` columns for DMS comparison, and **Import Missing Transactions** (pick Date + Salesman → launches Excel/CSV import preview & atomic commit with automatic duplicate Invoice Code skipping).
+- **App Version Management** (Superuser-only): Force-update version control and APK download URL settings.
+- **Manual Transactions & Excel Import**: Full create, bulk Excel/CSV import, edit, and delete support alongside Encoders.
+- **Announcements & Feeds**: Full announcement management across teams and global timeline with two-way heart toggle.
 
 ## App Flowchart
 
@@ -253,7 +252,9 @@ storage.rules
 
 | Collection | Description |
 |---|---|
-| `users` | User profiles, roles, and supervisor assignments |
+| `users` | User profiles, roles (`salesman`, `encoder`, `supervisor`, `manager`, `admin`, `superuser`), `branchId`/`branchIds`, `salesmanRefCode`, and supervisor/encoder assignments |
+| `branches` | Per-company branch definitions (`name`, optional `code`, `active`, `company_ID`) used for single-branch and multi-branch visibility scoping |
+| `approval_requests` | Superuser approval queue (`create_user`, `delete_user`, `delete_saved_images`) submitted by branch-scoped Admins with status, requester/resolver metadata, and execution summaries |
 | `routes` | Daily route documents with call images, checkpoints, and captured/manual transactions (including `pageSiNumbers`, `voidedSiEntries`, and lightweight `hasFirstCall: false` docs for manual transactions) |
 | `item_masterdata` | Consolidated per-company Item Masterdata (`item_masterdata/{companyId}`) storing `code`, `description`, and `CS`/`SC`/`PC` prices in a single compact document (1 Firestore read/day on mobile) |
 | `customer_masterdata` | Consolidated per-company Customer Reference Data (`customer_masterdata/{companyId}`, auto-chunked only if > 700 KB) storing `Customer Code`, `Customer Name`, `Address`, `Barangay`, `City`, `Province`, and `TIN` for exact Analytics lookup |
@@ -268,7 +269,9 @@ storage.rules
 
 ## Security Model
 
-- Authenticated users can read only the data relevant to their role.
+- Authenticated users can read only the data relevant to their role and branch assignment.
+- Hierarchical branch scoping ensures users assigned to a branch appear only to upper roles sharing that branch (`Salesman`/`Encoder`: 1 branch; `Supervisor`/`Manager`/`Admin`: 1 or more branches; `Superuser`: exempted company-wide).
+- `Admin` users can edit non-Superuser/non-Admin accounts within their Superuser-assigned branch(es), while direct user creation, user deletion, saved image deletion, branch creation, and App Version updates remain restricted to `Superuser` (with Admin actions routed through `approval_requests`).
 - Transactions and routes are accessible to Superusers/Admins, Managers, Supervisors, and Encoders according to company and assignment scope.
 - Encoders can create lightweight transaction-only route documents (`hasFirstCall: false, hasLastCall: false`) and update `transactions` for their assigned salesmen without altering call check-in records.
 - Supervisors can manage targets for their own team.
@@ -371,6 +374,23 @@ flutter build apk
 ```
 
 ## Changelog
+
+### v3.2.0 — December 10, 2026
+
+- **Transaction Validation (DMS Reconciliation) in Database Management**:
+  - Added self-contained **Card 6: Transaction Validation** in `DatabaseManagementScreen` (`TransactionValidationCard`) with its own Single Date / Date Range selector, Branch filter, All / Multi-select Salesmen picker (defaulting to Van Ex-Truck with an `Include Booking` toggle), and live summary chips.
+  - Exports a 2-sheet Excel workbook (`Transactions Summary` + `Itemized Details`) with **Salesman Code** (DMS Reference Code) and **Branch** columns for side-by-side DMS comparison.
+  - Added **Import Missing Transactions** workflow allowing users to pick the target Route Date and Salesman (searchable by Name or Ref Code) and launch the Excel/CSV import preview & atomic commit dialog with automatic duplicate Invoice Code skipping.
+- **New `Admin` Role & Superuser Approval Workflow**:
+  - Added `UserRole.admin` across Flutter routing, Auth, Firestore rules, and Cloud Functions (`adminUpdateUserCredentials`). Admins are branch-restricted (multi-branch assigned by Superuser) and do not see **App Version** (Superuser-only).
+  - Built the **Superuser Approval Requests** queue (`approval_requests` collection + `ApprovalRequestsDialog` + live sidebar badge + inline banners in User Management and Database Management). Admin **Create User** (Superuser sets initial password on approval — no plaintext passwords stored in Firestore), **Delete User**, and branch-scoped **Delete Saved Images** requests all execute upon Superuser approval.
+- **User Management `+` Action Menu, Branch Management & Salesmen Reference Code Management**:
+  - Upgraded the `+` FAB in `UserManagementScreen` to open a full-screen dimmed overlay menu (`showGeneralDialog`) with 3 actions: **Add User** (redesigned responsive `UserFormDialog`), **Branch Management** (`BranchManagementDialog`), and **Salesmen Reference Code Management** (`SalesmanRefCodeDialog`).
+  - Implemented strict hierarchical **Branch Users Visibility** (`BranchScopeHelper` + `BranchFilterDropdown`): Single-Branch (`Salesman`, `Encoder`), Multi-Branch (`Admin`, `Manager`, `Supervisor`), and Exempted (`Superuser`) across Home, Map, Transactions, Analytics, Agile, Team Preview, Calls View, Encoder Overview, User Management, and Database Management.
+  - Replaced salesman emails with **Salesman Reference Codes** (`displaySalesmanCode`, falling back to email prefix) across operational screens, modals, and Excel exports while retaining login email alongside the code badge in User Management.
+- **Responsive Card Redesign & Active-Only Dashboard Visibility**:
+  - Created `DashboardCardTheme` and redesigned Home, Agile, Team Preview, Calls View, and Supervisor Home/Agile cards with a modern elevated SaaS layout, avatars, color-coded KPI pills, Agile progress bars, and responsive Desktop/Mobile viewport grids while preserving Wide/Compact and Cards/Grid toggles.
+  - Filtered inactive users out of all dashboards and performance views (`activeOnly: true`), keeping them visible only in **Manage Users** and **Team View**.
 
 ### v3.1.2 — December 8, 2026
 

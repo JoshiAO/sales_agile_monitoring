@@ -7,13 +7,18 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/agile_export_service.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
+import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
+import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _SupervisorAgileViewMode { wide, compact }
 
@@ -36,6 +41,8 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
   _SupervisorAgileViewMode _viewMode = _SupervisorAgileViewMode.wide;
   bool _isSavingTargets = false;
   bool _isExporting = false;
+  List<CompanyBranch> _branches = const [];
+  String _selectedBranchFilter = BranchFilterValue.all;
 
   final Map<String, TextEditingController> _productiveTargetControllers = {};
   final Map<String, TextEditingController> _sttTargetControllers = {};
@@ -76,10 +83,20 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
         date: date,
       ),
       _firestoreService.getRoutesByDate(currentUser.uid, date),
+      _firestoreService.getBranchesByCompany(currentUser.companyId),
     ]);
 
-    final team = (results[0] as List<AppUser>).toList()
-      ..sort(
+    final rawTeam = results[0] as List<AppUser>;
+    final branches = results[4] as List<CompanyBranch>;
+    if (mounted) {
+      _branches = branches;
+    }
+    final team = BranchScopeHelper.filterUsersForViewer(
+      rawTeam,
+      viewer: currentUser,
+      selectedBranchFilter: _selectedBranchFilter,
+      activeOnly: true,
+    )..sort(
         (left, right) => _displayName(left).compareTo(_displayName(right)),
       );
     final targetsBySalesman = results[1] as Map<String, AgileTarget>;
@@ -445,11 +462,39 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
   Widget build(BuildContext context) {
     final currency = NumberFormat.currency(symbol: '', decimalDigits: 2);
     final compactActions = MediaQuery.sizeOf(context).width < 680;
+    final currentUser = context.watch<AuthProvider>().currentUser;
+    final visibleBranches = currentUser == null
+        ? const <CompanyBranch>[]
+        : BranchScopeHelper.visibleBranchesForViewer(
+            _branches,
+            currentUser,
+            activeOnly: false,
+          );
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Agile'),
         actions: [
+          if (currentUser != null &&
+              BranchScopeHelper.shouldShowBranchFilter(
+                visibleBranches,
+                currentUser,
+              ))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+              child: BranchFilterDropdown(
+                visibleBranches: visibleBranches,
+                viewer: currentUser,
+                selectedBranchFilter: _selectedBranchFilter,
+                compact: compactActions,
+                onChanged: (val) {
+                  setState(() {
+                    _selectedBranchFilter = val;
+                    _pageFuture = _loadPageData();
+                  });
+                },
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Center(
@@ -622,7 +667,12 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
               autovalidateMode: AutovalidateMode.onUserInteraction,
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final columns = _cardsPerRow(constraints.maxWidth);
+                  final columns = DashboardCardTheme.responsiveColumns(
+                    constraints.maxWidth,
+                    maxColumns: _viewMode == _SupervisorAgileViewMode.compact ? 4 : 3,
+                    minCardWidth:
+                        _viewMode == _SupervisorAgileViewMode.compact ? 290 : 340,
+                  );
                   const spacing = 12.0;
                   const horizontalPadding = 32.0;
                   final availableWidth =
@@ -711,17 +761,17 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
                             LayoutBuilder(
                               builder: (context, constraints) {
                                 final stacked = constraints.maxWidth < 560;
-                                final first = _SummaryMetricCard(
-                                  label: 'Team Total Productive Calls',
+                                final first = DashboardHeroKpiCard(
+                                  label: 'Team Productive Calls',
                                   value: '$totalProductive',
-                                  icon: Icons.storefront,
-                                  color: Colors.blue,
+                                  icon: Icons.storefront_rounded,
+                                  accentColor: const Color(0xFF2563EB),
                                 );
-                                final second = _SummaryMetricCard(
-                                  label: 'Team Total Actual Sale',
-                                  value: currency.format(totalActualSale),
-                                  icon: Icons.payments_outlined,
-                                  color: Colors.teal,
+                                final second = DashboardHeroKpiCard(
+                                  label: 'Team Actual Sale',
+                                  value: '₱${currency.format(totalActualSale)}',
+                                  icon: Icons.payments_rounded,
+                                  accentColor: const Color(0xFF0D9488),
                                 );
 
                                 if (stacked) {
@@ -813,11 +863,7 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
 
   String get _displayName {
     final trimmedName = salesman.name?.trim() ?? '';
-    return trimmedName.isNotEmpty ? trimmedName : salesman.email;
-  }
-
-  bool get _showEmailLine {
-    return _displayName.toLowerCase() != salesman.email.trim().toLowerCase();
+    return trimmedName.isNotEmpty ? trimmedName : salesman.displaySalesmanCode;
   }
 
   double _indexValue({required double actual, required double target}) {
@@ -836,210 +882,200 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
     final productivePercent = productiveIndex * 100;
     final sttPercent = sttIndex * 100;
 
-    return Card(
-      margin: EdgeInsets.zero,
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey.shade300),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
+    return Container(
+      decoration: DashboardCardTheme.elevatedCardDecoration(),
+      padding: EdgeInsets.all(mode == _SupervisorAgileViewMode.wide ? 15 : 13),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              UserAvatar(
+                profilePicUrl: salesman.profilePic,
+                displayName: _displayName,
+                radius: mode == _SupervisorAgileViewMode.wide ? 20 : 16,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize:
+                            mode == _SupervisorAgileViewMode.wide ? 15 : 14,
+                        fontWeight: FontWeight.w800,
+                        color: const Color(0xFF0F172A),
                       ),
-                      if (_showEmailLine) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          salesman.email,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: Colors.grey.shade700),
-                        ),
-                      ] else ...[
-                        const SizedBox(height: 16),
-                      ],
-                    ],
-                  ),
+                    ),
+                    const SizedBox(height: 4),
+                    DashboardPill.code(salesman.displaySalesmanCode),
+                  ],
                 ),
-                const SizedBox(width: 12),
-                _StatusTag(active: salesman.active),
-              ],
+              ),
+              const SizedBox(width: 8),
+              DashboardPill.status(active: salesman.active),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (mode == _SupervisorAgileViewMode.wide) ...[
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final stacked = constraints.maxWidth < 340;
+
+                final productiveField = TextFormField(
+                  controller: productiveTargetController,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    filled: true,
+                    fillColor: Color(0xFFF8FAFC),
+                    labelText: 'Prod. Calls Target',
+                    hintText: '0-100',
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                  ),
+                  validator: (value) {
+                    final parsed = int.tryParse((value ?? '').trim());
+                    if (parsed == null) return 'Target is required';
+                    if (parsed < 0 || parsed > 100) {
+                      return 'Target must be between 0 and 100';
+                    }
+                    return null;
+                  },
+                );
+
+                final sttField = TextFormField(
+                  controller: sttTargetController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  inputFormatters: const [_TwoDecimalInputFormatter()],
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    filled: true,
+                    fillColor: Color(0xFFF8FAFC),
+                    labelText: 'STT Target',
+                    hintText: 'e.g. 5000.00',
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                  ),
+                  validator: (value) {
+                    final text = (value ?? '').trim();
+                    if (text.isEmpty) return 'STT target is required';
+                    if (!RegExp(r'^\d+(\.\d{1,2})?$').hasMatch(text)) {
+                      return 'Use numeric format, max 2 decimals';
+                    }
+                    return null;
+                  },
+                );
+
+                if (stacked) {
+                  return Column(
+                    children: [
+                      productiveField,
+                      const SizedBox(height: 10),
+                      sttField,
+                    ],
+                  );
+                }
+
+                return Row(
+                  children: [
+                    Expanded(child: productiveField),
+                    const SizedBox(width: 10),
+                    Expanded(child: sttField),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 10),
-            if (mode == _SupervisorAgileViewMode.wide) ...[
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final stacked = constraints.maxWidth < 620;
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final stacked = constraints.maxWidth < 260;
 
-                  final productiveField = TextFormField(
-                    controller: productiveTargetController,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      labelText: 'Productive Calls Target',
-                      hintText: 'Enter target (0-100)',
-                      border: OutlineInputBorder(),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                    ),
-                    validator: (value) {
-                      final parsed = int.tryParse((value ?? '').trim());
-                      if (parsed == null) return 'Target is required';
-                      if (parsed < 0 || parsed > 100) {
-                        return 'Target must be between 0 and 100';
-                      }
-                      return null;
-                    },
-                  );
+                final productiveBox = DashboardMetricTile(
+                  icon: Icons.storefront_outlined,
+                  accentColor: const Color(0xFF2563EB),
+                  label: 'Prod. Calls (Actual / Target)',
+                  value: '$productiveActual / $productiveTarget',
+                  subtitle:
+                      '${productiveIndex.toStringAsFixed(2)}x • ${productivePercent.toStringAsFixed(1)}%',
+                  progressPercent: productivePercent,
+                );
+                final sttBox = DashboardMetricTile(
+                  icon: Icons.payments_outlined,
+                  accentColor: const Color(0xFF0D9488),
+                  label: 'STT (Actual / Target)',
+                  value:
+                      '${currency.format(sttActual)} / ${currency.format(sttTarget)}',
+                  subtitle:
+                      '${sttIndex.toStringAsFixed(2)}x • ${sttPercent.toStringAsFixed(1)}%',
+                  progressPercent: sttPercent,
+                );
 
-                  final sttField = TextFormField(
-                    controller: sttTargetController,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    inputFormatters: const [_TwoDecimalInputFormatter()],
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      labelText: 'STT Target for today',
-                      hintText: 'e.g. 5000.00',
-                      border: OutlineInputBorder(),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                    ),
-                    validator: (value) {
-                      final text = (value ?? '').trim();
-                      if (text.isEmpty) return 'STT target is required';
-                      if (!RegExp(r'^\d+(\.\d{1,2})?$').hasMatch(text)) {
-                        return 'Use numeric format, max 2 decimals';
-                      }
-                      return null;
-                    },
-                  );
-
-                  if (stacked) {
-                    return Column(
-                      children: [
-                        productiveField,
-                        const SizedBox(height: 10),
-                        sttField,
-                      ],
-                    );
-                  }
-
-                  return Row(
+                if (stacked) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: productiveField),
-                      const SizedBox(width: 10),
-                      Expanded(child: sttField),
+                      productiveBox,
+                      const SizedBox(height: 8),
+                      sttBox,
                     ],
                   );
-                },
-              ),
-              const SizedBox(height: 10),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final stacked = constraints.maxWidth < 240;
+                }
 
-                  final productiveBox = _MetricWithIndexBox(
-                    icon: Icons.storefront,
-                    iconColor: Colors.blue.shade700,
-                    label: 'Prod. Calls Target / Actual',
-                    value: '$productiveTarget / $productiveActual',
-                    indexValue: productiveIndex,
-                  );
-                  final sttBox = _MetricWithIndexBox(
-                    icon: Icons.payments_outlined,
-                    iconColor: Colors.teal.shade700,
-                    label: 'STT Target / Actual',
-                    value:
-                        '${currency.format(sttTarget)} / ${currency.format(sttActual)}',
-                    indexValue: sttIndex,
-                  );
-
-                  if (stacked) {
-                    return Column(
-                      children: [
-                        productiveBox,
-                        const SizedBox(height: 10),
-                        sttBox,
-                      ],
-                    );
-                  }
-
-                  return IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: productiveBox),
-                        const SizedBox(width: 10),
-                        Expanded(child: sttBox),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ],
-            if (mode == _SupervisorAgileViewMode.compact) ...[
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final stacked = constraints.maxWidth < 240;
-
-                  final productiveIcon = _CompactIndexIcon(
-                    icon: Icons.storefront,
-                    label: 'Productive',
-                    percent: productivePercent,
-                    color: Colors.blue.shade700,
-                  );
-                  final sttIcon = _CompactIndexIcon(
-                    icon: Icons.payments_outlined,
-                    label: 'STT',
-                    percent: sttPercent,
-                    color: Colors.teal.shade700,
-                  );
-
-                  if (stacked) {
-                    return Column(
-                      children: [
-                        productiveIcon,
-                        const SizedBox(height: 10),
-                        sttIcon,
-                      ],
-                    );
-                  }
-
-                  return Row(
+                return IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: productiveIcon),
-                      const SizedBox(width: 10),
-                      Expanded(child: sttIcon),
+                      Expanded(child: productiveBox),
+                      const SizedBox(width: 8),
+                      Expanded(child: sttBox),
                     ],
-                  );
-                },
-              ),
-            ],
+                  ),
+                );
+              },
+            ),
+          ] else ...[
+            Row(
+              children: [
+                Expanded(
+                  child: DashboardMetricTile(
+                    icon: Icons.storefront_outlined,
+                    accentColor: const Color(0xFF2563EB),
+                    label: 'Prod. Calls',
+                    value: '$productiveActual / $productiveTarget',
+                    subtitle: '${productivePercent.toStringAsFixed(1)}%',
+                    progressPercent: productivePercent,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DashboardMetricTile(
+                    icon: Icons.payments_outlined,
+                    accentColor: const Color(0xFF0D9488),
+                    label: 'STT Sale',
+                    value: currency.format(sttActual),
+                    subtitle: '${sttPercent.toStringAsFixed(1)}%',
+                    progressPercent: sttPercent,
+                  ),
+                ),
+              ],
+            ),
           ],
-        ),
+        ],
       ),
     );
   }

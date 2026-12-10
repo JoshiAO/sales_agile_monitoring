@@ -1,6 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-enum UserRole { salesman, supervisor, superuser, manager, encoder }
+enum UserRole { salesman, supervisor, superuser, admin, manager, encoder }
 
 enum SalesmanClassification { vanExTruck, booking }
 
@@ -36,6 +36,9 @@ class AppUser {
   final String? logoutResolvedBy;
   final String? logoutResolvedByName;
   final String? companyId;
+  final String? branchId;
+  final List<String> branchIds;
+  final String? salesmanRefCode;
 
   AppUser({
     required this.uid,
@@ -56,6 +59,9 @@ class AppUser {
     this.logoutResolvedBy,
     this.logoutResolvedByName,
     this.companyId,
+    this.branchId,
+    this.branchIds = const [],
+    this.salesmanRefCode,
   });
 
   bool get isVanExTruck =>
@@ -64,18 +70,102 @@ class AppUser {
   bool get isBooking =>
       salesmanClassification == SalesmanClassification.booking;
 
+  bool get isBranchExempt => role == UserRole.superuser;
+
+  bool get isSingleBranchRole =>
+      role == UserRole.salesman || role == UserRole.encoder;
+
+  bool get isMultiBranchRole =>
+      role == UserRole.admin ||
+      role == UserRole.manager ||
+      role == UserRole.supervisor;
+
+  /// Canonical set of branch IDs assigned to this user regardless of whether
+  /// stored as `branchId` (single-branch) or `branchIds` (multi-branch).
+  Set<String> get effectiveBranchIds {
+    final result = <String>{};
+    if (isSingleBranchRole) {
+      final single = branchId?.trim();
+      if (single != null && single.isNotEmpty) {
+        result.add(single);
+      } else if (branchIds.isNotEmpty) {
+        final first = branchIds.first.trim();
+        if (first.isNotEmpty) result.add(first);
+      }
+      return result;
+    }
+    if (isMultiBranchRole) {
+      for (final id in branchIds) {
+        final trimmed = id.trim();
+        if (trimmed.isNotEmpty) result.add(trimmed);
+      }
+      final single = branchId?.trim();
+      if (single != null && single.isNotEmpty) {
+        result.add(single);
+      }
+      return result;
+    }
+    return result;
+  }
+
+  bool get hasAssignedBranches => effectiveBranchIds.isNotEmpty;
+
+  bool get hasSalesmanRefCode =>
+      salesmanRefCode != null && salesmanRefCode!.trim().isNotEmpty;
+
+  String get emailPrefix {
+    final trimmed = email.trim();
+    final atIndex = trimmed.indexOf('@');
+    if (atIndex <= 0) return trimmed.toUpperCase();
+    return trimmed.substring(0, atIndex).toUpperCase();
+  }
+
+  /// Displays the DMS Salesman Reference Code when assigned; otherwise falls
+  /// back to the email prefix (e.g. `KEA0002`) so operational views stay clean.
+  String get displaySalesmanCode {
+    final code = salesmanRefCode?.trim();
+    if (code != null && code.isNotEmpty) return code.toUpperCase();
+    return emailPrefix.isNotEmpty ? emailPrefix : email;
+  }
+
   factory AppUser.fromMap(Map<String, dynamic> data, {required String uid}) {
     final rawClassification =
         (data['salesmanClassification'] ??
                 data['classification'] ??
                 data['salesmanType'])
             as String?;
+    final parsedRole = roleFromString(data['role'] as String? ?? 'salesman');
+    final rawBranchId = (data['branchId'] as String?)?.trim();
+    final normalizedBranchId =
+        (rawBranchId != null && rawBranchId.isNotEmpty) ? rawBranchId : null;
+    final rawBranchIds = <String>[];
+    if (data['branchIds'] is Iterable) {
+      for (final entry in (data['branchIds'] as Iterable)) {
+        final v = entry?.toString().trim() ?? '';
+        if (v.isNotEmpty && !rawBranchIds.contains(v)) {
+          rawBranchIds.add(v);
+        }
+      }
+    }
+    if (rawBranchIds.isEmpty &&
+        normalizedBranchId != null &&
+        (parsedRole == UserRole.admin ||
+            parsedRole == UserRole.manager ||
+            parsedRole == UserRole.supervisor)) {
+      rawBranchIds.add(normalizedBranchId);
+    }
+    final rawRefCode =
+        (data['salesmanRefCode'] ?? data['salesmanCode']) as String?;
+    final normalizedRefCode =
+        (rawRefCode != null && rawRefCode.trim().isNotEmpty)
+            ? rawRefCode.trim().toUpperCase()
+            : null;
     return AppUser(
       uid: uid,
       email: data['email'] as String? ?? '',
       name: data['name'] as String?,
       fsName: data['fsName'] as String?,
-      role: roleFromString(data['role'] as String? ?? 'salesman'),
+      role: parsedRole,
       active: data['active'] as bool? ?? false,
       supervisorId: data['supervisorId'] as String?,
       encoderId: (data['encoderId'] as String?)?.trim().isEmpty == true
@@ -97,6 +187,9 @@ class AppUser {
                       data['companyID'])
                   as String?)
               ?.trim(),
+      branchId: normalizedBranchId,
+      branchIds: List<String>.unmodifiable(rawBranchIds),
+      salesmanRefCode: normalizedRefCode,
     );
   }
 
@@ -119,6 +212,9 @@ class AppUser {
       'logoutResolvedBy': logoutResolvedBy,
       'logoutResolvedByName': logoutResolvedByName,
       'company_ID': companyId,
+      'branchId': branchId,
+      'branchIds': branchIds,
+      'salesmanRefCode': salesmanRefCode,
     };
   }
 
@@ -142,6 +238,11 @@ class AppUser {
     String? logoutResolvedBy,
     String? logoutResolvedByName,
     String? companyId,
+    String? branchId,
+    bool clearBranchId = false,
+    List<String>? branchIds,
+    String? salesmanRefCode,
+    bool clearSalesmanRefCode = false,
   }) {
     return AppUser(
       uid: uid ?? this.uid,
@@ -164,6 +265,11 @@ class AppUser {
       logoutResolvedBy: logoutResolvedBy ?? this.logoutResolvedBy,
       logoutResolvedByName: logoutResolvedByName ?? this.logoutResolvedByName,
       companyId: companyId ?? this.companyId,
+      branchId: clearBranchId ? null : (branchId ?? this.branchId),
+      branchIds: branchIds ?? this.branchIds,
+      salesmanRefCode: clearSalesmanRefCode
+          ? null
+          : (salesmanRefCode ?? this.salesmanRefCode),
     );
   }
 }
@@ -176,6 +282,8 @@ UserRole roleFromString(String role) {
       return UserRole.supervisor;
     case 'superuser':
       return UserRole.superuser;
+    case 'admin':
+      return UserRole.admin;
     case 'manager':
       return UserRole.manager;
     case 'encoder':
@@ -193,6 +301,8 @@ String roleToString(UserRole role) {
       return 'supervisor';
     case UserRole.superuser:
       return 'superuser';
+    case UserRole.admin:
+      return 'admin';
     case UserRole.manager:
       return 'manager';
     case UserRole.encoder:

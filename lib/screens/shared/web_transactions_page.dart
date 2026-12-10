@@ -3,12 +3,15 @@ import 'package:compact_sales_monitoring/widgets/device_activation_banner.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/constants/app_constants.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_export_service.dart';
+import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_bulk_si_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_cascade_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_overwrite_dialog.dart';
@@ -54,6 +57,8 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
   String _searchQuery = '';
 
   List<AppUser> _coveredSalesmen = [];
+  List<CompanyBranch> _branches = [];
+  String _selectedBranchFilter = BranchFilterValue.all;
   Map<String, List<RouteTransaction>> _transactionsBySalesman = {};
   Map<String, List<SalesRoute>> _routesBySalesman = {};
   Map<String, int> _duplicateCountBySalesman = {};
@@ -112,9 +117,9 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
       case _SalesmanSortOption.nameDesc:
         return 'Name (Z–A)';
       case _SalesmanSortOption.emailAsc:
-        return 'Email (A–Z)';
+        return 'Code (A–Z)';
       case _SalesmanSortOption.emailDesc:
-        return 'Email (Z–A)';
+        return 'Code (Z–A)';
     }
   }
 
@@ -143,9 +148,11 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
       }
 
       final companyId = currentUser.companyId;
+      final branches = await _firestoreService.getBranchesByCompany(companyId);
       List<AppUser> rawSalesmen;
       switch (currentUser.role) {
         case UserRole.superuser:
+        case UserRole.admin:
         case UserRole.manager:
           rawSalesmen = (companyId != null && companyId.isNotEmpty)
               ? await _firestoreService.getUsersByRoleAndCompany(
@@ -170,8 +177,15 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
           break;
       }
 
+      final scopedSalesmen = BranchScopeHelper.filterUsersForViewer(
+        rawSalesmen,
+        viewer: currentUser,
+        selectedBranchFilter: _selectedBranchFilter,
+        activeOnly: true,
+      );
+
       // Only Van Ex-Truck salesmen capture transactions.
-      final vanSalesmen = rawSalesmen.where((u) => u.isVanExTruck).toList();
+      final vanSalesmen = scopedSalesmen.where((u) => u.isVanExTruck).toList();
       final salesmanIds = vanSalesmen.map((u) => u.uid).toList();
 
       final startStr = _dateFormat.format(_startDate);
@@ -179,8 +193,8 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
       List<SalesRoute> routes = const [];
       if (salesmanIds.isNotEmpty) {
-        if ((currentUser.role == UserRole.superuser ||
-                currentUser.role == UserRole.manager) &&
+        if (currentUser.role == UserRole.superuser &&
+            _selectedBranchFilter == BranchFilterValue.all &&
             companyId != null &&
             companyId.isNotEmpty) {
           routes = await _firestoreService.getAllRoutesByDateRangeAndCompany(
@@ -238,6 +252,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
       if (!mounted) return;
       setState(() {
+        _branches = branches;
         _coveredSalesmen = vanSalesmen;
         _transactionsBySalesman = grouped;
         _routesBySalesman = groupedRoutes;
@@ -272,8 +287,10 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         ? List<AppUser>.from(source)
         : source.where((u) {
             final name = (u.name ?? '').toLowerCase();
+            final code = u.displaySalesmanCode.toLowerCase();
             final email = u.email.toLowerCase();
             return name.contains(normalizedQuery) ||
+                code.contains(normalizedQuery) ||
                 email.contains(normalizedQuery);
           }).toList();
 
@@ -288,9 +305,13 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
             _displayName(a).toLowerCase(),
           );
         case _SalesmanSortOption.emailAsc:
-          return a.email.toLowerCase().compareTo(b.email.toLowerCase());
+          return a.displaySalesmanCode
+              .toLowerCase()
+              .compareTo(b.displaySalesmanCode.toLowerCase());
         case _SalesmanSortOption.emailDesc:
-          return b.email.toLowerCase().compareTo(a.email.toLowerCase());
+          return b.displaySalesmanCode
+              .toLowerCase()
+              .compareTo(a.displaySalesmanCode.toLowerCase());
       }
     });
     return filtered;
@@ -464,11 +485,13 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
     setState(() => _isExporting = true);
     try {
+      final branchNamesById = {for (final b in _branches) b.id: b.name};
       final result = await _exportService.exportTransactions(
         records: records,
         startDate: _startDate,
         endDate: _endDate,
         filePrefix: prefix,
+        branchNamesById: branchNamesById,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -588,7 +611,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                             style: const TextStyle(fontWeight: FontWeight.w600),
                           ),
                           subtitle: Text(
-                            '${salesman.email} • ${txs.length} inv • ₱${_moneyFormat.format(total)}',
+                            '${salesman.displaySalesmanCode} • ${txs.length} inv • ₱${_moneyFormat.format(total)}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 12),
@@ -817,7 +840,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      salesman.email,
+                                      salesman.displaySalesmanCode,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -908,7 +931,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                       Text(
                         activeSalesman == null
                             ? _dateRangeLabel()
-                            : '${activeSalesman.email}  •  ${_dateRangeLabel()}',
+                            : '${activeSalesman.displaySalesmanCode}  •  ${_dateRangeLabel()}',
                         style: TextStyle(
                           fontSize: 12.5,
                           color: Colors.grey.shade600,
@@ -1533,10 +1556,42 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         .where((u) => u.uid == _selectedSalesmanId)
         .firstOrNull;
 
+    final currentUser = context.watch<AuthProvider>().currentUser;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Transactions'),
         actions: [
+          if (currentUser != null)
+            Builder(
+              builder: (ctx) {
+                final visibleBranches =
+                    BranchScopeHelper.visibleBranchesForViewer(
+                  _branches,
+                  currentUser,
+                  activeOnly: false,
+                );
+                if (!BranchScopeHelper.shouldShowBranchFilter(
+                  visibleBranches,
+                  currentUser,
+                )) {
+                  return const SizedBox.shrink();
+                }
+                return Padding(
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+                  child: BranchFilterDropdown(
+                    visibleBranches: visibleBranches,
+                    viewer: currentUser,
+                    selectedBranchFilter: _selectedBranchFilter,
+                    compact: MediaQuery.sizeOf(ctx).width < 720,
+                    onChanged: (val) {
+                      setState(() => _selectedBranchFilter = val);
+                      _loadData();
+                    },
+                  ),
+                );
+              },
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: OutlinedButton.icon(

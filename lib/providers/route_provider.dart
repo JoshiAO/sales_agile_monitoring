@@ -60,7 +60,12 @@ class RouteProvider extends ChangeNotifier {
   bool get isAligningRoads => _isAligningRoads;
   String? get error => _error;
 
-  Future<void> fetchRoutesByDate(String supervisorId, String date, {bool silent = false}) async {
+  Future<void> fetchRoutesByDate(
+    String supervisorId,
+    String date, {
+    bool silent = false,
+    Set<String>? allowedSalesmanIds,
+  }) async {
     final gen = ++_roadAlignGeneration;
     if (!silent && _routes.isEmpty) {
       _isLoading = true;
@@ -69,7 +74,16 @@ class RouteProvider extends ChangeNotifier {
     }
 
     try {
-      _routes = await _firestoreService.getRoutesByDate(supervisorId, date);
+      final fetched = await _firestoreService.getRoutesByDate(
+        supervisorId,
+        date,
+        salesmanIds: allowedSalesmanIds?.toList(),
+      );
+      _routes = allowedSalesmanIds == null
+          ? fetched
+          : fetched
+              .where((r) => allowedSalesmanIds.contains(r.salesmanId))
+              .toList();
       _assignDistinctSalesmanColors();
       _seedImmediatePolylines();
     } catch (e) {
@@ -84,7 +98,11 @@ class RouteProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> fetchAllRoutesByDate(String date, {bool silent = false}) async {
+  Future<void> fetchAllRoutesByDate(
+    String date, {
+    bool silent = false,
+    Set<String>? allowedSalesmanIds,
+  }) async {
     final gen = ++_roadAlignGeneration;
     if (!silent && _routes.isEmpty) {
       _isLoading = true;
@@ -93,7 +111,12 @@ class RouteProvider extends ChangeNotifier {
     }
 
     try {
-      _routes = await _firestoreService.getAllRoutesByDate(date);
+      final fetched = await _firestoreService.getAllRoutesByDate(date);
+      _routes = allowedSalesmanIds == null
+          ? fetched
+          : fetched
+              .where((r) => allowedSalesmanIds.contains(r.salesmanId))
+              .toList();
       _assignDistinctSalesmanColors();
       _seedImmediatePolylines();
     } catch (e) {
@@ -112,6 +135,7 @@ class RouteProvider extends ChangeNotifier {
     String companyId,
     String date, {
     bool silent = false,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final gen = ++_roadAlignGeneration;
     if (!silent && _routes.isEmpty) {
@@ -121,10 +145,15 @@ class RouteProvider extends ChangeNotifier {
     }
 
     try {
-      _routes = await _firestoreService.getAllRoutesByDateAndCompany(
+      final fetched = await _firestoreService.getAllRoutesByDateAndCompany(
         companyId,
         date,
       );
+      _routes = allowedSalesmanIds == null
+          ? fetched
+          : fetched
+              .where((r) => allowedSalesmanIds.contains(r.salesmanId))
+              .toList();
       _assignDistinctSalesmanColors();
       _seedImmediatePolylines();
     } catch (e) {

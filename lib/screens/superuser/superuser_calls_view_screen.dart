@@ -1,12 +1,17 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/calls_grid_export_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum CallsFilter { allWithCalls, allSalesmen, completedFirstAndLast, onlyFirstCall }
 enum CallsSort {
@@ -23,11 +28,13 @@ enum CallsSort {
 class SuperuserCallsViewScreen extends StatefulWidget {
   final AppUser supervisor;
   final DateTime selectedDate;
+  final String? selectedBranchFilter;
 
   const SuperuserCallsViewScreen({
     super.key,
     required this.supervisor,
     required this.selectedDate,
+    this.selectedBranchFilter,
   });
 
   @override
@@ -109,7 +116,18 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
     if (!forceRefresh && _cachedTeam != null) {
       return _cachedTeam!;
     }
-    final team = (await _firestoreService.getSupervisorTeam(widget.supervisor.uid)).toList()
+    final viewer = context.read<AuthProvider>().currentUser;
+    final rawTeam =
+        await _firestoreService.getSupervisorTeam(widget.supervisor.uid);
+    final team = (viewer == null
+            ? rawTeam.where((u) => u.active)
+            : BranchScopeHelper.filterSupervisorTeamForViewer(
+                team: rawTeam,
+                viewer: viewer,
+                selectedBranchFilter: widget.selectedBranchFilter,
+                activeOnly: true,
+              ))
+        .toList()
       ..sort((a, b) => _displayName(a).compareTo(_displayName(b)));
     _cachedTeam = team;
     return team;
@@ -186,7 +204,7 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
 
   String _displayName(AppUser salesman) {
     final trimmedName = salesman.name?.trim() ?? '';
-    return trimmedName.isNotEmpty ? trimmedName : salesman.email;
+    return trimmedName.isNotEmpty ? trimmedName : salesman.displaySalesmanCode;
   }
 
   void _toggleViewMode(bool tabular) {
@@ -264,9 +282,9 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
       case CallsSort.lastCallDesc:
         return 'Last Call (Descending)';
       case CallsSort.salesmanEmailAsc:
-        return 'Salesman Email (A - Z)';
+        return 'Salesman Code (A - Z)';
       case CallsSort.salesmanEmailDesc:
-        return 'Salesman Email (Z - A)';
+        return 'Salesman Code (Z - A)';
       case CallsSort.salesmanNameAsc:
         return 'Salesman Name (A - Z)';
       case CallsSort.salesmanNameDesc:
@@ -489,9 +507,13 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
         withCalls.sort((a, b) {
           switch (_sort) {
             case CallsSort.salesmanEmailAsc:
-              return a.email.toLowerCase().compareTo(b.email.toLowerCase());
+              return a.displaySalesmanCode
+                  .toLowerCase()
+                  .compareTo(b.displaySalesmanCode.toLowerCase());
             case CallsSort.salesmanEmailDesc:
-              return b.email.toLowerCase().compareTo(a.email.toLowerCase());
+              return b.displaySalesmanCode
+                  .toLowerCase()
+                  .compareTo(a.displaySalesmanCode.toLowerCase());
             case CallsSort.salesmanNameAsc:
               return _displayName(a).toLowerCase().compareTo(_displayName(b).toLowerCase());
             case CallsSort.salesmanNameDesc:
@@ -528,12 +550,17 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
 
         return LayoutBuilder(
           builder: (context, constraints) {
-            final columns = constraints.maxWidth < 700 ? 1 : (constraints.maxWidth / 360).floor();
-            final gridDelegate = SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: columns,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
-              mainAxisExtent: 200,
+            final columns = DashboardCardTheme.responsiveColumns(
+              constraints.maxWidth,
+              maxColumns: 4,
+              minCardWidth: 320,
+            );
+            const spacing = 14.0;
+            const horizontalPadding = 32.0;
+            final cardWidth = DashboardCardTheme.cardWidthFor(
+              (constraints.maxWidth - horizontalPadding).clamp(240.0, 9999.0),
+              columns: columns,
+              spacing: spacing,
             );
 
             return RefreshIndicator(
@@ -542,43 +569,43 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
                 padding: const EdgeInsets.all(16),
                 children: [
                   _buildControlsBar(includeDateRangeControls: false),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
 
                   // With Calls Section
-                  _SectionHeader(title: '--- With Calls (${withCalls.length}) ---'),
+                  _SectionHeader(title: 'With Calls (${withCalls.length})'),
                   const SizedBox(height: 12),
                   if (withCalls.isEmpty)
                     const Center(child: Text('No salesmen match the filter.'))
                   else
-                    GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate: gridDelegate,
-                      itemCount: withCalls.length,
-                      itemBuilder: (context, index) {
-                        final user = withCalls[index];
+                    Wrap(
+                      spacing: spacing,
+                      runSpacing: spacing,
+                      children: withCalls.map((user) {
                         final route = data.routesBySalesman[user.uid];
-                        return _SalesmanCallCard(salesman: user, route: route);
-                      },
+                        return SizedBox(
+                          width: cardWidth,
+                          child: _SalesmanCallCard(salesman: user, route: route),
+                        );
+                      }).toList(),
                     ),
 
-                  const SizedBox(height: 32),
+                  const SizedBox(height: 28),
 
                   // Non Calls Section
-                  _SectionHeader(title: '--- Non Calls (${nonCalls.length}) ---'),
+                  _SectionHeader(title: 'Non Calls (${nonCalls.length})'),
                   const SizedBox(height: 12),
                   if (nonCalls.isEmpty)
                     const Center(child: Text('All salesmen have calls.'))
                   else
-                    GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate: gridDelegate,
-                      itemCount: nonCalls.length,
-                      itemBuilder: (context, index) {
-                        final user = nonCalls[index];
-                        return _SalesmanCallCard(salesman: user, route: null);
-                      },
+                    Wrap(
+                      spacing: spacing,
+                      runSpacing: spacing,
+                      children: nonCalls.map((user) {
+                        return SizedBox(
+                          width: cardWidth,
+                          child: _SalesmanCallCard(salesman: user, route: null),
+                        );
+                      }).toList(),
                     ),
                 ],
               ),
@@ -687,9 +714,13 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
         filteredTeam.sort((a, b) {
           switch (_sort) {
             case CallsSort.salesmanEmailAsc:
-              return a.email.toLowerCase().compareTo(b.email.toLowerCase());
+              return a.displaySalesmanCode
+                  .toLowerCase()
+                  .compareTo(b.displaySalesmanCode.toLowerCase());
             case CallsSort.salesmanEmailDesc:
-              return b.email.toLowerCase().compareTo(a.email.toLowerCase());
+              return b.displaySalesmanCode
+                  .toLowerCase()
+                  .compareTo(a.displaySalesmanCode.toLowerCase());
             case CallsSort.salesmanNameAsc:
               return _displayName(a).toLowerCase().compareTo(_displayName(b).toLowerCase());
             case CallsSort.salesmanNameDesc:
@@ -811,10 +842,7 @@ class _SuperuserCallsViewScreenState extends State<SuperuserCallsViewScreen> {
                     ],
                   ),
                   const SizedBox(height: 8),
-                  SizedBox(
-                    height: 200,
-                    child: _SalesmanCallCard(salesman: salesman, route: route),
-                  ),
+                  _SalesmanCallCard(salesman: salesman, route: route),
                 ],
               ),
             ),
@@ -831,14 +859,27 @@ class _SectionHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-          fontWeight: FontWeight.w700,
-          color: Colors.grey.shade700,
+    return Row(
+      children: [
+        Expanded(child: Divider(color: Colors.grey.shade300)),
+        Container(
+          margin: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            title,
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF475569),
+            ),
+          ),
         ),
-      ),
+        Expanded(child: Divider(color: Colors.grey.shade300)),
+      ],
     );
   }
 }
@@ -858,68 +899,106 @@ class _SalesmanCallCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final name = salesman.name?.trim().isNotEmpty == true ? salesman.name! : salesman.email;
+    final name = salesman.name?.trim().isNotEmpty == true
+        ? salesman.name!
+        : salesman.displaySalesmanCode;
     final timeFormat = DateFormat('h:mm a');
 
-    final distanceText = route != null ? '${route!.estimatedDistanceKm.toStringAsFixed(2)} km' : '0.00 km';
+    final hasFirst = route != null && route!.hasFirstCall;
+    final hasLast = route != null && route!.hasLastCall;
+    final distanceText = route != null
+        ? '${route!.estimatedDistanceKm.toStringAsFixed(2)} km'
+        : '0.00 km';
 
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey.shade300),
+    final accentBorder = hasFirst && hasLast
+        ? const Color(0xFFA7F3D0)
+        : (hasFirst ? const Color(0xFFC7D2FE) : const Color(0xFFE5E7EB));
+
+    return Container(
+      decoration: DashboardCardTheme.elevatedCardDecoration(
+        borderColor: accentBorder,
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
-            ),
-            if (name.toLowerCase() != salesman.email.toLowerCase())
-              Text(
-                salesman.email,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              UserAvatar(
+                profilePicUrl: salesman.profilePic,
+                displayName: name,
+                radius: 19,
               ),
-            const SizedBox(height: 4),
-            Text(
-              'Distance Traveled: $distanceText',
-              style: TextStyle(color: Colors.blue.shade700, fontWeight: FontWeight.w600, fontSize: 13),
-            ),
-            const Divider(height: 16),
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _CallInfoBlock(
-                      title: 'First Call',
-                      timeText: (route != null && route!.hasFirstCall) ? timeFormat.format(route!.first.timestamp) : '--',
-                      hasCall: route != null && route!.hasFirstCall,
-                      onMapTap: (route != null && route!.hasFirstCall) ? () => _launchMap(route!.first.lat, route!.first.lon) : null,
-                      imageUrl: (route != null && route!.hasFirstCall) ? route!.first.imageUrl : null,
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                        color: Color(0xFF0F172A),
+                      ),
                     ),
-                  ),
-                  const VerticalDivider(width: 16),
-                  Expanded(
-                    child: _CallInfoBlock(
-                      title: 'Last Call',
-                      timeText: (route != null && route!.hasLastCall) ? timeFormat.format(route!.last.timestamp) : '--',
-                      hasCall: route != null && route!.hasLastCall,
-                      onMapTap: (route != null && route!.hasLastCall) ? () => _launchMap(route!.last.lat, route!.last.lon) : null,
-                      imageUrl: (route != null && route!.hasLastCall) ? route!.last.imageUrl : null,
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        DashboardPill.code(salesman.displaySalesmanCode),
+                        DashboardPill(
+                          label: distanceText,
+                          backgroundColor: const Color(0xFFEFF6FF),
+                          foregroundColor: const Color(0xFF1D4ED8),
+                          icon: Icons.route_rounded,
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _CallInfoBlock(
+                  title: 'First Call',
+                  timeText: hasFirst
+                      ? timeFormat.format(route!.first.timestamp)
+                      : '--',
+                  hasCall: hasFirst,
+                  accentColor: const Color(0xFF16A34A),
+                  onMapTap: hasFirst
+                      ? () => _launchMap(route!.first.lat, route!.first.lon)
+                      : null,
+                  imageUrl: hasFirst ? route!.first.imageUrl : null,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _CallInfoBlock(
+                  title: 'Last Call',
+                  timeText:
+                      hasLast ? timeFormat.format(route!.last.timestamp) : '--',
+                  hasCall: hasLast,
+                  accentColor: const Color(0xFFDC2626),
+                  onMapTap: hasLast
+                      ? () => _launchMap(route!.last.lat, route!.last.lon)
+                      : null,
+                  imageUrl: hasLast ? route!.last.imageUrl : null,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -929,6 +1008,7 @@ class _CallInfoBlock extends StatelessWidget {
   final String title;
   final String timeText;
   final bool hasCall;
+  final Color accentColor;
   final VoidCallback? onMapTap;
   final String? imageUrl;
 
@@ -936,6 +1016,7 @@ class _CallInfoBlock extends StatelessWidget {
     required this.title,
     required this.timeText,
     required this.hasCall,
+    required this.accentColor,
     this.onMapTap,
     this.imageUrl,
   });
@@ -981,45 +1062,84 @@ class _CallInfoBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                title,
-                style: TextStyle(fontSize: 12, color: Colors.grey.shade700, fontWeight: FontWeight.w600),
-              ),
-            ),
-            if (hasCall) ...[
-              if (imageUrl != null && imageUrl!.isNotEmpty)
-                InkWell(
-                  onTap: () => _showImageDialog(context, imageUrl!),
-                  borderRadius: BorderRadius.circular(50),
-                  child: Padding(
-                    padding: const EdgeInsets.all(4.0),
-                    child: Icon(Icons.image_outlined, size: 16, color: Theme.of(context).colorScheme.primary),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+      decoration: BoxDecoration(
+        color: hasCall
+            ? accentColor.withValues(alpha: 0.06)
+            : const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: hasCall
+              ? accentColor.withValues(alpha: 0.25)
+              : const Color(0xFFE2E8F0),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: hasCall ? accentColor : const Color(0xFF64748B),
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              InkWell(
-                onTap: onMapTap,
-                borderRadius: BorderRadius.circular(50),
-                child: Padding(
-                  padding: const EdgeInsets.all(4.0),
-                  child: Icon(Icons.map, size: 16, color: Theme.of(context).colorScheme.primary),
-                ),
               ),
+              if (hasCall) ...[
+                if (imageUrl != null && imageUrl!.isNotEmpty)
+                  InkWell(
+                    onTap: () => _showImageDialog(context, imageUrl!),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Icon(
+                        Icons.image_outlined,
+                        size: 14.5,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 4),
+                InkWell(
+                  onTap: onMapTap,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Icon(
+                      Icons.map_outlined,
+                      size: 14.5,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
+                ),
+              ],
             ],
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          timeText,
-          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-        ),
-      ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            timeText,
+            style: TextStyle(
+              fontWeight: FontWeight.w800,
+              fontSize: 14.5,
+              color: hasCall ? const Color(0xFF0F172A) : const Color(0xFF94A3B8),
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1439,7 +1559,7 @@ class _WeeklyCallsTableState extends State<_WeeklyCallsTable> {
                           children: [
                             _HeaderTitleCell(
                               width: emailWidth,
-                              label: 'Salesman Email',
+                              label: 'Salesman Code',
                               borderColor: borderColor,
                               isSortedAsc: widget.activeSort == CallsSort.salesmanEmailAsc
                                   ? true
@@ -1561,7 +1681,7 @@ class _WeeklyCallsTableState extends State<_WeeklyCallsTable> {
                       final salesman = widget.salesmen[rowIndex];
                       final name = (salesman.name?.trim().isNotEmpty == true)
                           ? salesman.name!.trim()
-                          : salesman.email;
+                          : salesman.displaySalesmanCode;
                       final rowBg = rowIndex.isEven ? Colors.white : const Color(0xFFFAF9FE);
                       final byDate = widget.routesBySalesmanByDate[salesman.uid] ??
                           const <String, SalesRoute>{};
@@ -1583,7 +1703,7 @@ class _WeeklyCallsTableState extends State<_WeeklyCallsTable> {
                                 border: Border(bottom: bottomBorder),
                               ),
                               child: Text(
-                                salesman.email,
+                                salesman.displaySalesmanCode,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(

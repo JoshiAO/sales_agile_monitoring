@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
+import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/screens/shared/web_analytics_page.dart';
 import 'package:compact_sales_monitoring/screens/shared/web_transactions_page.dart';
@@ -11,6 +12,8 @@ import 'package:compact_sales_monitoring/screens/superuser/superuser_home_screen
 import 'package:compact_sales_monitoring/screens/superuser/superuser_agile_page.dart';
 import 'package:compact_sales_monitoring/screens/superuser/user_management_screen.dart';
 import 'package:compact_sales_monitoring/screens/superuser/app_version_settings_screen.dart';
+import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/widgets/approval_requests_dialog.dart';
 
 class SuperuserTabsScreen extends StatefulWidget {
   const SuperuserTabsScreen({super.key});
@@ -20,18 +23,41 @@ class SuperuserTabsScreen extends StatefulWidget {
 }
 
 class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
+  final FirestoreService _firestoreService = FirestoreService();
   int _currentIndex = 0;
   DateTime _lastRefreshAt = DateTime.now();
   int _refreshTick = 0;
   final Set<int> _visitedTabs = {0};
   late Stream<int> _pendingLogoutStream;
   late Stream<int> _newUploadsStream;
+  Stream<int>? _pendingApprovalsStream;
+  String? _approvalsStreamKey;
 
   @override
   void initState() {
     super.initState();
     _pendingLogoutStream = _createPendingLogoutRequestsCountStream();
     _newUploadsStream = _createNewUploadsCountStream();
+  }
+
+  Stream<int> _ensurePendingApprovalsStream(AppUser? currentUser) {
+    final isSuperuser = currentUser?.role == UserRole.superuser;
+    final key =
+        '${currentUser?.uid}|${currentUser?.companyId}|${isSuperuser ? 'su' : 'ad'}';
+    if (_pendingApprovalsStream != null && _approvalsStreamKey == key) {
+      return _pendingApprovalsStream!;
+    }
+    _approvalsStreamKey = key;
+    if (currentUser == null) {
+      _pendingApprovalsStream = Stream<int>.value(0);
+    } else {
+      _pendingApprovalsStream =
+          _firestoreService.watchPendingApprovalRequestsCount(
+        companyId: currentUser.companyId,
+        requesterUid: isSuperuser ? null : currentUser.uid,
+      );
+    }
+    return _pendingApprovalsStream!;
   }
 
   String _todayDateStr() {
@@ -108,12 +134,70 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
     }
   }
 
-  List<Widget> _buildPages() {
+  List<Widget> _buildPages({required bool isSuperuser}) {
+    final tabCount = isSuperuser ? 8 : 7;
     return List<Widget>.generate(
-      8,
+      tabCount,
       (index) => _visitedTabs.contains(index)
           ? _buildTabPage(index)
           : const SizedBox.shrink(),
+    );
+  }
+
+  Widget _buildApprovalsButton(
+    bool isExpandedRail,
+    int pendingCount, {
+    required bool isSuperuser,
+  }) {
+    final label = isSuperuser ? 'Approvals' : 'My Requests';
+    return Builder(
+      builder: (context) {
+        if (!isExpandedRail) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: IconButton(
+              tooltip: label,
+              onPressed: () => showApprovalRequestsDialog(
+                context,
+                onResolved: _handleRefresh,
+              ),
+              icon: _badgeIcon(Icons.approval_outlined, pendingCount),
+            ),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: SizedBox(
+            width: 172,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(172, 40),
+                  maximumSize: const Size(172, 40),
+                  alignment: Alignment.centerLeft,
+                ),
+                icon: const Icon(Icons.approval_outlined),
+                label: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        label,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (pendingCount > 0) _buildBadge(pendingCount),
+                  ],
+                ),
+                onPressed: () => showApprovalRequestsDialog(
+                  context,
+                  onResolved: _handleRefresh,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -299,7 +383,11 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = _buildPages();
+    final currentUser = context.watch<AuthProvider>().currentUser;
+    final isSuperuser = currentUser?.role == UserRole.superuser;
+    final pages = _buildPages(isSuperuser: isSuperuser);
+    final safeIndex = _currentIndex.clamp(0, pages.length - 1);
+    final approvalsStream = _ensurePendingApprovalsStream(currentUser);
 
     if (kIsWeb) {
       return StreamBuilder<int>(
@@ -319,7 +407,7 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
                         children: [
                           Expanded(
                             child: NavigationRail(
-                              selectedIndex: _currentIndex,
+                              selectedIndex: safeIndex,
                               onDestinationSelected: _selectTab,
                               leading: _buildMenuHeader(isExpandedRail),
                               extended: isExpandedRail,
@@ -368,13 +456,25 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
                                   selectedIcon: Icon(Icons.storage),
                                   label: Text('Database'),
                                 ),
-                                const NavigationRailDestination(
-                                  icon: Icon(Icons.system_update_outlined),
-                                  selectedIcon: Icon(Icons.system_update),
-                                  label: Text('App Version'),
-                                ),
+                                if (isSuperuser)
+                                  const NavigationRailDestination(
+                                    icon: Icon(Icons.system_update_outlined),
+                                    selectedIcon: Icon(Icons.system_update),
+                                    label: Text('App Version'),
+                                  ),
                               ],
                             ),
+                          ),
+                          StreamBuilder<int>(
+                            stream: approvalsStream,
+                            initialData: 0,
+                            builder: (context, approvalSnap) {
+                              return _buildApprovalsButton(
+                                isExpandedRail,
+                                approvalSnap.data ?? 0,
+                                isSuperuser: isSuperuser,
+                              );
+                            },
                           ),
                           StreamBuilder<int>(
                             stream: _newUploadsStream,
@@ -391,7 +491,7 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
                       ),
                       const VerticalDivider(width: 1),
                       Expanded(
-                        child: IndexedStack(index: _currentIndex, children: pages),
+                        child: IndexedStack(index: safeIndex, children: pages),
                       ),
                     ],
                   ),
@@ -409,14 +509,14 @@ class _SuperuserTabsScreenState extends State<SuperuserTabsScreen> {
       builder: (context, pendingSnapshot) {
         final pendingCount = pendingSnapshot.data ?? 0;
         return Scaffold(
-          body: IndexedStack(index: _currentIndex, children: pages),
+          body: IndexedStack(index: safeIndex, children: pages),
           bottomNavigationBar: BottomNavigationBar(
             type: BottomNavigationBarType.fixed,
             backgroundColor: Theme.of(context).colorScheme.surface,
             selectedItemColor: Theme.of(context).colorScheme.primary,
             unselectedItemColor: Colors.grey.shade700,
             selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600),
-            currentIndex: _currentIndex.clamp(0, 6),
+            currentIndex: safeIndex.clamp(0, 6),
             onTap: _selectTab,
             items: [
               const BottomNavigationBarItem(

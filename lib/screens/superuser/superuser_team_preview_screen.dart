@@ -1,23 +1,29 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
+import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 import 'package:compact_sales_monitoring/widgets/route_detail_modal.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _TeamPreviewFilter { all, active, inactive }
 
 class SuperuserTeamPreviewScreen extends StatefulWidget {
   final AppUser supervisor;
   final DateTime selectedDate;
+  final String? selectedBranchFilter;
 
   const SuperuserTeamPreviewScreen({
     super.key,
     required this.supervisor,
     required this.selectedDate,
+    this.selectedBranchFilter,
   });
 
   @override
@@ -39,9 +45,18 @@ class _SuperuserTeamPreviewScreenState
 
   Future<_TeamPreviewData> _loadPreviewData() async {
     final dateStr = DateFormat('yyyy-MM-dd').format(widget.selectedDate);
-    final team = (await _firestoreService.getSupervisorTeam(
+    final viewer = context.read<AuthProvider>().currentUser;
+    final rawTeam = await _firestoreService.getSupervisorTeam(
       widget.supervisor.uid,
-    )).toList()
+    );
+    final team = (viewer == null
+            ? rawTeam
+            : BranchScopeHelper.filterSupervisorTeamForViewer(
+                team: rawTeam,
+                viewer: viewer,
+                selectedBranchFilter: widget.selectedBranchFilter,
+              ))
+        .toList()
       ..sort(
         (left, right) => _displayName(left).compareTo(_displayName(right)),
       );
@@ -128,14 +143,11 @@ class _SuperuserTeamPreviewScreenState
   }
 
   int _cardsPerRow(double maxWidth) {
-    final isMobileLayout = !kIsWeb && maxWidth < 700;
-    if (isMobileLayout) {
-      return 1;
-    }
-
-    const minCardWidth = 360.0;
-    final columns = ((maxWidth + 12) / (minCardWidth + 12)).floor();
-    return columns.clamp(2, 4);
+    return DashboardCardTheme.responsiveColumns(
+      maxWidth,
+      maxColumns: 4,
+      minCardWidth: 320,
+    );
   }
 
   @override
@@ -409,26 +421,21 @@ class _SuperuserTeamPreviewScreenState
                                 children: [
                                   SizedBox(
                                     width: statCardWidth,
-                                    height: 82,
-                                    child: _TeamStatCard(
+                                    child: DashboardHeroKpiCard(
                                       label: 'Team Actual Productive Calls',
                                       value: '$totalActualProductiveCalls',
-                                      icon: Icons.call_outlined,
-                                      iconColor: Colors.blue.shade700,
-                                      iconBackgroundColor: Colors.blue.shade50,
+                                      icon: Icons.call_rounded,
+                                      accentColor: const Color(0xFF2563EB),
                                     ),
                                   ),
                                   SizedBox(
                                     width: statCardWidth,
-                                    height: 82,
-                                    child: _TeamStatCard(
+                                    child: DashboardHeroKpiCard(
                                       label: 'Team Actual STT',
-                                      value: NumberFormat(
-                                        '#,##0.00',
-                                      ).format(totalActualStt),
-                                      icon: Icons.show_chart_outlined,
-                                      iconColor: Colors.teal.shade700,
-                                      iconBackgroundColor: Colors.teal.shade50,
+                                      value:
+                                          '₱${NumberFormat('#,##0.00').format(totalActualStt)}',
+                                      icon: Icons.show_chart_rounded,
+                                      accentColor: const Color(0xFF0D9488),
                                     ),
                                   ),
                                 ],
@@ -503,7 +510,7 @@ class _SalesmanSummaryCard extends StatelessWidget {
 
   String get _displayName {
     final trimmedName = salesman.name?.trim() ?? '';
-    return trimmedName.isNotEmpty ? trimmedName : salesman.email;
+    return trimmedName.isNotEmpty ? trimmedName : salesman.displaySalesmanCode;
   }
 
   String get _firstCallText {
@@ -540,123 +547,142 @@ class _SalesmanSummaryCard extends StatelessWidget {
     return NumberFormat('#,##0.00').format(submission!.sttActual);
   }
 
-  bool get _showEmailLine {
-    return _displayName.toLowerCase() != salesman.email.trim().toLowerCase();
-  }
-
   @override
   Widget build(BuildContext context) {
-    final isActive = salesman.active;
-    final badgeBg = isActive ? Colors.green.shade50 : Colors.orange.shade50;
-    final badgeFg = isActive ? Colors.green.shade700 : Colors.orange.shade700;
+    final hasCalls = route != null && route!.hasFirstCall;
 
-    return Card(
-      margin: EdgeInsets.zero,
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey.shade300),
+    return Container(
+      decoration: DashboardCardTheme.elevatedCardDecoration(
+        borderColor:
+            hasCalls ? const Color(0xFFC7D2FE) : const Color(0xFFE5E7EB),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Text(
-                    _displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                _StatusBadge(
-                  label: isActive ? 'Active' : 'Inactive',
-                  backgroundColor: badgeBg,
-                  foregroundColor: badgeFg,
-                ),
-              ],
-            ),
-            if (_showEmailLine) ...[
-              const SizedBox(height: 4),
-              Text(
-                salesman.email,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: Colors.grey.shade700),
+      padding: const EdgeInsets.all(15),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              UserAvatar(
+                profilePicUrl: salesman.profilePic,
+                displayName: _displayName,
+                radius: 20,
               ),
-            ] else ...[
-              const SizedBox(height: 16),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        DashboardPill.code(salesman.displaySalesmanCode),
+                        DashboardPill(
+                          label: classificationLabel(
+                            salesman.salesmanClassification,
+                          ),
+                          backgroundColor: salesman.isVanExTruck
+                              ? const Color(0xFFF0FDFA)
+                              : const Color(0xFFFFFBEB),
+                          foregroundColor: salesman.isVanExTruck
+                              ? const Color(0xFF0F766E)
+                              : const Color(0xFFB45309),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              DashboardPill.status(active: salesman.active),
             ],
-            const SizedBox(height: 10),
-            IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: _MetricCell(
-                      label: 'First Call',
-                      value: _firstCallText,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _MetricCell(
-                      label: 'Last Call',
-                      value: _lastCallText,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 8),
-            IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: _MetricCell(
-                      label: 'Actual Productive Calls',
-                      value: _actualProductiveCallsText,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _MetricCell(
-                      label: 'Actual STT',
-                      value: _actualSttText,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 36),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: DashboardMetricTile(
+                  label: 'First Call',
+                  value: _firstCallText,
+                  icon: Icons.outlined_flag_rounded,
+                  accentColor: const Color(0xFF16A34A),
                 ),
-                onPressed: onPreviewCalls == null
-                    ? null
-                    : () {
-                        onPreviewCalls!();
-                      },
-                child: Text(route == null ? 'No Calls Yet' : 'Preview Calls'),
               ),
-            ),
-          ],
-        ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DashboardMetricTile(
+                  label: 'Last Call',
+                  value: _lastCallText,
+                  icon: Icons.flag_rounded,
+                  accentColor: const Color(0xFFDC2626),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: DashboardMetricTile(
+                  label: 'Prod. Calls',
+                  value: _actualProductiveCallsText,
+                  icon: Icons.storefront_outlined,
+                  accentColor: const Color(0xFF2563EB),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DashboardMetricTile(
+                  label: 'Actual STT',
+                  value: _actualSttText,
+                  icon: Icons.payments_outlined,
+                  accentColor: const Color(0xFF0D9488),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: route == null
+                ? OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: null,
+                    icon: const Icon(Icons.phone_disabled_outlined, size: 16),
+                    label: const Text('No Calls Yet'),
+                  )
+                : FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onPressed: () {
+                      onPreviewCalls?.call();
+                    },
+                    icon: const Icon(Icons.visibility_outlined, size: 17),
+                    label: const Text('Preview Calls'),
+                  ),
+          ),
+        ],
       ),
     );
   }

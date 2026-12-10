@@ -225,7 +225,7 @@ class CallsGridExportService {
 
     final emailHeaderStart = CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 4);
     final emailHeaderEnd = CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: 6);
-    sheet.merge(emailHeaderStart, emailHeaderEnd, customValue: TextCellValue('Salesman Email'));
+    sheet.merge(emailHeaderStart, emailHeaderEnd, customValue: TextCellValue('Salesman Code'));
     sheet.setMergedCellStyle(
       emailHeaderStart,
       CellStyle(
@@ -395,7 +395,7 @@ class CallsGridExportService {
       final rowBg = ExcelColor.fromHexString(i.isEven ? '#FFFFFF' : '#FAF9FE');
 
       final emailCell = sheet.cell(CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: rowIdx));
-      emailCell.value = TextCellValue(salesman.email);
+      emailCell.value = TextCellValue(salesman.displaySalesmanCode);
       emailCell.cellStyle = CellStyle(
         backgroundColorHex: rowBg,
         fontColorHex: ExcelColor.fromHexString('#1F2937'),

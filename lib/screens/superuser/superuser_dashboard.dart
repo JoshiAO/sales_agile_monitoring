@@ -4,10 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/route_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
 import 'package:compact_sales_monitoring/widgets/route_detail_modal.dart';
 import 'package:compact_sales_monitoring/widgets/loading_skeletons.dart';
@@ -35,6 +38,8 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
   late MapController _mapController;
   final Map<String, AppUser> _salesmenCache = {};
   final Map<String, Future<AppUser?>> _salesmenFutureCache = {};
+  List<CompanyBranch> _branches = const [];
+  String _selectedBranchFilter = BranchFilterValue.all;
   bool _showLegend = false;
   bool _showRouteStatusPanel = true;
   bool _showRouteLabels = true;
@@ -58,17 +63,53 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
   }
 
   Future<void> _loadRoutes({bool silent = false}) async {
-    final companyId =
-        context.read<AuthProvider>().currentUser?.companyId;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId;
     final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
+
+    Set<String>? allowedSalesmanIds;
+    if (currentUser != null) {
+      final results = await Future.wait([
+        _firestoreService.getBranchesByCompany(companyId),
+        (companyId != null && companyId.isNotEmpty)
+            ? _firestoreService.getUsersByRoleAndCompany(
+                UserRole.salesman,
+                companyId,
+              )
+            : _firestoreService.getUsersByRole(UserRole.salesman),
+      ]);
+      final branches = results[0] as List<CompanyBranch>;
+      final rawSalesmen = results[1] as List<AppUser>;
+      if (mounted) {
+        setState(() => _branches = branches);
+      }
+
+      final scopedSalesmen = BranchScopeHelper.filterUsersForViewer(
+        rawSalesmen,
+        viewer: currentUser,
+        selectedBranchFilter: _selectedBranchFilter,
+        activeOnly: true,
+      );
+      for (final s in scopedSalesmen) {
+        _salesmenCache[s.uid] = s;
+      }
+      allowedSalesmanIds = scopedSalesmen.map((s) => s.uid).toSet();
+    }
+
+    if (!mounted) return;
     if (companyId != null && companyId.isNotEmpty) {
       context.read<RouteProvider>().fetchAllRoutesByDateAndCompany(
             companyId,
             dateStr,
             silent: silent,
+            allowedSalesmanIds: allowedSalesmanIds,
           );
     } else {
-      context.read<RouteProvider>().fetchAllRoutesByDate(dateStr, silent: silent);
+      context.read<RouteProvider>().fetchAllRoutesByDate(
+            dateStr,
+            silent: silent,
+            allowedSalesmanIds: allowedSalesmanIds,
+          );
     }
   }
 
@@ -123,8 +164,8 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
         final trimmedName = salesman?.name?.trim() ?? '';
         final displayName = trimmedName.isNotEmpty
             ? trimmedName
-            : (salesman?.email.isNotEmpty == true
-                  ? salesman!.email
+            : (salesman != null
+                  ? salesman.displaySalesmanCode
                   : route.salesmanId);
         final flagSize = (34 * _flagPinScale).clamp(18.0, 52.0);
         final flagPadding = (6 * _flagPinScale).clamp(4.0, 10.0);
@@ -383,8 +424,8 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
         final trimmedName = salesman?.name?.trim() ?? '';
         final salesmanLabel = trimmedName.isNotEmpty
             ? trimmedName
-            : (salesman?.email.isNotEmpty == true
-                  ? salesman!.email
+            : (salesman != null
+                  ? salesman.displaySalesmanCode
                   : route.salesmanId);
 
         final isFallback = routeProvider.isApproximate(route.routeId);
@@ -429,7 +470,7 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
     if (!mounted) return;
     final salesmanLabel = (salesman?.name?.trim().isNotEmpty == true)
         ? salesman!.name!.trim()
-        : salesman?.email;
+        : salesman?.displaySalesmanCode;
 
     await showDialog<void>(
       context: context,
@@ -629,11 +670,38 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
 
   @override
   Widget build(BuildContext context) {
+    final currentUser = context.watch<AuthProvider>().currentUser;
+    final visibleBranches = currentUser == null
+        ? const <CompanyBranch>[]
+        : BranchScopeHelper.visibleBranchesForViewer(
+            _branches,
+            currentUser,
+            activeOnly: false,
+          );
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Map'),
         elevation: 0,
         actions: [
+          if (currentUser != null &&
+              BranchScopeHelper.shouldShowBranchFilter(
+                visibleBranches,
+                currentUser,
+              ))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+              child: BranchFilterDropdown(
+                visibleBranches: visibleBranches,
+                viewer: currentUser,
+                selectedBranchFilter: _selectedBranchFilter,
+                compact: MediaQuery.sizeOf(context).width < 680,
+                onChanged: (val) {
+                  setState(() => _selectedBranchFilter = val);
+                  _loadRoutes();
+                },
+              ),
+            ),
           Consumer<RouteProvider>(
             builder: (context, routeProvider, _) => IconButton(
               onPressed:

@@ -133,7 +133,7 @@ class SiBookletExportService {
 
     subRangesSheet.appendRow([
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Booklet Range'),
       TextCellValue('Cycle #'),
       TextCellValue('Sub-Range Start'),
@@ -149,7 +149,7 @@ class SiBookletExportService {
 
     summarySheet.appendRow([
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Booklet Range'),
       TextCellValue('First Page'),
       TextCellValue('Last Page'),
@@ -169,7 +169,7 @@ class SiBookletExportService {
     voidsSheet.appendRow([
       TextCellValue('Voided Date/Time'),
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Salesman Code'),
       TextCellValue('SI Number'),
       TextCellValue('Page No'),
       TextCellValue('Invoice Code'),
@@ -192,7 +192,7 @@ class SiBookletExportService {
 
     for (final rec in sortedRecords) {
       final name = _salesmanLabel(rec.salesman);
-      final email = rec.salesman.email;
+      final email = rec.salesman.displaySalesmanCode;
       final bookletsById = {for (final b in rec.state.booklets) b.id: b};
 
       for (final b in rec.state.sortedBooklets) {

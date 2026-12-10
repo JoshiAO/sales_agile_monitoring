@@ -441,7 +441,7 @@ class _SiBookletManagerDialogState extends State<SiBookletManagerDialog> {
                           ),
                         ),
                         Text(
-                          '$_salesmanLabel  •  ${widget.salesman.email}',
+                          '$_salesmanLabel  •  ${widget.salesman.displaySalesmanCode}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -2094,7 +2094,7 @@ class _TransferBookletDialogState extends State<_TransferBookletDialog> {
                                     (u) => DropdownMenuItem<AppUser>(
                                       value: u,
                                       child: Text(
-                                        '${_userLabel(u)}  (${u.email})',
+                                        '${_userLabel(u)}  (${u.displaySalesmanCode})',
                                         overflow: TextOverflow.ellipsis,
                                       ),
                                     ),

@@ -3,16 +3,21 @@ import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/screens/superuser/superuser_team_preview_screen.dart';
 import 'package:compact_sales_monitoring/screens/superuser/superuser_calls_view_screen.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
+import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
+import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
 import 'package:compact_sales_monitoring/widgets/loading_skeletons.dart';
 import 'package:compact_sales_monitoring/widgets/device_activation_banner.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _SuperuserCardMode { wide, compact }
 
@@ -28,6 +33,9 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
   late DateTime _selectedDate;
   late Future<_SuperuserHomeData> _homeDataFuture;
   _SuperuserCardMode _cardMode = _SuperuserCardMode.wide;
+  List<CompanyBranch> _branches = const [];
+  Map<String, CompanyBranch> _branchesById = const {};
+  String _selectedBranchFilter = BranchFilterValue.all;
 
   @override
   void initState() {
@@ -38,18 +46,55 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
 
   Future<_SuperuserHomeData> _loadHomeData() async {
     final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId?.trim();
 
     final results = await Future.wait([
-      _firestoreService.getUsersByRole(UserRole.supervisor),
-      _firestoreService.getUsersByRole(UserRole.salesman),
-      _firestoreService.getAllRoutesByDate(dateStr),
+      (companyId != null && companyId.isNotEmpty)
+          ? _firestoreService.getUsersByRoleAndCompany(
+              UserRole.supervisor,
+              companyId,
+            )
+          : _firestoreService.getUsersByRole(UserRole.supervisor),
+      (companyId != null && companyId.isNotEmpty)
+          ? _firestoreService.getUsersByRoleAndCompany(
+              UserRole.salesman,
+              companyId,
+            )
+          : _firestoreService.getUsersByRole(UserRole.salesman),
+      (companyId != null && companyId.isNotEmpty)
+          ? _firestoreService.getAllRoutesByDateAndCompany(companyId, dateStr)
+          : _firestoreService.getAllRoutesByDate(dateStr),
       _firestoreService.getAllAgileSubmissionsByDate(date: dateStr),
+      _firestoreService.getBranchesByCompany(companyId),
     ]);
 
-    final supervisors = (results[0] as List<AppUser>).toList();
-    final salesmen = (results[1] as List<AppUser>).toList();
+    final rawSupervisors = (results[0] as List<AppUser>).toList();
+    final rawSalesmen = (results[1] as List<AppUser>).toList();
     final routes = results[2] as List<SalesRoute>;
     final rawSubmissions = results[3] as Map<String, AgileSubmission>;
+    final branches = results[4] as List<CompanyBranch>;
+    if (mounted) {
+      _branches = branches;
+      _branchesById = {for (final b in branches) b.id: b};
+    }
+
+    final supervisors = currentUser == null
+        ? rawSupervisors.where((u) => u.active).toList()
+        : BranchScopeHelper.filterUsersForViewer(
+            rawSupervisors,
+            viewer: currentUser,
+            selectedBranchFilter: _selectedBranchFilter,
+            activeOnly: true,
+          );
+    final salesmen = currentUser == null
+        ? rawSalesmen.where((u) => u.active).toList()
+        : BranchScopeHelper.filterUsersForViewer(
+            rawSalesmen,
+            viewer: currentUser,
+            selectedBranchFilter: _selectedBranchFilter,
+            activeOnly: true,
+          );
     final submissionsBySalesman =
         SalesmanPerformanceHelper.buildEffectiveSubmissionsBySalesman(
           salesmen: salesmen,
@@ -125,22 +170,11 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
   }
 
   int _cardsPerRow(double maxWidth) {
-    final isMobileLayout = !kIsWeb && maxWidth < 700;
-    if (isMobileLayout) {
-      return 1;
-    }
-
-    if (kIsWeb) {
-      if (maxWidth >= 1500) return 4;
-      if (maxWidth >= 760) return 3;
-      if (maxWidth >= 560) return 2;
-      return 1;
-    }
-
-    if (maxWidth >= 1200) return 4;
-    if (maxWidth >= 900) return 3;
-    if (maxWidth >= 600) return 2;
-    return 1;
+    return DashboardCardTheme.responsiveColumns(
+      maxWidth,
+      maxColumns: _cardMode == _SuperuserCardMode.compact ? 4 : 3,
+      minCardWidth: _cardMode == _SuperuserCardMode.compact ? 300 : 350,
+    );
   }
 
   void _onDateChanged(DateTime newDate) {
@@ -160,6 +194,7 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
         builder: (_) => SuperuserTeamPreviewScreen(
           supervisor: supervisor,
           selectedDate: selectedDate,
+          selectedBranchFilter: _selectedBranchFilter,
         ),
       ),
     );
@@ -175,6 +210,7 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
         builder: (_) => SuperuserCallsViewScreen(
           supervisor: supervisor,
           selectedDate: selectedDate,
+          selectedBranchFilter: _selectedBranchFilter,
         ),
       ),
     );
@@ -182,10 +218,39 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final currentUser = context.watch<AuthProvider>().currentUser;
+    final visibleBranches = currentUser == null
+        ? const <CompanyBranch>[]
+        : BranchScopeHelper.visibleBranchesForViewer(
+            _branches,
+            currentUser,
+            activeOnly: false,
+          );
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Home'),
         actions: [
+          if (currentUser != null &&
+              BranchScopeHelper.shouldShowBranchFilter(
+                visibleBranches,
+                currentUser,
+              ))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+              child: BranchFilterDropdown(
+                visibleBranches: visibleBranches,
+                viewer: currentUser,
+                selectedBranchFilter: _selectedBranchFilter,
+                compact: MediaQuery.sizeOf(context).width < 680,
+                onChanged: (val) {
+                  setState(() {
+                    _selectedBranchFilter = val;
+                    _homeDataFuture = _loadHomeData();
+                  });
+                },
+              ),
+            ),
           if (!kIsWeb)
             Padding(
               padding: const EdgeInsets.all(16.0),
@@ -323,6 +388,10 @@ class _SuperuserHomeScreenState extends State<SuperuserHomeScreen> {
                             cardMode: _cardMode,
                             routesBySalesman: data.routesBySalesman,
                             submissionsBySalesman: data.submissionsBySalesman,
+                            branchLabel: BranchScopeHelper.branchSummaryForUser(
+                              summary.supervisor,
+                              _branchesById,
+                            ),
                             onPreviewTeam: () {
                               _openTeamPreview(
                                 supervisor: summary.supervisor,
@@ -356,6 +425,7 @@ class _SupervisorSummaryCard extends StatelessWidget {
   final _SuperuserCardMode cardMode;
   final Map<String, SalesRoute> routesBySalesman;
   final Map<String, AgileSubmission> submissionsBySalesman;
+  final String branchLabel;
   final VoidCallback onPreviewTeam;
   final VoidCallback onPreviewCalls;
 
@@ -364,6 +434,7 @@ class _SupervisorSummaryCard extends StatelessWidget {
     required this.cardMode,
     required this.routesBySalesman,
     required this.submissionsBySalesman,
+    required this.branchLabel,
     required this.onPreviewTeam,
     required this.onPreviewCalls,
   });
@@ -424,7 +495,9 @@ class _SupervisorSummaryCard extends StatelessWidget {
       if (!hasCall) continue;
 
       final trimmedName = salesman.name?.trim() ?? '';
-      final displayName = trimmedName.isNotEmpty ? trimmedName : salesman.email;
+      final displayName = trimmedName.isNotEmpty
+          ? '$trimmedName (${salesman.displaySalesmanCode})'
+          : salesman.displaySalesmanCode;
       final point = isFirst ? route.first : route.last;
 
       entries.add(
@@ -589,12 +662,23 @@ class _SupervisorSummaryCard extends StatelessWidget {
   }
 
   Widget _buildWideCard(BuildContext context) {
+    final firstPct =
+        _teamSize > 0 ? (_firstCallSuccessCount / _teamSize) * 100.0 : 0.0;
+    final lastPct =
+        _teamSize > 0 ? (_lastCallSuccessCount / _teamSize) * 100.0 : 0.0;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
+            UserAvatar(
+              profilePicUrl: summary.supervisor.profilePic,
+              displayName: _displayName,
+              radius: 22,
+            ),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -603,159 +687,157 @@ class _SupervisorSummaryCard extends StatelessWidget {
                     _displayName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 5),
                   Wrap(
-                    spacing: 8,
+                    spacing: 6,
                     runSpacing: 6,
                     children: [
-                      _TeamStatusChip(
-                        label: 'Active: $_activeTeamSize',
-                        backgroundColor: Colors.green.shade50,
-                        foregroundColor: Colors.green.shade700,
+                      DashboardPill.status(
+                        active: true,
+                        customLabel: 'Active $_activeTeamSize',
                       ),
-                      _TeamStatusChip(
-                        label: 'Inactive: $_inactiveTeamSize',
-                        backgroundColor: Colors.orange.shade50,
-                        foregroundColor: Colors.orange.shade700,
-                      ),
+                      if (_inactiveTeamSize > 0)
+                        DashboardPill.status(
+                          active: false,
+                          customLabel: 'Inactive $_inactiveTeamSize',
+                        ),
+                      if (branchLabel != 'Unassigned')
+                        DashboardPill(
+                          label: branchLabel,
+                          backgroundColor: const Color(0xFFF1F5F9),
+                          foregroundColor: const Color(0xFF475569),
+                          icon: Icons.account_tree_outlined,
+                        ),
                     ],
                   ),
                 ],
               ),
             ),
-            const SizedBox(width: 12),
-            Flexible(
-              child: Text(
-                summary.supervisor.email,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.right,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Colors.grey.shade700,
-                  fontSize: 11,
+          ],
+        ),
+        const SizedBox(height: 14),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final compactRow = constraints.maxWidth < 320;
+            final tiles = [
+              DashboardMetricTile(
+                label: 'Salesmen',
+                value: '$_teamSize',
+                icon: Icons.groups_outlined,
+                accentColor: const Color(0xFF4F46E5),
+              ),
+              DashboardMetricTile(
+                label: 'Prod. Calls',
+                value: '$_actualProductiveCallsTotal',
+                icon: Icons.storefront_outlined,
+                accentColor: const Color(0xFF0284C7),
+              ),
+              DashboardMetricTile(
+                label: 'Actual STT',
+                value: _actualSttTotalText,
+                icon: Icons.payments_outlined,
+                accentColor: const Color(0xFF059669),
+              ),
+            ];
+            if (compactRow) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  tiles[0],
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(child: tiles[1]),
+                      const SizedBox(width: 8),
+                      Expanded(child: tiles[2]),
+                    ],
+                  ),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: tiles[0]),
+                const SizedBox(width: 8),
+                Expanded(child: tiles[1]),
+                const SizedBox(width: 8),
+                Expanded(flex: 2, child: tiles[2]),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => _showSuccessfulCallsDialog(context, isFirst: true),
+                child: DashboardMetricTile(
+                  label: 'First Calls',
+                  value: '$_firstCallSuccessCount / $_teamSize',
+                  subtitle: '${firstPct.toStringAsFixed(0)}% logged • Tap to view',
+                  icon: Icons.outlined_flag_rounded,
+                  accentColor: const Color(0xFF16A34A),
+                  progressPercent: firstPct,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () =>
+                    _showSuccessfulCallsDialog(context, isFirst: false),
+                child: DashboardMetricTile(
+                  label: 'Last Calls',
+                  value: '$_lastCallSuccessCount / $_teamSize',
+                  subtitle: '${lastPct.toStringAsFixed(0)}% logged • Tap to view',
+                  icon: Icons.flag_rounded,
+                  accentColor: const Color(0xFFDC2626),
+                  progressPercent: lastPct,
                 ),
               ),
             ),
           ],
         ),
-        const SizedBox(height: 16),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final isWideLayout = constraints.maxWidth >= 860;
-
-            Widget buildGroup({
-              required String title,
-              required List<Widget> metrics,
-            }) {
-              return Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade50,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.grey.shade200),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    IntrinsicHeight(
-                      child: Row(
-                        children: [
-                          for (int i = 0; i < metrics.length; i++) ...[
-                            Expanded(child: metrics[i]),
-                            if (i < metrics.length - 1)
-                              const VerticalDivider(width: 1),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }
-
-            final assignedAndActualGroup = buildGroup(
-              title: 'Assigned And Actual Metrics',
-              metrics: [
-                _MetricCell(label: 'Assigned Salesmen', value: '$_teamSize'),
-                _MetricCell(
-                  label: 'Actual Productive Calls',
-                  value: '$_actualProductiveCallsTotal',
-                ),
-                _MetricCell(label: 'Actual STT', value: _actualSttTotalText),
-              ],
-            );
-
-            final successfulCallsGroup = buildGroup(
-              title: 'Successful Calls',
-              metrics: [
-                _MetricCell(
-                  label: 'Successful First Calls',
-                  value: '$_firstCallSuccessCount',
-                  onTap: () => _showSuccessfulCallsDialog(
-                    context,
-                    isFirst: true,
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
                   ),
                 ),
-                _MetricCell(
-                  label: 'Successful Last Calls',
-                  value: '$_lastCallSuccessCount',
-                  onTap: () => _showSuccessfulCallsDialog(
-                    context,
-                    isFirst: false,
-                  ),
-                ),
-              ],
-            );
-
-            if (isWideLayout) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 3, child: assignedAndActualGroup),
-                  const SizedBox(width: 10),
-                  Expanded(flex: 2, child: successfulCallsGroup),
-                ],
-              );
-            }
-
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                assignedAndActualGroup,
-                const SizedBox(height: 8),
-                successfulCallsGroup,
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 12),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              OutlinedButton(
                 onPressed: onPreviewTeam,
-                child: const Text('Team Preview'),
+                icon: const Icon(Icons.groups_2_outlined, size: 17),
+                label: const Text('Team Preview'),
               ),
-              const SizedBox(width: 10),
-              OutlinedButton(
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
                 onPressed: onPreviewCalls,
-                child: const Text('Calls Preview'),
+                icon: const Icon(Icons.call_outlined, size: 17),
+                label: const Text('Calls Preview'),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ],
     );
@@ -765,57 +847,75 @@ class _SupervisorSummaryCard extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          _displayName,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(
-            context,
-          ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 10),
         Row(
           children: [
+            UserAvatar(
+              profilePicUrl: summary.supervisor.profilePic,
+              displayName: _displayName,
+              radius: 17,
+            ),
+            const SizedBox(width: 10),
             Expanded(
-              flex: 2,
-              child: _CompactMetric(
-                icon: Icons.groups_outlined,
-                value: '$_teamSize',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  if (branchLabel != 'Unassigned')
+                    Text(
+                      branchLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                ],
               ),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              flex: 2,
-              child: _CompactMetric(
-                icon: Icons.outlined_flag,
-                iconColor: Colors.green.shade700,
-                value: '$_firstCallSuccessCount',
-              ),
+            DashboardPill.status(
+              active: _activeTeamSize > 0,
+              customLabel: '$_activeTeamSize/$_teamSize',
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              flex: 2,
-              child: _CompactMetric(
-                icon: Icons.flag,
-                iconColor: Colors.red.shade700,
-                value: '$_lastCallSuccessCount',
-              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            DashboardPill(
+              label: '1st: $_firstCallSuccessCount',
+              backgroundColor: const Color(0xFFECFDF5),
+              foregroundColor: const Color(0xFF047857),
+              icon: Icons.outlined_flag_rounded,
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              flex: 3,
-              child: _CompactMetric(
-                icon: Icons.trending_up_outlined,
-                value: 'PC $_actualProductiveCallsTotal',
-              ),
+            DashboardPill(
+              label: 'Last: $_lastCallSuccessCount',
+              backgroundColor: const Color(0xFFFEF2F2),
+              foregroundColor: const Color(0xFFB91C1C),
+              icon: Icons.flag_rounded,
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              flex: 3,
-              child: _CompactMetric(
-                icon: Icons.payments_outlined,
-                value: 'STT $_actualSttCompactText',
-              ),
+            DashboardPill(
+              label: 'PC: $_actualProductiveCallsTotal',
+              backgroundColor: const Color(0xFFEFF6FF),
+              foregroundColor: const Color(0xFF1D4ED8),
+              icon: Icons.storefront_outlined,
+            ),
+            DashboardPill(
+              label: 'STT: $_actualSttCompactText',
+              backgroundColor: const Color(0xFFF0FDF4),
+              foregroundColor: const Color(0xFF15803D),
+              icon: Icons.payments_outlined,
             ),
           ],
         ),
@@ -824,13 +924,25 @@ class _SupervisorSummaryCard extends StatelessWidget {
           children: [
             Expanded(
               child: OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
                 onPressed: onPreviewTeam,
                 child: const Text('Team Preview'),
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
-              child: OutlinedButton(
+              child: FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
                 onPressed: onPreviewCalls,
                 child: const Text('Calls Preview'),
               ),
@@ -843,14 +955,12 @@ class _SupervisorSummaryCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: cardMode == _SuperuserCardMode.wide
-            ? _buildWideCard(context)
-            : _buildCompactCard(context),
-      ),
+    return Container(
+      decoration: DashboardCardTheme.elevatedCardDecoration(),
+      padding: EdgeInsets.all(cardMode == _SuperuserCardMode.wide ? 16 : 14),
+      child: cardMode == _SuperuserCardMode.wide
+          ? _buildWideCard(context)
+          : _buildCompactCard(context),
     );
   }
 }

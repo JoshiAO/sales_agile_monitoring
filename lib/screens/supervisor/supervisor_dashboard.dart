@@ -8,6 +8,7 @@ import 'package:compact_sales_monitoring/constants/app_constants.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/route_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
 import 'package:compact_sales_monitoring/widgets/loading_skeletons.dart';
@@ -61,7 +62,23 @@ class _SupervisorDashboardState extends State<SupervisorDashboard> {
 
     if (user != null) {
       final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
-      context.read<RouteProvider>().fetchRoutesByDate(user.uid, dateStr, silent: silent);
+      final rawTeam = await _firestoreService.getSupervisorTeam(user.uid);
+      final scopedTeam = BranchScopeHelper.filterUsersForViewer(
+        rawTeam,
+        viewer: user,
+        activeOnly: true,
+      );
+      for (final s in scopedTeam) {
+        _salesmenCache[s.uid] = s;
+      }
+      final allowedIds = scopedTeam.map((s) => s.uid).toSet();
+      if (!mounted) return;
+      context.read<RouteProvider>().fetchRoutesByDate(
+        user.uid,
+        dateStr,
+        silent: silent,
+        allowedSalesmanIds: allowedIds,
+      );
     }
   }
 
@@ -116,8 +133,8 @@ class _SupervisorDashboardState extends State<SupervisorDashboard> {
         final trimmedName = salesman?.name?.trim() ?? '';
         final displayName = trimmedName.isNotEmpty
             ? trimmedName
-            : (salesman?.email.isNotEmpty == true
-                  ? salesman!.email
+            : (salesman != null
+                  ? salesman.displaySalesmanCode
                   : route.salesmanId);
         final flagSize = (34 * _flagPinScale).clamp(18.0, 52.0);
         final flagPadding = (6 * _flagPinScale).clamp(4.0, 10.0);
@@ -376,8 +393,8 @@ class _SupervisorDashboardState extends State<SupervisorDashboard> {
         final trimmedName = salesman?.name?.trim() ?? '';
         final salesmanLabel = trimmedName.isNotEmpty
             ? trimmedName
-            : (salesman?.email.isNotEmpty == true
-                  ? salesman!.email
+            : (salesman != null
+                  ? salesman.displaySalesmanCode
                   : route.salesmanId);
 
         final isFallback = routeProvider.isApproximate(route.routeId);
@@ -422,7 +439,7 @@ class _SupervisorDashboardState extends State<SupervisorDashboard> {
     if (!mounted) return;
     final salesmanLabel = (salesman?.name?.trim().isNotEmpty == true)
         ? salesman!.name!.trim()
-        : salesman?.email;
+        : salesman?.displaySalesmanCode;
 
     await showDialog<void>(
       context: context,

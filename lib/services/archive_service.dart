@@ -81,24 +81,41 @@ class ArchiveService {
     required String startDate,
     required String endDate,
     String? companyId,
-  }) {
-    if (companyId != null && companyId.isNotEmpty) {
-      return _firestoreService.getAllRoutesByDateRangeAndCompany(
+    Set<String>? allowedSalesmanIds,
+  }) async {
+    List<SalesRoute> routes;
+    if (allowedSalesmanIds != null) {
+      if (allowedSalesmanIds.isEmpty) return const [];
+      routes = await _firestoreService.getRoutesBySalesmenAndDateRange(
+        salesmanIds: allowedSalesmanIds.toList(),
+        startDate: startDate,
+        endDate: endDate,
+      );
+    } else if (companyId != null && companyId.isNotEmpty) {
+      routes = await _firestoreService.getAllRoutesByDateRangeAndCompany(
         companyId: companyId,
         startDate: startDate,
         endDate: endDate,
       );
+    } else {
+      routes = await _firestoreService.getAllRoutesByDateRange(
+        startDate: startDate,
+        endDate: endDate,
+      );
     }
-    return _firestoreService.getAllRoutesByDateRange(
-      startDate: startDate,
-      endDate: endDate,
-    );
+    if (allowedSalesmanIds != null) {
+      return routes
+          .where((r) => allowedSalesmanIds.contains(r.salesmanId))
+          .toList();
+    }
+    return routes;
   }
 
   Future<ImageRangePreview> previewSavedImages({
     required DateTime startDate,
     required DateTime endDate,
     String? companyId,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final start = DateFormat('yyyy-MM-dd').format(startDate);
     final end = DateFormat('yyyy-MM-dd').format(endDate);
@@ -106,6 +123,7 @@ class ArchiveService {
       startDate: start,
       endDate: end,
       companyId: companyId,
+      allowedSalesmanIds: allowedSalesmanIds,
     );
 
     final uniqueUrls = <String>{};
@@ -133,6 +151,7 @@ class ArchiveService {
     required DateTime startDate,
     required DateTime endDate,
     String? companyId,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final start = DateFormat('yyyy-MM-dd').format(startDate);
     final end = DateFormat('yyyy-MM-dd').format(endDate);
@@ -140,6 +159,7 @@ class ArchiveService {
       startDate: start,
       endDate: end,
       companyId: companyId,
+      allowedSalesmanIds: allowedSalesmanIds,
     );
 
     final routesWithImages = <SalesRoute>[];
@@ -194,6 +214,7 @@ class ArchiveService {
     required DateTime endDate,
     bool deleteAfterArchive = false,
     String? companyId,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final start = DateFormat('yyyy-MM-dd').format(startDate);
     final end = DateFormat('yyyy-MM-dd').format(endDate);
@@ -202,6 +223,7 @@ class ArchiveService {
       startDate: start,
       endDate: end,
       companyId: companyId,
+      allowedSalesmanIds: allowedSalesmanIds,
     );
 
     if (routes.isEmpty) {
@@ -377,7 +399,7 @@ class ArchiveService {
     sheet.appendRow([
       TextCellValue('Date'),
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Supervisor Name'),
       TextCellValue('Supervisor Email'),
       TextCellValue('Route ID'),
@@ -402,7 +424,7 @@ class ArchiveService {
       sheet.appendRow([
         TextCellValue(route.date),
         TextCellValue(_displayName(salesman, fallback: route.salesmanId)),
-        TextCellValue(salesman?.email ?? ''),
+        TextCellValue(salesman?.displaySalesmanCode ?? ''),
         TextCellValue(_displayName(supervisor, fallback: route.supervisorId)),
         TextCellValue(supervisor?.email ?? ''),
         TextCellValue(route.routeId),

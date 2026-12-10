@@ -209,10 +209,12 @@ void main() {
 
       expect(summaryRows.length, 2); // header + 1 invoice
       expect(itemizedRows.length, 4); // header + 3 line items
-      expect(summaryRows[1][3]?.value.toString(), 'CBINV-001');
-      expect(summaryRows[1][6]?.value.toString(), 'CAREN STORE');
-      expect(itemizedRows[1][3]?.value.toString(), 'CBINV-001');
-      expect(itemizedRows[1][7]?.value.toString(), 'SKU1');
+      expect(summaryRows[0][1]?.value.toString(), 'Salesman Code');
+      expect(summaryRows[0][3]?.value.toString(), 'Branch');
+      expect(summaryRows[1][4]?.value.toString(), 'CBINV-001');
+      expect(summaryRows[1][7]?.value.toString(), 'CAREN STORE');
+      expect(itemizedRows[1][4]?.value.toString(), 'CBINV-001');
+      expect(itemizedRows[1][8]?.value.toString(), 'SKU1');
     });
   });
 

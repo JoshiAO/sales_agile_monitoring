@@ -7,6 +7,7 @@ import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
@@ -67,9 +68,14 @@ class _EncoderHomeScreenState extends State<EncoderHomeScreen> {
         return;
       }
 
-      final assigned = await _firestoreService.getSalesmenByEncoder(
+      final rawAssigned = await _firestoreService.getSalesmenByEncoder(
         currentUser.uid,
         companyId: currentUser.companyId,
+      );
+      final assigned = BranchScopeHelper.filterUsersForViewer(
+        rawAssigned,
+        viewer: currentUser,
+        activeOnly: true,
       );
       assigned.sort(
         (a, b) => _displayName(a).toLowerCase().compareTo(
@@ -376,7 +382,7 @@ class _EncoderHomeScreenState extends State<EncoderHomeScreen> {
                                           ),
                                           const SizedBox(height: 3),
                                           Text(
-                                            salesman.email,
+                                            salesman.displaySalesmanCode,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(

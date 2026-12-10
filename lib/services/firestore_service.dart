@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/approval_request_model.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/company_branding_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
@@ -47,7 +49,30 @@ class FirestoreService {
     String? fsName,
     bool active = false,
     String? companyId,
+    String? branchId,
+    List<String> branchIds = const [],
+    String? salesmanRefCode,
   }) async {
+    final normalizedSingleBranch =
+        (role == UserRole.salesman || role == UserRole.encoder)
+            ? ((branchId?.trim().isNotEmpty == true) ? branchId!.trim() : null)
+            : null;
+    final normalizedMultiBranches =
+        (role == UserRole.admin ||
+                role == UserRole.manager ||
+                role == UserRole.supervisor)
+            ? branchIds
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toSet()
+                .toList()
+            : <String>[];
+    final normalizedRefCode = role == UserRole.salesman &&
+            salesmanRefCode != null &&
+            salesmanRefCode.trim().isNotEmpty
+        ? salesmanRefCode.trim().toUpperCase()
+        : null;
+
     await _firebaseService.firestore.collection('users').doc(uid).set({
       'email': email,
       'name': name,
@@ -69,6 +94,9 @@ class FirestoreService {
       'fcmToken': null,
       'fcmTokenUpdatedAt': null,
       'company_ID': companyId,
+      'branchId': normalizedSingleBranch,
+      'branchIds': normalizedMultiBranches,
+      'salesmanRefCode': normalizedRefCode,
       'createdAt': FieldValue.serverTimestamp(),
     });
   }
@@ -3343,6 +3371,270 @@ class FirestoreService {
       }
     }
     return results;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branch Management
+  // ---------------------------------------------------------------------------
+  Future<List<CompanyBranch>> getBranchesByCompany(String? companyId) async {
+    final trimmed = companyId?.trim() ?? '';
+    Query<Map<String, dynamic>> query =
+        _firebaseService.firestore.collection('branches');
+    if (trimmed.isNotEmpty) {
+      query = query.where('company_ID', isEqualTo: trimmed);
+    }
+    final snap = await query.get();
+    final branches = snap.docs
+        .map((d) => CompanyBranch.fromMap(d.data(), id: d.id))
+        .toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return branches;
+  }
+
+  Future<CompanyBranch> createBranch({
+    required String companyId,
+    required String name,
+    String? code,
+    bool active = true,
+  }) async {
+    final trimmedName = name.trim();
+    final trimmedCode =
+        (code != null && code.trim().isNotEmpty) ? code.trim().toUpperCase() : null;
+    final docRef = _firebaseService.firestore.collection('branches').doc();
+    final now = DateTime.now();
+    await docRef.set({
+      'company_ID': companyId.trim(),
+      'name': trimmedName,
+      'code': trimmedCode,
+      'active': active,
+      'createdAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+    return CompanyBranch(
+      id: docRef.id,
+      companyId: companyId.trim(),
+      name: trimmedName,
+      code: trimmedCode,
+      active: active,
+      createdAt: now,
+      updatedAt: now,
+    );
+  }
+
+  Future<void> updateBranch({
+    required String branchId,
+    required String name,
+    String? code,
+    required bool active,
+  }) async {
+    final trimmedCode =
+        (code != null && code.trim().isNotEmpty) ? code.trim().toUpperCase() : null;
+    await _firebaseService.firestore.collection('branches').doc(branchId).update({
+      'name': name.trim(),
+      'code': trimmedCode,
+      'active': active,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Future<void> updateUserBranches({
+    required String uid,
+    required UserRole role,
+    String? branchId,
+    List<String> branchIds = const [],
+  }) async {
+    final normalizedSingle =
+        (role == UserRole.salesman || role == UserRole.encoder)
+            ? ((branchId?.trim().isNotEmpty == true) ? branchId!.trim() : null)
+            : null;
+    final normalizedMulti =
+        (role == UserRole.admin ||
+                role == UserRole.manager ||
+                role == UserRole.supervisor)
+            ? branchIds
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toSet()
+                .toList()
+            : <String>[];
+
+    await _firebaseService.firestore.collection('users').doc(uid).update({
+      'branchId': normalizedSingle,
+      'branchIds': normalizedMulti,
+    });
+  }
+
+  Future<void> batchUpdateUserBranches(
+    Map<String, ({UserRole role, String? branchId, List<String> branchIds})>
+        updatesByUid,
+  ) async {
+    if (updatesByUid.isEmpty) return;
+    final db = _firebaseService.firestore;
+    final entries = updatesByUid.entries.toList();
+    for (var i = 0; i < entries.length; i += 400) {
+      final chunk = entries.sublist(i, min(i + 400, entries.length));
+      final batch = db.batch();
+      for (final entry in chunk) {
+        final role = entry.value.role;
+        final normalizedSingle =
+            (role == UserRole.salesman || role == UserRole.encoder)
+                ? ((entry.value.branchId?.trim().isNotEmpty == true)
+                    ? entry.value.branchId!.trim()
+                    : null)
+                : null;
+        final normalizedMulti =
+            (role == UserRole.admin ||
+                    role == UserRole.manager ||
+                    role == UserRole.supervisor)
+                ? entry.value.branchIds
+                    .map((e) => e.trim())
+                    .where((e) => e.isNotEmpty)
+                    .toSet()
+                    .toList()
+                : <String>[];
+        batch.update(db.collection('users').doc(entry.key), {
+          'branchId': normalizedSingle,
+          'branchIds': normalizedMulti,
+        });
+      }
+      await batch.commit();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Salesmen Reference Code Management
+  // ---------------------------------------------------------------------------
+  Future<void> batchUpdateSalesmanRefCodes(
+    Map<String, String?> refCodesByUid,
+  ) async {
+    if (refCodesByUid.isEmpty) return;
+    final db = _firebaseService.firestore;
+    final entries = refCodesByUid.entries.toList();
+    for (var i = 0; i < entries.length; i += 400) {
+      final chunk = entries.sublist(i, min(i + 400, entries.length));
+      final batch = db.batch();
+      for (final entry in chunk) {
+        final raw = entry.value?.trim();
+        final normalized =
+            (raw != null && raw.isNotEmpty) ? raw.toUpperCase() : null;
+        batch.update(db.collection('users').doc(entry.key), {
+          'salesmanRefCode': normalized,
+        });
+      }
+      await batch.commit();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Superuser Approval Requests Queue
+  // ---------------------------------------------------------------------------
+  Stream<int> watchPendingApprovalRequestsCount({
+    String? companyId,
+    String? requesterUid,
+  }) {
+    Query<Map<String, dynamic>> query = _firebaseService.firestore
+        .collection('approval_requests')
+        .where('status', isEqualTo: 'pending');
+    final trimmedCompany = companyId?.trim() ?? '';
+    if (trimmedCompany.isNotEmpty) {
+      query = query.where('company_ID', isEqualTo: trimmedCompany);
+    }
+    if (requesterUid != null && requesterUid.trim().isNotEmpty) {
+      query = query.where('requestedByUid', isEqualTo: requesterUid.trim());
+    }
+    return query.snapshots().map((snap) => snap.docs.length);
+  }
+
+  Stream<List<ApprovalRequest>> watchApprovalRequests({
+    String? companyId,
+    String? requesterUid,
+  }) {
+    Query<Map<String, dynamic>> query =
+        _firebaseService.firestore.collection('approval_requests');
+    final trimmedCompany = companyId?.trim() ?? '';
+    if (trimmedCompany.isNotEmpty) {
+      query = query.where('company_ID', isEqualTo: trimmedCompany);
+    }
+    if (requesterUid != null && requesterUid.trim().isNotEmpty) {
+      query = query.where('requestedByUid', isEqualTo: requesterUid.trim());
+    }
+    return query.snapshots().map((snap) {
+      final list = snap.docs
+          .map((d) => ApprovalRequest.fromMap(d.data(), id: d.id))
+          .toList()
+        ..sort((a, b) {
+          final ta = a.requestedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          final tb = b.requestedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          return tb.compareTo(ta);
+        });
+      return list;
+    });
+  }
+
+  Future<String> createApprovalRequest({
+    required String companyId,
+    required ApprovalRequestType type,
+    required AppUser requester,
+    required Map<String, dynamic> payload,
+  }) async {
+    final docRef =
+        _firebaseService.firestore.collection('approval_requests').doc();
+    await docRef.set({
+      'company_ID': companyId.trim(),
+      'type': approvalRequestTypeToString(type),
+      'status': 'pending',
+      'requestedByUid': requester.uid,
+      'requestedByName': requester.name?.trim().isNotEmpty == true
+          ? requester.name!.trim()
+          : requester.email,
+      'requestedByEmail': requester.email,
+      'requestedAt': FieldValue.serverTimestamp(),
+      'resolvedByUid': null,
+      'resolvedByName': null,
+      'resolvedAt': null,
+      'rejectionReason': null,
+      'executionSummary': null,
+      'payload': payload,
+    });
+    return docRef.id;
+  }
+
+  Future<void> resolveApprovalRequest({
+    required String requestId,
+    required ApprovalRequestStatus status,
+    required AppUser resolver,
+    String? rejectionReason,
+    String? executionSummary,
+  }) async {
+    await _firebaseService.firestore
+        .collection('approval_requests')
+        .doc(requestId)
+        .update({
+      'status': approvalRequestStatusToString(status),
+      'resolvedByUid': resolver.uid,
+      'resolvedByName': resolver.name?.trim().isNotEmpty == true
+          ? resolver.name!.trim()
+          : resolver.email,
+      'resolvedAt': FieldValue.serverTimestamp(),
+      'rejectionReason':
+          (rejectionReason != null && rejectionReason.trim().isNotEmpty)
+              ? rejectionReason.trim()
+              : null,
+      'executionSummary':
+          (executionSummary != null && executionSummary.trim().isNotEmpty)
+              ? executionSummary.trim()
+              : null,
+    });
+  }
+
+  Future<void> cancelApprovalRequest(String requestId) async {
+    await _firebaseService.firestore
+        .collection('approval_requests')
+        .doc(requestId)
+        .update({
+      'status': 'cancelled',
+      'resolvedAt': FieldValue.serverTimestamp(),
+    });
   }
 }
 // roleToString is defined in user_model.dart and imported above.

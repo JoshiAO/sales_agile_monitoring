@@ -72,6 +72,7 @@ class AuthService {
     if (kIsWeb) {
       return role == UserRole.supervisor ||
           role == UserRole.superuser ||
+          role == UserRole.admin ||
           role == UserRole.manager ||
           role == UserRole.encoder;
     }

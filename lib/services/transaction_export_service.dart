@@ -55,6 +55,7 @@ class TransactionExportService {
   /// Generates the `.xlsx` bytes directly (exposed for unit testing).
   List<int> buildWorkbookBytes({
     required List<SalesmanTransactionExportRecord> records,
+    Map<String, String>? branchNamesById,
   }) {
     final excel = Excel.createExcel();
     final defaultSheet = excel.getDefaultSheet();
@@ -70,8 +71,9 @@ class TransactionExportService {
 
     summarySheet.appendRow([
       TextCellValue('Route Date'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Branch'),
       TextCellValue('Invoice Code'),
       TextCellValue('Invoice Date'),
       TextCellValue('Customer Code'),
@@ -91,8 +93,9 @@ class TransactionExportService {
 
     itemizedSheet.appendRow([
       TextCellValue('Route Date'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Salesman Name'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Branch'),
       TextCellValue('Invoice Code'),
       TextCellValue('Customer Name'),
       TextCellValue('Page No'),
@@ -122,14 +125,22 @@ class TransactionExportService {
     for (final rec in sortedRecords) {
       final tx = rec.transaction;
       final salesmanName = _salesmanLabel(rec.salesman);
+      final salesmanCode = rec.salesman.displaySalesmanCode;
+      final branchId = rec.salesman.branchId?.trim();
+      final branchName = (branchId != null &&
+              branchId.isNotEmpty &&
+              branchNamesById != null)
+          ? (branchNamesById[branchId] ?? '')
+          : '';
       final totalAmount = _round2(tx.totalAmount);
       final vatable = _round2(totalAmount / 1.12);
       final vat = _round2(totalAmount - vatable);
 
       summarySheet.appendRow([
         TextCellValue(tx.routeDate),
+        TextCellValue(salesmanCode),
         TextCellValue(salesmanName),
-        TextCellValue(rec.salesman.email),
+        TextCellValue(branchName),
         TextCellValue(tx.invoiceCode),
         TextCellValue(tx.invoiceDate),
         TextCellValue(tx.customerCode),
@@ -150,8 +161,9 @@ class TransactionExportService {
       for (final item in tx.items) {
         itemizedSheet.appendRow([
           TextCellValue(tx.routeDate),
+          TextCellValue(salesmanCode),
           TextCellValue(salesmanName),
-          TextCellValue(rec.salesman.email),
+          TextCellValue(branchName),
           TextCellValue(tx.invoiceCode),
           TextCellValue(tx.customerName),
           IntCellValue(item.pageNo),
@@ -179,6 +191,7 @@ class TransactionExportService {
     required DateTime startDate,
     required DateTime endDate,
     String? filePrefix,
+    Map<String, String>? branchNamesById,
   }) async {
     if (records.isEmpty) {
       throw StateError('No transactions found for the selected criteria.');
@@ -192,7 +205,10 @@ class TransactionExportService {
         : 'selected_salesmen';
     final fileName = 'transactions_${scopePart}_$datePart.xlsx';
 
-    final bytes = buildWorkbookBytes(records: records);
+    final bytes = buildWorkbookBytes(
+      records: records,
+      branchNamesById: branchNamesById,
+    );
     final lineItemCount = records.fold<int>(
       0,
       (sum, rec) => sum + rec.transaction.items.length,

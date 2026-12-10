@@ -267,7 +267,7 @@ class AgileExportService {
         _AgileExportRow(
           date: dateText,
           salesmanId: salesmanId,
-          salesmanEmail: salesman?.email ?? '',
+          salesmanEmail: salesman?.displaySalesmanCode ?? '',
           salesmanName: _displayName(salesman, fallback: salesmanId),
           firstCall: route != null && route.hasFirstCall
               ? _formatTime(route.first.timestamp)
@@ -300,7 +300,7 @@ class AgileExportService {
     sheet.appendRow([
       TextCellValue('Date'),
       TextCellValue('Salesman ID'),
-      TextCellValue('Salesman Email'),
+      TextCellValue('Salesman Code'),
       TextCellValue('Salesman Name'),
       TextCellValue('First Call'),
       TextCellValue('Last Call'),

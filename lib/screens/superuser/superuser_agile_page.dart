@@ -6,13 +6,18 @@ import 'package:android_intent_plus/android_intent.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
+import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/agile_export_service.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
+import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
+import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
+import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 enum _SuperuserAgileViewMode { wide, compact }
@@ -34,6 +39,9 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
   late Future<_SuperuserAgileData> _pageFuture;
   _SuperuserAgileViewMode _viewMode = _SuperuserAgileViewMode.wide;
   bool _isExporting = false;
+  List<CompanyBranch> _branches = const [];
+  Map<String, CompanyBranch> _branchesById = const {};
+  String _selectedBranchFilter = BranchFilterValue.all;
 
   @override
   void initState() {
@@ -44,11 +52,16 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
 
   Future<_SuperuserAgileData> _loadPageData() async {
     final date = DateFormat('yyyy-MM-dd').format(_selectedDate);
-    final companyId =
-        context.read<AuthProvider>().currentUser?.companyId;
+    final currentUser = context.read<AuthProvider>().currentUser;
+    final companyId = currentUser?.companyId;
 
     final List<AppUser> rawSupervisors;
     final List<AppUser> rawSalesmen;
+    final branches = await _firestoreService.getBranchesByCompany(companyId);
+    if (mounted) {
+      _branches = branches;
+      _branchesById = {for (final b in branches) b.id: b};
+    }
 
     if (companyId != null && companyId.isNotEmpty) {
       rawSupervisors = await _firestoreService.getUsersByRoleAndCompany(
@@ -66,6 +79,23 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
           await _firestoreService.getUsersByRole(UserRole.salesman);
     }
 
+    final scopedSupervisors = currentUser == null
+        ? rawSupervisors.where((u) => u.active).toList()
+        : BranchScopeHelper.filterUsersForViewer(
+            rawSupervisors,
+            viewer: currentUser,
+            selectedBranchFilter: _selectedBranchFilter,
+            activeOnly: true,
+          );
+    final scopedSalesmen = currentUser == null
+        ? rawSalesmen.where((u) => u.active).toList()
+        : BranchScopeHelper.filterUsersForViewer(
+            rawSalesmen,
+            viewer: currentUser,
+            selectedBranchFilter: _selectedBranchFilter,
+            activeOnly: true,
+          );
+
     final results = await Future.wait([
       _firestoreService.getAgileTargetsByDate(date: date),
       _firestoreService.getAllAgileSubmissionsByDate(date: date),
@@ -74,11 +104,11 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
           : _firestoreService.getAllRoutesByDate(date),
     ]);
 
-    final supervisors = rawSupervisors.toList()
+    final supervisors = scopedSupervisors.toList()
       ..sort(
         (left, right) => _displayName(left).compareTo(_displayName(right)),
       );
-    final salesmen = rawSalesmen;
+    final salesmen = scopedSalesmen;
     final targetsBySalesman = results[0] as Map<String, AgileTarget>;
     final rawSubmissions = results[1] as Map<String, AgileSubmission>;
     final routes = results[2] as List<SalesRoute>;
@@ -338,11 +368,39 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
   @override
   Widget build(BuildContext context) {
     final currency = NumberFormat.currency(symbol: '', decimalDigits: 2);
+    final currentUser = context.watch<AuthProvider>().currentUser;
+    final visibleBranches = currentUser == null
+        ? const <CompanyBranch>[]
+        : BranchScopeHelper.visibleBranchesForViewer(
+            _branches,
+            currentUser,
+            activeOnly: false,
+          );
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Agile'),
         actions: [
+          if (currentUser != null &&
+              BranchScopeHelper.shouldShowBranchFilter(
+                visibleBranches,
+                currentUser,
+              ))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+              child: BranchFilterDropdown(
+                visibleBranches: visibleBranches,
+                viewer: currentUser,
+                selectedBranchFilter: _selectedBranchFilter,
+                compact: MediaQuery.sizeOf(context).width < 680,
+                onChanged: (val) {
+                  setState(() {
+                    _selectedBranchFilter = val;
+                    _pageFuture = _loadPageData();
+                  });
+                },
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Center(
@@ -437,8 +495,13 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
 
           return LayoutBuilder(
             builder: (context, constraints) {
-              final columns = _cardsPerRow(constraints.maxWidth);
-              const spacing = 12.0;
+              final columns = DashboardCardTheme.responsiveColumns(
+                constraints.maxWidth,
+                maxColumns: _viewMode == _SuperuserAgileViewMode.compact ? 4 : 3,
+                minCardWidth:
+                    _viewMode == _SuperuserAgileViewMode.compact ? 290 : 340,
+              );
+              const spacing = 14.0;
               const horizontalListPadding = 32.0;
               final scrollbarCompensation = kIsWeb ? 14.0 : 0.0;
               final availableWidth =
@@ -526,17 +589,17 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
                           LayoutBuilder(
                             builder: (context, constraints) {
                               final stacked = constraints.maxWidth < 560;
-                              final first = _SummaryMetricCard(
-                                label: 'Overall Total Productive Calls',
+                              final first = DashboardHeroKpiCard(
+                                label: 'Overall Productive Calls',
                                 value: '$overallProductive',
-                                icon: Icons.storefront,
-                                color: Colors.blue,
+                                icon: Icons.storefront_rounded,
+                                accentColor: const Color(0xFF2563EB),
                               );
-                              final second = _SummaryMetricCard(
-                                label: 'Overall Total Actual Sale',
-                                value: currency.format(overallSale),
-                                icon: Icons.payments_outlined,
-                                color: Colors.teal,
+                              final second = DashboardHeroKpiCard(
+                                label: 'Overall Actual Sale',
+                                value: '₱${currency.format(overallSale)}',
+                                icon: Icons.payments_rounded,
+                                accentColor: const Color(0xFF0D9488),
                               );
 
                               if (stacked) {
@@ -607,6 +670,10 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
                           child: _SupervisorAggregateCard(
                             summary: summary,
                             mode: _viewMode,
+                            branchLabel: BranchScopeHelper.branchSummaryForUser(
+                              summary.supervisor,
+                              _branchesById,
+                            ),
                             productiveTarget: teamProductiveTarget,
                             productiveActual: teamProductiveActual,
                             sttTarget: teamSttTarget,
@@ -632,6 +699,7 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
 class _SupervisorAggregateCard extends StatelessWidget {
   final _SupervisorAgileSummary summary;
   final _SuperuserAgileViewMode mode;
+  final String branchLabel;
   final int productiveTarget;
   final int productiveActual;
   final double sttTarget;
@@ -642,6 +710,7 @@ class _SupervisorAggregateCard extends StatelessWidget {
   const _SupervisorAggregateCard({
     required this.summary,
     required this.mode,
+    required this.branchLabel,
     required this.productiveTarget,
     required this.productiveActual,
     required this.sttTarget,
@@ -667,11 +736,6 @@ class _SupervisorAggregateCard extends StatelessWidget {
     return trimmedName.isNotEmpty ? trimmedName : user.email;
   }
 
-  bool get _showEmailLine {
-    return _displayName(summary.supervisor).toLowerCase() !=
-        summary.supervisor.email.trim().toLowerCase();
-  }
-
   double _indexValue({required double actual, required double target}) {
     if (target <= 0) return 0;
     return actual / target;
@@ -688,154 +752,170 @@ class _SupervisorAggregateCard extends StatelessWidget {
     final productivePercent = productiveIndex * 100;
     final sttPercent = sttIndex * 100;
 
-    return Card(
-      margin: EdgeInsets.zero,
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.grey.shade300),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _displayName(summary.supervisor),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
+    return Container(
+      decoration: DashboardCardTheme.elevatedCardDecoration(),
+      padding: EdgeInsets.all(mode == _SuperuserAgileViewMode.wide ? 16 : 13),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              UserAvatar(
+                profilePicUrl: summary.supervisor.profilePic,
+                displayName: _displayName(summary.supervisor),
+                radius: mode == _SuperuserAgileViewMode.wide ? 21 : 17,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _displayName(summary.supervisor),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize:
+                            mode == _SuperuserAgileViewMode.wide ? 15.5 : 14,
+                        fontWeight: FontWeight.w800,
+                        color: const Color(0xFF0F172A),
                       ),
-                      if (_showEmailLine) ...[
-                        const SizedBox(height: 4),
+                    ),
+                    const SizedBox(height: 3),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
                         Text(
-                          summary.supervisor.email,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: Colors.grey.shade700),
+                          '${summary.team.length} salesmen',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xFF64748B),
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ] else ...[
-                        const SizedBox(height: 16),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 12),
-                _StatusTag(active: summary.supervisor.active),
-              ],
-            ),
-            const SizedBox(height: 10),
-            if (mode == _SuperuserAgileViewMode.wide) ...[
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final stacked = constraints.maxWidth < 240;
-
-                  final productiveBox = _MetricWithIndexBox(
-                    icon: Icons.storefront,
-                    iconColor: Colors.blue.shade700,
-                    label: 'Prod. Calls Target / Actual',
-                    value: '$productiveTarget / $productiveActual',
-                    indexValue: productiveIndex,
-                  );
-
-                  final sttBox = _MetricWithIndexBox(
-                    icon: Icons.payments_outlined,
-                    iconColor: Colors.teal.shade700,
-                    label: 'STT Target / Actual',
-                    value:
-                        '${currency.format(sttTarget)} / ${currency.format(sttActual)}',
-                    indexValue: sttIndex,
-                  );
-
-                  if (stacked) {
-                    return Column(
-                      children: [
-                        productiveBox,
-                        const SizedBox(height: 10),
-                        sttBox,
-                      ],
-                    );
-                  }
-
-                  return IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(child: productiveBox),
-                        const SizedBox(width: 10),
-                        Expanded(child: sttBox),
+                        if (branchLabel != 'Unassigned')
+                          Text(
+                            '• $branchLabel',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF64748B),
+                            ),
+                          ),
                       ],
                     ),
-                  );
-                },
-              ),
-              const SizedBox(height: 10),
-            ],
-            if (mode == _SuperuserAgileViewMode.compact) ...[
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final stacked = constraints.maxWidth < 240;
-
-                  final productiveIcon = _CompactIndexIcon(
-                    icon: Icons.storefront,
-                    label: 'Productive',
-                    percent: productivePercent,
-                    color: Colors.blue.shade700,
-                  );
-                  final sttIcon = _CompactIndexIcon(
-                    icon: Icons.payments_outlined,
-                    label: 'STT',
-                    percent: sttPercent,
-                    color: Colors.teal.shade700,
-                  );
-
-                  if (stacked) {
-                    return Column(
-                      children: [
-                        productiveIcon,
-                        const SizedBox(height: 10),
-                        sttIcon,
-                      ],
-                    );
-                  }
-
-                  return Row(
-                    children: [
-                      Expanded(child: productiveIcon),
-                      const SizedBox(width: 10),
-                      Expanded(child: sttIcon),
-                    ],
-                  );
-                },
-              ),
-            ],
-            if (mode == _SuperuserAgileViewMode.wide) ...[
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(double.infinity, 36),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                  ),
-                  onPressed: () => _openSalesmanPreview(context),
-                  icon: const Icon(Icons.open_in_new),
-                  label: const Text('Preview Salesman Performance'),
+                  ],
                 ),
               ),
+              const SizedBox(width: 8),
+              DashboardPill.status(active: summary.supervisor.active),
             ],
+          ),
+          const SizedBox(height: 12),
+          if (mode == _SuperuserAgileViewMode.wide) ...[
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final stacked = constraints.maxWidth < 280;
+
+                final productiveBox = DashboardMetricTile(
+                  icon: Icons.storefront_outlined,
+                  accentColor: const Color(0xFF2563EB),
+                  label: 'Prod. Calls (Actual / Target)',
+                  value: '$productiveActual / $productiveTarget',
+                  subtitle:
+                      'Index ${productiveIndex.toStringAsFixed(2)}x • ${productivePercent.toStringAsFixed(1)}%',
+                  progressPercent: productivePercent,
+                );
+
+                final sttBox = DashboardMetricTile(
+                  icon: Icons.payments_outlined,
+                  accentColor: const Color(0xFF0D9488),
+                  label: 'STT (Actual / Target)',
+                  value:
+                      '${currency.format(sttActual)} / ${currency.format(sttTarget)}',
+                  subtitle:
+                      'Index ${sttIndex.toStringAsFixed(2)}x • ${sttPercent.toStringAsFixed(1)}%',
+                  progressPercent: sttPercent,
+                );
+
+                if (stacked) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      productiveBox,
+                      const SizedBox(height: 8),
+                      sttBox,
+                    ],
+                  );
+                }
+
+                return IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: productiveBox),
+                      const SizedBox(width: 10),
+                      Expanded(child: sttBox),
+                    ],
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => _openSalesmanPreview(context),
+                icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                label: const Text('Preview Salesman Performance'),
+              ),
+            ),
+          ] else ...[
+            Row(
+              children: [
+                Expanded(
+                  child: DashboardMetricTile(
+                    icon: Icons.storefront_outlined,
+                    accentColor: const Color(0xFF2563EB),
+                    label: 'Prod. Calls',
+                    value: '$productiveActual / $productiveTarget',
+                    subtitle: '${productivePercent.toStringAsFixed(1)}%',
+                    progressPercent: productivePercent,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DashboardMetricTile(
+                    icon: Icons.payments_outlined,
+                    accentColor: const Color(0xFF0D9488),
+                    label: 'STT Sale',
+                    value: currency.format(sttActual),
+                    subtitle: '${sttPercent.toStringAsFixed(1)}%',
+                    progressPercent: sttPercent,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () => _openSalesmanPreview(context),
+                icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                label: const Text('Salesmen'),
+              ),
+            ),
           ],
-        ),
+        ],
       ),
     );
   }
@@ -854,7 +934,7 @@ class _SalesmanPerformancePreviewPage extends StatelessWidget {
 
   String _displayName(AppUser user) {
     final trimmedName = user.name?.trim() ?? '';
-    return trimmedName.isNotEmpty ? trimmedName : user.email;
+    return trimmedName.isNotEmpty ? trimmedName : user.displaySalesmanCode;
   }
 
   @override
@@ -867,14 +947,12 @@ class _SalesmanPerformancePreviewPage extends StatelessWidget {
       body: LayoutBuilder(
         builder: (context, constraints) {
           final maxWidth = constraints.maxWidth;
-          final columns = maxWidth >= 1200
-              ? 4
-              : maxWidth >= 920
-              ? 3
-              : maxWidth >= 620
-              ? 2
-              : 1;
-          const spacing = 12.0;
+          final columns = DashboardCardTheme.responsiveColumns(
+            maxWidth,
+            maxColumns: 4,
+            minCardWidth: 320,
+          );
+          const spacing = 14.0;
           const horizontalPadding = 32.0;
           final availableWidth =
               maxWidth - horizontalPadding - ((columns - 1) * spacing);
@@ -898,99 +976,82 @@ class _SalesmanPerformancePreviewPage extends StatelessWidget {
                     ? 0.0
                     : productiveActual / productiveTarget;
                 final sttIndex = sttTarget == 0 ? 0.0 : sttActual / sttTarget;
+                final prodPct = productiveIndex * 100;
+                final sttPct = sttIndex * 100;
+
                 return SizedBox(
                   width: cardWidth,
-                  child: Card(
-                    margin: EdgeInsets.zero,
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      _displayName(salesman),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleMedium
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w700,
-                                          ),
+                  child: Container(
+                    decoration: DashboardCardTheme.elevatedCardDecoration(),
+                    padding: const EdgeInsets.all(15),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            UserAvatar(
+                              profilePicUrl: salesman.profilePic,
+                              displayName: _displayName(salesman),
+                              radius: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _displayName(salesman),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFF0F172A),
                                     ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      salesman.email,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: Colors.grey.shade700,
-                                          ),
-                                    ),
-                                  ],
-                                ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  DashboardPill.code(
+                                    salesman.displaySalesmanCode,
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 12),
-                              _StatusTag(active: salesman.active),
-                            ],
-                          ),
-                          const SizedBox(height: 14),
-                          LayoutBuilder(
-                            builder: (context, metricConstraints) {
-                              final stacked = metricConstraints.maxWidth < 240;
-
-                              final productiveBox = _MetricWithIndexBox(
-                                icon: Icons.storefront,
-                                iconColor: Colors.blue.shade700,
-                                label: 'Prod. Calls Target / Actual',
-                                value: '$productiveTarget / $productiveActual',
-                                indexValue: productiveIndex,
-                              );
-                              final sttBox = _MetricWithIndexBox(
+                            ),
+                            const SizedBox(width: 8),
+                            DashboardPill.status(active: salesman.active),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: DashboardMetricTile(
+                                icon: Icons.storefront_outlined,
+                                accentColor: const Color(0xFF2563EB),
+                                label: 'Prod. Calls',
+                                value: '$productiveActual / $productiveTarget',
+                                subtitle:
+                                    '${productiveIndex.toStringAsFixed(2)}x • ${prodPct.toStringAsFixed(1)}%',
+                                progressPercent: prodPct,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: DashboardMetricTile(
                                 icon: Icons.payments_outlined,
-                                iconColor: Colors.teal.shade700,
-                                label: 'STT Target / Actual',
+                                accentColor: const Color(0xFF0D9488),
+                                label: 'STT',
                                 value:
-                                    '${currency.format(sttTarget)} / ${currency.format(sttActual)}',
-                                indexValue: sttIndex,
-                              );
-
-                              if (stacked) {
-                                return Column(
-                                  children: [
-                                    productiveBox,
-                                    const SizedBox(height: 10),
-                                    sttBox,
-                                  ],
-                                );
-                              }
-
-                              return IntrinsicHeight(
-                                child: Row(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Expanded(child: productiveBox),
-                                    const SizedBox(width: 10),
-                                    Expanded(child: sttBox),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-                        ],
-                      ),
+                                    '${currency.format(sttActual)} / ${currency.format(sttTarget)}',
+                                subtitle:
+                                    '${sttIndex.toStringAsFixed(2)}x • ${sttPct.toStringAsFixed(1)}%',
+                                progressPercent: sttPct,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 );

@@ -13,6 +13,7 @@ import 'package:compact_sales_monitoring/models/geo_hierarchy_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/customer_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/geo_hierarchy_service.dart';
@@ -112,6 +113,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
 
   bool get _canFilterByTeam =>
       widget.currentUser.role == UserRole.superuser ||
+      widget.currentUser.role == UserRole.admin ||
       widget.currentUser.role == UserRole.manager;
 
   String get _effectiveCompanyId {
@@ -205,12 +207,17 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     if (!_canFilterByTeam || _supervisorsLoaded) return;
     _supervisorsLoaded = true;
     try {
-      final sups = _effectiveCompanyId.isNotEmpty
+      final rawSups = _effectiveCompanyId.isNotEmpty
           ? await _firestore.getUsersByRoleAndCompany(
               UserRole.supervisor,
               _effectiveCompanyId,
             )
           : await _firestore.getUsersByRole(UserRole.supervisor);
+      final sups = BranchScopeHelper.filterUsersForViewer(
+        rawSups,
+        viewer: widget.currentUser,
+        activeOnly: true,
+      );
       if (!mounted) return;
       _supervisorsById = {
         for (final u in sups) u.uid: u,
