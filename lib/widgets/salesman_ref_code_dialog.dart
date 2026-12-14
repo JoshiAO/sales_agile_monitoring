@@ -577,6 +577,7 @@ class _SalesmanRefCodeDialogState extends State<_SalesmanRefCodeDialog> {
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: Colors.teal.shade700,
+                      foregroundColor: Colors.white,
                     ),
                     onPressed: (_isSaving ||
                             _dirtyUids.isEmpty ||

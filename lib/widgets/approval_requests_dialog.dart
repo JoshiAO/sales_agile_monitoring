@@ -110,6 +110,10 @@ class _ApprovalRequestsDialogState extends State<_ApprovalRequestsDialog>
                       req.type == ApprovalRequestType.deleteUser
                   ? Colors.red.shade700
                   : null,
+              foregroundColor: req.type == ApprovalRequestType.deleteSavedImages ||
+                      req.type == ApprovalRequestType.deleteUser
+                  ? Colors.white
+                  : null,
             ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Approve & Execute'),
@@ -409,7 +413,10 @@ class _ApprovalRequestsDialogState extends State<_ApprovalRequestsDialog>
               child: const Text('Cancel'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.red.shade700,
+                foregroundColor: Colors.white,
+              ),
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('Reject'),
             ),

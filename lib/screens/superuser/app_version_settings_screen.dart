@@ -637,6 +637,7 @@ class _AppVersionSettingsScreenState extends State<AppVersionSettingsScreen> {
               onPressed: _isSavingOta ? null : _saveOtaConfig,
               style: FilledButton.styleFrom(
                 backgroundColor: const Color(0xFF4F46E5),
+                foregroundColor: Colors.white,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
@@ -924,6 +925,7 @@ class _AppVersionSettingsScreenState extends State<AppVersionSettingsScreen> {
                 onPressed: _isSavingSiLines ? null : _saveSiLineConfig,
                 style: FilledButton.styleFrom(
                   backgroundColor: const Color(0xFF059669),
+                  foregroundColor: Colors.white,
                   minimumSize: const Size(210, 46),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),

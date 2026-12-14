@@ -712,7 +712,10 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
               child: const Text('Cancel'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.red.shade700,
+                foregroundColor: Colors.white,
+              ),
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('Submit Approval Request'),
             ),
@@ -828,6 +831,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                 FilledButton(
                   style: FilledButton.styleFrom(
                     backgroundColor: Colors.red.shade700,
+                    foregroundColor: Colors.white,
                   ),
                   onPressed: matchesDelete
                       ? () => Navigator.pop(dialogContext, true)
@@ -1285,6 +1289,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                         child: FilledButton.icon(
                           style: FilledButton.styleFrom(
                             backgroundColor: Colors.red.shade700,
+                            foregroundColor: Colors.white,
                           ),
                           onPressed: (busy ||
                                   _isLoadingPreview ||
@@ -1484,6 +1489,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                           FilledButton.icon(
                             style: FilledButton.styleFrom(
                               backgroundColor: Colors.indigo.shade700,
+                              foregroundColor: Colors.white,
                             ),
                             onPressed: (_isUploadingMasterdata ||
                                     _isLoadingMasterdata)
@@ -1664,6 +1670,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                           FilledButton.icon(
                             style: FilledButton.styleFrom(
                               backgroundColor: Colors.teal.shade700,
+                              foregroundColor: Colors.white,
                             ),
                             onPressed: (_isUploadingCustomerData ||
                                     _isLoadingCustomerData)
@@ -1851,6 +1858,7 @@ class _DatabaseManagementScreenState extends State<DatabaseManagementScreen> {
                           FilledButton.icon(
                             style: FilledButton.styleFrom(
                               backgroundColor: Colors.deepOrange.shade700,
+                              foregroundColor: Colors.white,
                             ),
                             onPressed:
                                 (_isUploadingGeoData || _isLoadingGeoData)
@@ -2070,6 +2078,7 @@ class _ItemMasterdataPreviewDialogState
         FilledButton.icon(
           style: FilledButton.styleFrom(
             backgroundColor: Colors.indigo.shade700,
+            foregroundColor: Colors.white,
           ),
           onPressed: () => Navigator.pop(context, true),
           icon: const Icon(Icons.cloud_upload_outlined, size: 18),
@@ -2377,7 +2386,10 @@ class _CustomerMasterdataPreviewDialogState
           child: const Text('Cancel'),
         ),
         FilledButton.icon(
-          style: FilledButton.styleFrom(backgroundColor: Colors.teal.shade700),
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.teal.shade700,
+            foregroundColor: Colors.white,
+          ),
           onPressed: () => Navigator.pop(context, true),
           icon: const Icon(Icons.cloud_upload_outlined, size: 18),
           label: Text('Save ${result.entries.length} Customer(s)'),
@@ -2687,6 +2699,7 @@ class _GeoHierarchyPreviewDialogState
         FilledButton.icon(
           style: FilledButton.styleFrom(
             backgroundColor: Colors.deepOrange.shade700,
+            foregroundColor: Colors.white,
           ),
           onPressed: () => Navigator.pop(context, true),
           icon: const Icon(Icons.cloud_upload_outlined, size: 18),

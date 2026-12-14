@@ -500,6 +500,7 @@ class _PermissionSettingsScreenState extends State<PermissionSettingsScreen>
                         onPressed: () => _handleItemAction(item),
                         style: FilledButton.styleFrom(
                           backgroundColor: statusColor,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 12,
                             vertical: 8,

@@ -480,6 +480,7 @@ class _BulkTransactionImportDialogState
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: Colors.purple.shade700,
+                      foregroundColor: Colors.white,
                     ),
                     onPressed:
                         (_isBootstrapping || _isParsingFile || _isCommitting)
@@ -837,6 +838,7 @@ class _BulkTransactionImportDialogState
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: Colors.purple.shade700,
+                      foregroundColor: Colors.white,
                     ),
                     onPressed: (res == null ||
                             !res.hasReadyInvoices ||

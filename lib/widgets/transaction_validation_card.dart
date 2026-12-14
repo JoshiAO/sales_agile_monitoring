@@ -832,6 +832,7 @@ class _TransactionValidationCardState extends State<TransactionValidationCard> {
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
                     backgroundColor: Colors.purple.shade700,
+                    foregroundColor: Colors.white,
                   ),
                   onPressed: (_isLoadingSalesmen ||
                           _isScanning ||

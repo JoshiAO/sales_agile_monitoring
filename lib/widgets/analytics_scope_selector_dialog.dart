@@ -433,6 +433,7 @@ class _AnalyticsScopeSelectorDialogState
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: Colors.teal.shade700,
+                      foregroundColor: Colors.white,
                     ),
                     onPressed: visible.isEmpty
                         ? null

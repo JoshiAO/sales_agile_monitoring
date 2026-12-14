@@ -3010,6 +3010,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             },
             style: FilledButton.styleFrom(
               backgroundColor: Colors.orange.shade800,
+              foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               minimumSize: const Size(0, 36),
             ),
@@ -3069,6 +3070,7 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
             onPressed: _openPermissionSettings,
             style: FilledButton.styleFrom(
               backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               minimumSize: const Size(0, 36),
             ),
