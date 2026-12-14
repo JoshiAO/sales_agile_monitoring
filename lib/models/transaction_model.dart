@@ -160,6 +160,12 @@ class RouteTransaction {
   final double? printedGrandTotal;
   final int pageCount;
 
+  /// Physical BIR Sales Invoice lines per page used when this transaction was
+  /// paginated (e.g., `10` for Aurora/KEA, `9` for Nueva Ecija/KNE).
+  /// `null` for legacy transactions captured before per-branch SI configuration
+  /// (which default to 9 lines per page via [effectiveLinesPerPage]).
+  final int? linesPerPage;
+
   // GPS & telemetry snapshot captured at commit time
   final double lat;
   final double lon;
@@ -204,6 +210,7 @@ class RouteTransaction {
     required this.totalAmount,
     this.printedGrandTotal,
     required this.pageCount,
+    this.linesPerPage,
     required this.lat,
     required this.lon,
     this.accuracyMeters,
@@ -234,6 +241,16 @@ class RouteTransaction {
     if (printedGrandTotal == null) return false;
     final diff = (totalAmount - printedGrandTotal!).abs();
     return diff > 0.005;
+  }
+
+  /// Effective physical BIR SI lines per page for viewing, PDF generation,
+  /// and pagination consistency. Uses the persisted [linesPerPage] snapshot
+  /// when present, falling back cleanly to `9` for legacy transactions.
+  int get effectiveLinesPerPage {
+    if (linesPerPage != null && linesPerPage! > 0) {
+      return linesPerPage!.clamp(5, 25);
+    }
+    return 9;
   }
 
   /// Returns the assigned SI series number for 1-based [pageNo], or null.
@@ -289,6 +306,7 @@ class RouteTransaction {
     double? totalAmount,
     double? printedGrandTotal,
     int? pageCount,
+    int? linesPerPage,
     double? lat,
     double? lon,
     double? accuracyMeters,
@@ -326,6 +344,7 @@ class RouteTransaction {
       totalAmount: totalAmount ?? this.totalAmount,
       printedGrandTotal: printedGrandTotal ?? this.printedGrandTotal,
       pageCount: pageCount ?? this.pageCount,
+      linesPerPage: linesPerPage ?? this.linesPerPage,
       lat: lat ?? this.lat,
       lon: lon ?? this.lon,
       accuracyMeters: accuracyMeters ?? this.accuracyMeters,
@@ -379,6 +398,11 @@ class RouteTransaction {
             ? TransactionUploadStatus.uploaded
             : defaultUploadStatus);
 
+    final rawLinesPerPage = (data['linesPerPage'] as num?)?.toInt();
+    final effectiveLines = (rawLinesPerPage != null && rawLinesPerPage > 0)
+        ? rawLinesPerPage.clamp(5, 25)
+        : 9;
+
     return RouteTransaction(
       transactionId: (data['transactionId'] as String? ?? '').trim(),
       routeDate: (data['routeDate'] as String? ?? '').trim(),
@@ -397,7 +421,10 @@ class RouteTransaction {
       totalAmount: (data['totalAmount'] as num?)?.toDouble() ?? 0.0,
       printedGrandTotal: (data['printedGrandTotal'] as num?)?.toDouble(),
       pageCount: (data['pageCount'] as num?)?.toInt() ??
-          (items.isEmpty ? 1 : ((items.length - 1) ~/ 9) + 1),
+          (items.isEmpty ? 1 : ((items.length - 1) ~/ effectiveLines) + 1),
+      linesPerPage: (rawLinesPerPage != null && rawLinesPerPage > 0)
+          ? rawLinesPerPage.clamp(5, 25)
+          : null,
       lat: (data['lat'] as num?)?.toDouble() ?? 0.0,
       lon: (data['lon'] as num?)?.toDouble() ?? 0.0,
       accuracyMeters: (data['accuracyMeters'] as num?)?.toDouble(),
@@ -439,6 +466,8 @@ class RouteTransaction {
       'totalAmount': totalAmount,
       if (printedGrandTotal != null) 'printedGrandTotal': printedGrandTotal,
       'pageCount': pageCount,
+      if (linesPerPage != null && linesPerPage! > 0)
+        'linesPerPage': linesPerPage,
       'lat': lat,
       'lon': lon,
       if (accuracyMeters != null) 'accuracyMeters': accuracyMeters,

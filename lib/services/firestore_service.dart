@@ -1682,7 +1682,24 @@ class FirestoreService {
         .set({
       'latest_version': latestVersion,
       'download_url': downloadUrl,
-    });
+      'updated_at': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  /// Updates the company default and per-branch Sales Invoice item-line limits
+  /// inside `settings/app_config` without clobbering OTA version fields.
+  Future<void> updateSiLineConfig({
+    required int defaultLinesPerPage,
+    required Map<String, int> branchLinesPerPage,
+  }) async {
+    await _firebaseService.firestore
+        .collection('settings')
+        .doc('app_config')
+        .set({
+      'default_si_lines_per_page': defaultLinesPerPage,
+      'branch_si_lines_per_page': branchLinesPerPage,
+      'si_lines_updated_at': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
   }
 
   // =========================================================================

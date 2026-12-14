@@ -8,6 +8,7 @@ import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/file_picker_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_import_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
@@ -67,6 +68,7 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
 
   ItemMasterdata? _itemMasterdata;
   SalesmanSiBookletState? _bookletState;
+  int _linesPerPage = 9;
 
   String? _selectedFileName;
   TransactionImportParseResult? _parseResult;
@@ -96,7 +98,7 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
       _statusError = null;
     });
     try {
-      final results = await Future.wait([
+      final results = await Future.wait<dynamic>([
         if (_effectiveCompanyId.isNotEmpty)
           _masterdataService.getRemoteMasterdata(_effectiveCompanyId)
         else
@@ -105,11 +107,14 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
           widget.salesman.uid,
           fallbackCompanyId: _effectiveCompanyId,
         ),
+        SiLineConfigService().getConfig(),
       ]);
       if (!mounted) return;
+      final siConfig = results[2] as SiLineConfig;
       setState(() {
         _itemMasterdata = results[0] as ItemMasterdata?;
         _bookletState = results[1] as SalesmanSiBookletState?;
+        _linesPerPage = siConfig.linesPerPageForBranch(widget.salesman.branchId);
         _isBootstrapping = false;
       });
     } catch (e) {
@@ -188,6 +193,7 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
         itemMasterdata: _itemMasterdata,
         existingTransactions: existingTxs,
         bookletState: _bookletState,
+        linesPerPage: _linesPerPage,
       );
 
       if (!mounted) return;

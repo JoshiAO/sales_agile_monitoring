@@ -585,6 +585,8 @@ class TransactionImportService {
     Map<String, List<RouteTransaction>> existingTransactionsBySalesman =
         const {},
     Map<String, SalesmanSiBookletState?> bookletStatesBySalesman = const {},
+    Map<String, int> linesPerPageBySalesman = const {},
+    int defaultLinesPerPage = InvoicePaginator.maxLinesPerPage,
     ItemMasterdata? itemMasterdata,
     String? actorUid,
     String? actorName,
@@ -721,6 +723,7 @@ class TransactionImportService {
         itemMasterdata: itemMasterdata,
         existingTransactions: existingTransactionsBySalesman[uid] ?? const [],
         bookletState: bookletStatesBySalesman[uid],
+        linesPerPage: linesPerPageBySalesman[uid] ?? defaultLinesPerPage,
         now: now,
       );
       buckets.add(BulkSalesmanImportBucket(salesman: salesman, result: res));
@@ -778,6 +781,7 @@ class TransactionImportService {
     ItemMasterdata? itemMasterdata,
     List<RouteTransaction> existingTransactions = const [],
     SalesmanSiBookletState? bookletState,
+    int linesPerPage = InvoicePaginator.maxLinesPerPage,
     DateTime? now,
   }) {
     final rows = _decodeSpreadsheetRows(bytes: bytes, fileName: fileName);
@@ -846,6 +850,7 @@ class TransactionImportService {
       itemMasterdata: itemMasterdata,
       existingTransactions: existingTransactions,
       bookletState: bookletState,
+      linesPerPage: linesPerPage,
       now: now,
     );
   }
@@ -874,8 +879,11 @@ class TransactionImportService {
     ItemMasterdata? itemMasterdata,
     List<RouteTransaction> existingTransactions = const [],
     SalesmanSiBookletState? bookletState,
+    int linesPerPage = InvoicePaginator.maxLinesPerPage,
     DateTime? now,
   }) {
+    final effectiveLinesPerPage =
+        InvoicePaginator.normalizeLinesPerPage(linesPerPage);
     final masterByCode = _buildMasterEntryLookup(itemMasterdata);
     final defaultDateObj =
         _parseDateString(defaultRouteDate) ?? (now ?? DateTime.now());
@@ -1151,7 +1159,10 @@ class TransactionImportService {
       ];
 
       final orderedItems = InvoicePaginator.groupItemsByProductAndUom(rawItems);
-      final pages = InvoicePaginator.paginate(orderedItems);
+      final pages = InvoicePaginator.paginate(
+        orderedItems,
+        linesPerPage: effectiveLinesPerPage,
+      );
       final paginatedItems = pages.expand((p) => p.items).toList();
 
       var csQty = 0.0;
@@ -1193,6 +1204,7 @@ class TransactionImportService {
         pcQty: InvoicePaginator.round2(pcQty),
         totalAmount: InvoicePaginator.round2(totalSum),
         pageCount: pages.length,
+        linesPerPage: effectiveLinesPerPage,
         lat: 0.0,
         lon: 0.0,
         capturedAt: capturedAt,

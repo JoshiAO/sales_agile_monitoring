@@ -8,6 +8,7 @@ import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/invoice_paginator.dart';
 
@@ -120,6 +121,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
   ItemMasterdata _masterdata = ItemMasterdata.empty('');
   SalesmanSiBookletState? _bookletState;
   List<AvailableSiOption> _availableSiOptions = const [];
+  int _linesPerPage = InvoicePaginator.maxLinesPerPage;
 
   String _searchQuery = '';
   ItemMasterEntry? _selectedMasterItem;
@@ -145,7 +147,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
 
   int get _pageCount => _lines.isEmpty
       ? 1
-      : (((_lines.length - 1) ~/ InvoicePaginator.maxLinesPerPage) + 1);
+      : (((_lines.length - 1) ~/ _linesPerPage) + 1);
 
   @override
   void initState() {
@@ -228,9 +230,16 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
           widget.salesman.uid,
           fallbackCompanyId: _companyId,
         ),
+        SiLineConfigService().getConfig(),
       ]);
       final masterdata = results[0] as ItemMasterdata;
       final booklets = results[1] as SalesmanSiBookletState;
+      final siLineConfig = results[2] as SiLineConfig;
+      final resolvedLinesPerPage = widget.existingTransaction?.linesPerPage ??
+          siLineConfig.linesPerPageForBranch(widget.salesman.branchId);
+      final initialPages = _lines.isEmpty
+          ? 1
+          : (((_lines.length - 1) ~/ resolvedLinesPerPage) + 1);
 
       // Build dummy/existing transaction to query available SI options cleanly.
       final probeTx = widget.existingTransaction ??
@@ -249,7 +258,8 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
             scQty: 0,
             pcQty: 0,
             totalAmount: 0,
-            pageCount: _pageCount,
+            pageCount: initialPages,
+            linesPerPage: resolvedLinesPerPage,
             lat: 0,
             lon: 0,
             capturedAt: DateTime.now(),
@@ -263,9 +273,17 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
 
       if (!mounted) return;
       setState(() {
+        _linesPerPage = resolvedLinesPerPage;
         _masterdata = masterdata;
         _bookletState = booklets;
         _availableSiOptions = options;
+        if (_selectedPageSi.length != _pageCount) {
+          final nextSlots = List<String?>.filled(_pageCount, null);
+          for (var i = 0; i < nextSlots.length && i < _selectedPageSi.length; i++) {
+            nextSlots[i] = _selectedPageSi[i];
+          }
+          _selectedPageSi = nextSlots;
+        }
         if (!_isEdit && options.isEmpty) {
           _assignSi = false;
           _selectedPageSi = List<String?>.filled(_pageCount, null);
@@ -492,7 +510,10 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
         )
         .toList();
 
-    final pages = InvoicePaginator.paginate(rawItems);
+    final pages = InvoicePaginator.paginate(
+      rawItems,
+      linesPerPage: _linesPerPage,
+    );
     final paginatedItems = pages.expand((p) => p.items).toList();
 
     var csQty = 0.0;
@@ -558,6 +579,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
       pcQty: InvoicePaginator.round2(pcQty),
       totalAmount: totalAmount,
       pageCount: pages.length,
+      linesPerPage: _linesPerPage,
       lat: widget.existingTransaction?.lat ?? 0.0,
       lon: widget.existingTransaction?.lon ?? 0.0,
       capturedAt: capturedAt,
@@ -1299,7 +1321,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
               separatorBuilder: (_, _) => const Divider(height: 1),
               itemBuilder: (context, idx) {
                 final line = _lines[idx];
-                final pageNo = (idx ~/ InvoicePaginator.maxLinesPerPage) + 1;
+                final pageNo = (idx ~/ _linesPerPage) + 1;
                 return Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Row(
@@ -1307,7 +1329,7 @@ class _ManualTransactionDialogState extends State<_ManualTransactionDialog> {
                       SizedBox(
                         width: 44,
                         child: Text(
-                          'P$pageNo.${(idx % InvoicePaginator.maxLinesPerPage) + 1}',
+                          'P$pageNo.${(idx % _linesPerPage) + 1}',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,

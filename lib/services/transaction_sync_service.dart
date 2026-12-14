@@ -15,6 +15,7 @@ import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/sfa_invoice_parser.dart';
@@ -70,16 +71,19 @@ class TransactionSyncService {
   final FirestoreService _firestore;
   final SiBookletStorageService _bookletStorage;
   final ItemMasterdataService _itemMasterdata;
+  final SiLineConfigService _siLineConfig;
 
   TransactionSyncService({
     TransactionStorageService? storage,
     FirestoreService? firestore,
     SiBookletStorageService? bookletStorage,
     ItemMasterdataService? itemMasterdata,
+    SiLineConfigService? siLineConfig,
   }) : _storage = storage ?? TransactionStorageService(),
        _firestore = firestore ?? FirestoreService(),
        _bookletStorage = bookletStorage ?? SiBookletStorageService(),
-       _itemMasterdata = itemMasterdata ?? ItemMasterdataService();
+       _itemMasterdata = itemMasterdata ?? ItemMasterdataService(),
+       _siLineConfig = siLineConfig ?? SiLineConfigService();
 
   /// Checks the durable cross-isolate session store (with legacy
   /// `SharedPreferences` fallback) to determine whether the salesman currently
@@ -127,11 +131,18 @@ class TransactionSyncService {
     unawaited(
       _itemMasterdata.syncIfNeeded().catchError((_) => null),
     );
+    final linesPerPage = await _siLineConfig
+        .resolveLinesPerPageForCurrentUser(allowRemoteFallback: false)
+        .catchError((_) => 9);
+    unawaited(
+      _siLineConfig.syncIfNeeded().catchError((_) => null),
+    );
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
       capturedAt: now,
       uploadStatus: TransactionUploadStatus.pending,
       itemMasterLookup: itemLookup,
+      linesPerPage: linesPerPage,
     );
 
     final isToday = isInvoiceDateToday(
@@ -298,6 +309,13 @@ class TransactionSyncService {
       _itemMasterdata.syncIfNeeded().catchError((_) => null),
     );
 
+    final linesPerPage = await _siLineConfig
+        .resolveLinesPerPageForCurrentUser(allowRemoteFallback: false)
+        .catchError((_) => 9);
+    unawaited(
+      _siLineConfig.syncIfNeeded().catchError((_) => null),
+    );
+
     final parsed = SfaInvoiceParser.parse(
       rawText: rawText,
       capturedAt: now,
@@ -309,6 +327,7 @@ class TransactionSyncService {
       isWifiOn: snapshot.isWifiOn,
       uploadStatus: TransactionUploadStatus.pending,
       itemMasterLookup: itemLookup,
+      linesPerPage: linesPerPage,
     );
 
     final effectiveTx = forceTodayRouteDate &&

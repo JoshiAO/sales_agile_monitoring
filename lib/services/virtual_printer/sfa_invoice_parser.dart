@@ -90,6 +90,7 @@ class SfaInvoiceParser {
     bool? isWifiOn,
     TransactionUploadStatus uploadStatus = TransactionUploadStatus.pending,
     Map<String, String>? itemMasterLookup,
+    int linesPerPage = InvoicePaginator.maxLinesPerPage,
   }) {
     final normalized = EscPosSanitizer.normalizeText(rawText);
     if (!isSfaInvoiceText(normalized)) {
@@ -434,7 +435,11 @@ class SfaInvoiceParser {
           }).toList()
         : rawItems;
 
-    final pages = InvoicePaginator.paginate(resolvedItems);
+    final effectiveLines = InvoicePaginator.normalizeLinesPerPage(linesPerPage);
+    final pages = InvoicePaginator.paginate(
+      resolvedItems,
+      linesPerPage: effectiveLines,
+    );
     final paginatedItems = pages.expand((p) => p.items).toList();
 
     var csQty = 0.0;
@@ -485,6 +490,7 @@ class SfaInvoiceParser {
       totalAmount: totalAmount,
       printedGrandTotal: printedGrandTotal,
       pageCount: pages.length,
+      linesPerPage: effectiveLines,
       lat: lat,
       lon: lon,
       accuracyMeters: accuracyMeters,

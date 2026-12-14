@@ -9,6 +9,7 @@ import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/file_picker_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_import_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
@@ -94,6 +95,7 @@ class _BulkTransactionImportDialogState
   String? _statusError;
 
   ItemMasterdata? _itemMasterdata;
+  SiLineConfig _siLineConfig = SiLineConfig.fallback;
   String? _selectedFileName;
   BulkTransactionImportParseResult? _parseResult;
 
@@ -124,12 +126,16 @@ class _BulkTransactionImportDialogState
       _statusError = null;
     });
     try {
-      final md = _effectiveCompanyId.isNotEmpty
-          ? await _masterdataService.getRemoteMasterdata(_effectiveCompanyId)
-          : null;
+      final results = await Future.wait<dynamic>([
+        _effectiveCompanyId.isNotEmpty
+            ? _masterdataService.getRemoteMasterdata(_effectiveCompanyId)
+            : Future<ItemMasterdata?>.value(null),
+        SiLineConfigService().getConfig(),
+      ]);
       if (!mounted) return;
       setState(() {
-        _itemMasterdata = md;
+        _itemMasterdata = results[0] as ItemMasterdata?;
+        _siLineConfig = results[1] as SiLineConfig;
         _isBootstrapping = false;
       });
     } catch (e) {
@@ -238,6 +244,11 @@ class _BulkTransactionImportDialogState
         );
       }
 
+      final linesPerPageBySalesman = <String, int>{
+        for (final s in widget.salesmen)
+          s.uid: _siLineConfig.linesPerPageForBranch(s.branchId),
+      };
+
       final parsed = TransactionImportService.parseBulkImportBytes(
         bytes: picked.bytes,
         fileName: picked.name,
@@ -245,6 +256,8 @@ class _BulkTransactionImportDialogState
         salesmen: widget.salesmen,
         existingTransactionsBySalesman: existingTxBySalesman,
         bookletStatesBySalesman: bookletsBySalesman,
+        linesPerPageBySalesman: linesPerPageBySalesman,
+        defaultLinesPerPage: _siLineConfig.defaultLinesPerPage,
         itemMasterdata: _itemMasterdata,
         actorUid: widget.actorUid,
         actorName: widget.actorName,

@@ -1,11 +1,11 @@
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 
 /// Represents 1 or more consecutive physical BIR invoice rows (within a single
-/// 9-line page) belonging to the same item so the Item Description cell can be
+/// SI page) belonging to the same item so the Item Description cell can be
 /// visually merged while retaining separate `No.`, `QTY`, `U-Price`, and `Amount` lines.
 class MergedInvoiceRowGroup {
-  final int startRowNo; // 1..9
-  final int endRowNo; // startRowNo..9
+  final int startRowNo; // 1..linesPerPage
+  final int endRowNo; // startRowNo..linesPerPage
   final List<InvoiceLineItem> items; // empty for a blank physical line
 
   const MergedInvoiceRowGroup({
@@ -19,9 +19,19 @@ class MergedInvoiceRowGroup {
   InvoiceLineItem? get primaryItem => items.isNotEmpty ? items.first : null;
 }
 
-/// Paginates invoice line items into 9-line pages and calculates per-page VAT.
+/// Paginates invoice line items into fixed-line BIR SI pages (default 9,
+/// configurable per branch e.g. 10 for Aurora/KEA) and calculates per-page VAT.
 class InvoicePaginator {
   static const int maxLinesPerPage = 9;
+  static const int minAllowedLinesPerPage = 5;
+  static const int maxAllowedLinesPerPage = 25;
+
+  /// Normalizes a configured lines-per-page value into a safe positive integer,
+  /// defaulting to [maxLinesPerPage] (9) when null or non-positive.
+  static int normalizeLinesPerPage(int? value) {
+    if (value == null || value <= 0) return maxLinesPerPage;
+    return value.clamp(minAllowedLinesPerPage, maxAllowedLinesPerPage);
+  }
 
   /// Canonical pack-hierarchy sort rank for UOMs within a single product:
   /// `CS` (0) -> `SC` (1) -> `PC` (2) -> other (3).
@@ -65,15 +75,17 @@ class InvoicePaginator {
     return grouped;
   }
 
-  /// Builds visual row groups for a single 9-line BIR invoice page.
-  /// Consecutive items with the same product code/description are merged into
-  /// one [MergedInvoiceRowGroup], and trailing unused lines up to 9 are padded
-  /// as single empty rows.
+  /// Builds visual row groups for a single BIR invoice page of [linesPerPage]
+  /// physical lines (default 9). Consecutive items with the same product
+  /// code/description are merged into one [MergedInvoiceRowGroup], and trailing
+  /// unused lines up to [linesPerPage] are padded as single empty rows.
   static List<MergedInvoiceRowGroup> buildMergedRowGroups(
-    List<InvoiceLineItem> pageItems,
-  ) {
-    final capped = pageItems.length > maxLinesPerPage
-        ? pageItems.sublist(0, maxLinesPerPage)
+    List<InvoiceLineItem> pageItems, {
+    int linesPerPage = maxLinesPerPage,
+  }) {
+    final limit = normalizeLinesPerPage(linesPerPage);
+    final capped = pageItems.length > limit
+        ? pageItems.sublist(0, limit)
         : pageItems;
     final groups = <MergedInvoiceRowGroup>[];
 
@@ -100,8 +112,8 @@ class InvoicePaginator {
       idx = endIdx + 1;
     }
 
-    // Pad remaining physical BIR lines up to 9
-    for (var rowNo = capped.length + 1; rowNo <= maxLinesPerPage; rowNo++) {
+    // Pad remaining physical BIR lines up to [limit]
+    for (var rowNo = capped.length + 1; rowNo <= limit; rowNo++) {
       groups.add(
         MergedInvoiceRowGroup(
           startRowNo: rowNo,
@@ -125,9 +137,14 @@ class InvoicePaginator {
   /// Rounds a currency value to 2 decimal places.
   static double round2(double value) => (value * 100.0).roundToDouble() / 100.0;
 
-  /// Splits [rawItems] into pages of up to 9 lines, assigning `pageNo` and `sequence`,
-  /// and computes `TOTAL AMOUNT DUE`, `VATABLE SALES`, and `VAT` per page.
-  static List<InvoicePageData> paginate(List<InvoiceLineItem> rawItems) {
+  /// Splits [rawItems] into pages of up to [linesPerPage] lines (default 9),
+  /// assigning `pageNo` and `sequence`, and computes `TOTAL AMOUNT DUE`,
+  /// `VATABLE SALES`, and `VAT` per page.
+  static List<InvoicePageData> paginate(
+    List<InvoiceLineItem> rawItems, {
+    int linesPerPage = maxLinesPerPage,
+  }) {
+    final limit = normalizeLinesPerPage(linesPerPage);
     if (rawItems.isEmpty) {
       return const [
         InvoicePageData(
@@ -141,12 +158,12 @@ class InvoicePaginator {
       ];
     }
 
-    final totalPages = ((rawItems.length - 1) ~/ maxLinesPerPage) + 1;
+    final totalPages = ((rawItems.length - 1) ~/ limit) + 1;
     final pages = <InvoicePageData>[];
 
     for (var pageIndex = 0; pageIndex < totalPages; pageIndex++) {
-      final start = pageIndex * maxLinesPerPage;
-      final end = (start + maxLinesPerPage).clamp(0, rawItems.length);
+      final start = pageIndex * limit;
+      final end = (start + limit).clamp(0, rawItems.length);
       final slice = rawItems.sublist(start, end);
 
       final pageItems = <InvoiceLineItem>[];
@@ -180,9 +197,15 @@ class InvoicePaginator {
     return List.unmodifiable(pages);
   }
 
-  /// Re-indexes [rawItems] with sequential 9-line `pageNo` and `sequence` values.
-  static List<InvoiceLineItem> assignSequences(List<InvoiceLineItem> rawItems) {
-    return paginate(rawItems).expand((page) => page.items).toList();
+  /// Re-indexes [rawItems] with sequential `pageNo` and `sequence` values
+  /// using [linesPerPage] lines per page (default 9).
+  static List<InvoiceLineItem> assignSequences(
+    List<InvoiceLineItem> rawItems, {
+    int linesPerPage = maxLinesPerPage,
+  }) {
+    return paginate(rawItems, linesPerPage: linesPerPage)
+        .expand((page) => page.items)
+        .toList();
   }
 }
 

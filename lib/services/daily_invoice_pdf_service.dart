@@ -97,7 +97,11 @@ class DailyInvoicePdfService {
       ..sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
 
     for (final tx in ordered) {
-      final pages = InvoicePaginator.paginate(tx.items);
+      final linesPerPage = tx.effectiveLinesPerPage;
+      final pages = InvoicePaginator.paginate(
+        tx.items,
+        linesPerPage: linesPerPage,
+      );
       final sheetDate = SfaInvoiceParser.formatSheetDate(
         tx.invoiceDate,
         fallback: tx.capturedAt,
@@ -203,9 +207,10 @@ class DailyInvoicePdfService {
           _pdfLabeledUnderline('Address', tx.address),
           pw.SizedBox(height: 12),
 
-          // 9-row item table (merging Item Description across consecutive UOMs)
+          // Physical BIR row item table (merging Item Description across consecutive UOMs)
           _buildMergedPdfItemGrid(
             page.items,
+            linesPerPage: tx.effectiveLinesPerPage,
             borderSide: borderSide,
             lightBorder: lightBorder,
           ),
@@ -267,11 +272,17 @@ class DailyInvoicePdfService {
 
   static pw.Widget _buildMergedPdfItemGrid(
     List<InvoiceLineItem> pageItems, {
+    required int linesPerPage,
     required pw.BorderSide borderSide,
     required pw.BorderSide lightBorder,
   }) {
-    final groups = InvoicePaginator.buildMergedRowGroups(pageItems);
-    const double baseRowHeight = 22.0;
+    final groups = InvoicePaginator.buildMergedRowGroups(
+      pageItems,
+      linesPerPage: linesPerPage,
+    );
+    final double baseRowHeight = linesPerPage > 14
+        ? 17.0
+        : (linesPerPage > 10 ? 20.0 : 22.0);
 
     return pw.Container(
       decoration: pw.BoxDecoration(

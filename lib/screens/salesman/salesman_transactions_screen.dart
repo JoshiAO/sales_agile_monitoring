@@ -13,6 +13,7 @@ import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/offline_rescue_sync_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/widgets/sales_invoice_viewer.dart';
@@ -109,6 +110,10 @@ class _SalesmanTransactionsScreenState extends State<SalesmanTransactionsScreen>
     SalesmanSiBookletState? refreshedBooklets;
     if (user != null) {
       ItemMasterdataService.saveCachedCompanyId(user.companyId);
+      SiLineConfigService.saveCachedBranchId(user.branchId);
+      SiLineConfigService()
+          .syncIfNeeded(branchId: user.branchId)
+          .catchError((_) => null);
       ItemMasterdataService()
           .syncIfNeeded(companyId: user.companyId, force: true)
           .catchError((_) => null);

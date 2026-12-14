@@ -74,7 +74,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
   void initState() {
     super.initState();
     _transaction = widget.transaction;
-    _pages = InvoicePaginator.paginate(_transaction.items);
+    _pages = InvoicePaginator.paginate(
+      _transaction.items,
+      linesPerPage: _transaction.effectiveLinesPerPage,
+    );
     _pageController = PageController();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
@@ -89,7 +92,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
       if (updated != null && mounted) {
         setState(() {
           _transaction = updated;
-          _pages = InvoicePaginator.paginate(_transaction.items);
+          _pages = InvoicePaginator.paginate(
+            _transaction.items,
+            linesPerPage: _transaction.effectiveLinesPerPage,
+          );
         });
       }
     } finally {
@@ -105,7 +111,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
       if (updated != null && mounted) {
         setState(() {
           _transaction = updated;
-          _pages = InvoicePaginator.paginate(_transaction.items);
+          _pages = InvoicePaginator.paginate(
+            _transaction.items,
+            linesPerPage: _transaction.effectiveLinesPerPage,
+          );
         });
       }
     } finally {
@@ -121,7 +130,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
       if (updated != null && mounted) {
         setState(() {
           _transaction = updated;
-          _pages = InvoicePaginator.paginate(_transaction.items);
+          _pages = InvoicePaginator.paginate(
+            _transaction.items,
+            linesPerPage: _transaction.effectiveLinesPerPage,
+          );
         });
       }
     } finally {
@@ -137,7 +149,10 @@ class _FullscreenInvoiceLightboxState extends State<FullscreenInvoiceLightbox> {
       if (updated != null && mounted) {
         setState(() {
           _transaction = updated;
-          _pages = InvoicePaginator.paginate(_transaction.items);
+          _pages = InvoicePaginator.paginate(
+            _transaction.items,
+            linesPerPage: _transaction.effectiveLinesPerPage,
+          );
         });
       }
     } finally {

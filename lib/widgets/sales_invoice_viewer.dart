@@ -47,7 +47,10 @@ class _SalesInvoiceViewerState extends State<SalesInvoiceViewer> {
   void initState() {
     super.initState();
     _transaction = widget.transaction;
-    _pages = InvoicePaginator.paginate(_transaction.items);
+    _pages = InvoicePaginator.paginate(
+      _transaction.items,
+      linesPerPage: _transaction.effectiveLinesPerPage,
+    );
     _pageController = PageController();
   }
 
@@ -58,7 +61,10 @@ class _SalesInvoiceViewerState extends State<SalesInvoiceViewer> {
       final sameTransaction =
           oldWidget.transaction.transactionId == widget.transaction.transactionId;
       _transaction = widget.transaction;
-      _pages = InvoicePaginator.paginate(_transaction.items);
+      _pages = InvoicePaginator.paginate(
+        _transaction.items,
+        linesPerPage: _transaction.effectiveLinesPerPage,
+      );
       if (!sameTransaction) {
         _currentPage = 0;
         _isZoomed = false;
@@ -776,13 +782,18 @@ class _BirInvoiceSheetCard extends StatelessWidget {
     );
   }
 
-  /// Builds the 9-line BIR invoice item grid, visually merging ONLY the
-  /// Item Description cell across consecutive UOM rows of the same product
-  /// while keeping `No.` (1–9), `QTY`, `U-Price`, and `Amount` on separate lines.
+  /// Builds the BIR invoice item grid for `transaction.effectiveLinesPerPage`
+  /// physical lines, visually merging ONLY the Item Description cell across
+  /// consecutive UOM rows of the same product while keeping `No.`, `QTY`,
+  /// `U-Price`, and `Amount` on separate lines.
   Widget _buildMergedItemGrid(Color gridColor) {
-    final groups = InvoicePaginator.buildMergedRowGroups(page.items);
+    final linesPerPage = transaction.effectiveLinesPerPage;
+    final groups = InvoicePaginator.buildMergedRowGroups(
+      page.items,
+      linesPerPage: linesPerPage,
+    );
     final side = BorderSide(color: gridColor, width: 0.8);
-    const subRowHeight = 25.0;
+    final subRowHeight = linesPerPage > 10 ? 22.0 : 25.0;
 
     return Container(
       decoration: BoxDecoration(

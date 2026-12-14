@@ -31,6 +31,7 @@ import 'package:compact_sales_monitoring/services/device_permissions_service.dar
 import 'package:compact_sales_monitoring/services/location_service.dart';
 import 'package:compact_sales_monitoring/services/storage_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/telemetry_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
@@ -690,6 +691,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
           : null;
       if (currentUser != null && currentUser.isVanExTruck) {
         ItemMasterdataService.saveCachedCompanyId(currentUser.companyId);
+        SiLineConfigService.saveCachedBranchId(currentUser.branchId);
+        SiLineConfigService()
+            .syncIfNeeded(branchId: currentUser.branchId)
+            .catchError((_) => null);
         ItemMasterdataService()
             .syncIfNeeded(companyId: currentUser.companyId)
             .catchError((_) => null);

@@ -4,6 +4,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:compact_sales_monitoring/services/connectivity_check_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/offline_rescue_storage_service.dart';
+import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 
 class VersionProvider with ChangeNotifier {
   FirestoreService? _firestoreService;
@@ -124,6 +125,14 @@ class VersionProvider with ChangeNotifier {
               const Duration(seconds: 5),
             );
       if (config != null) {
+        // Piggyback SI item-line config caching on the existing startup read
+        // (zero extra Firestore reads on mobile).
+        try {
+          await SiLineConfigService.saveCachedConfig(
+            SiLineConfig.fromAppConfigMap(config),
+          );
+        } catch (_) {}
+
         final fetchedLatest = config['latest_version'] as String?;
         final url = config['download_url'] as String?;
 
