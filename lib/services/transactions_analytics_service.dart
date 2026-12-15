@@ -248,6 +248,39 @@ class TransactionsAnalyticsSnapshot {
   final int grandActualProdCalls;
   final int grandTargetProdCalls;
 
+  /// `true` when this snapshot represents a single selected date (Daily mode).
+  bool get isSingleDay => weekDays.length == 1;
+
+  double? get grandSttPct =>
+      grandTargetStt > 0 ? (grandActualStt / grandTargetStt) * 100.0 : null;
+
+  double? get grandProdCallsPct => grandTargetProdCalls > 0
+      ? (grandActualProdCalls / grandTargetProdCalls) * 100.0
+      : null;
+
+  int get activeSalesmenWithActivity => salesmanRows
+      .where(
+        (r) =>
+            r.totalActualStt > 0 ||
+            r.totalActualProdCalls > 0 ||
+            r.totalInvoices > 0,
+      )
+      .length;
+
+  double get averageSalesPerSalesman {
+    final denom = activeSalesmenWithActivity > 0
+        ? activeSalesmenWithActivity
+        : salesmenCount;
+    return denom > 0 ? totalWeeklySales / denom : 0.0;
+  }
+
+  double get averageCallsPerSalesman {
+    final denom = activeSalesmenWithActivity > 0
+        ? activeSalesmenWithActivity
+        : salesmenCount;
+    return denom > 0 ? totalWeeklyCustomers / denom : 0.0;
+  }
+
   const TransactionsAnalyticsSnapshot({
     required this.weekDays,
     required this.scopeTitle,
@@ -349,6 +382,11 @@ class TransactionsAnalyticsService {
   static String formatWeekLabel(DateTime month, int week) {
     final days = daysInSelectedWeek(month, week);
     return 'Week $week (${_shortDayFmt.format(days.first)} - ${_shortDayFmt.format(days.last)})';
+  }
+
+  /// Human-readable single-day period label, e.g. `Tue, Dec 15, 2026`.
+  static String formatSingleDayLabel(DateTime date) {
+    return DateFormat('EEE, MMM d, yyyy').format(date);
   }
 
   static String _salesmanDisplayName(AppUser u) {

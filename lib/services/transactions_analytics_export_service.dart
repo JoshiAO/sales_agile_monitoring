@@ -32,7 +32,8 @@ class TransactionsAnalyticsExportService {
     final excel = Excel.createExcel();
     final defaultSheet = excel.getDefaultSheet();
     const summaryName = 'BI Summary';
-    const gridsName = 'Weekly Grids';
+    final isDaily = snapshot.isSingleDay;
+    final perfSheetName = isDaily ? 'Daily Performance' : 'Weekly Grids';
     const brgyName = 'Barangay Breakdown';
 
     if (defaultSheet != null && defaultSheet != summaryName) {
@@ -40,7 +41,7 @@ class TransactionsAnalyticsExportService {
     }
 
     final summary = excel[summaryName];
-    final grids = excel[gridsName];
+    final grids = excel[perfSheetName];
     final brgy = excel[brgyName];
 
     // -------------------------------------------------------------------------
@@ -66,30 +67,76 @@ class TransactionsAnalyticsExportService {
       TextCellValue('Value'),
       TextCellValue('Notes'),
     ]);
-    summary.appendRow([
-      TextCellValue('Total Weekly Sales'),
-      DoubleCellValue(snapshot.totalWeeklySales),
-      TextCellValue('${snapshot.totalInvoices} invoice(s)'),
-    ]);
-    summary.appendRow([
-      TextCellValue('Average Daily Sales'),
-      DoubleCellValue(snapshot.averageDailySales),
-      TextCellValue(
-        'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
-      ),
-    ]);
-    summary.appendRow([
-      TextCellValue('Total Weekly Customers'),
-      IntCellValue(snapshot.totalWeeklyCustomers),
-      TextCellValue('Sum of daily unique customers (Prod. Calls)'),
-    ]);
-    summary.appendRow([
-      TextCellValue('Average Daily Customers'),
-      DoubleCellValue(snapshot.averageDailyCustomers),
-      TextCellValue(
-        'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
-      ),
-    ]);
+    if (isDaily) {
+      summary.appendRow([
+        TextCellValue('Total Daily Sales'),
+        DoubleCellValue(snapshot.totalWeeklySales),
+        TextCellValue('${snapshot.totalInvoices} invoice(s)'),
+      ]);
+      if (snapshot.grandTargetStt > 0 && snapshot.grandSttPct != null) {
+        summary.appendRow([
+          TextCellValue('Daily Sales vs Target'),
+          TextCellValue('${snapshot.grandSttPct!.toStringAsFixed(1)}%'),
+          TextCellValue(
+            'Target PHP ${snapshot.grandTargetStt.toStringAsFixed(2)}',
+          ),
+        ]);
+      } else {
+        summary.appendRow([
+          TextCellValue('Avg. Sales / Salesman'),
+          DoubleCellValue(snapshot.averageSalesPerSalesman),
+          TextCellValue(
+            'Across ${snapshot.activeSalesmenWithActivity > 0 ? snapshot.activeSalesmenWithActivity : snapshot.salesmenCount} active salesman(s)',
+          ),
+        ]);
+      }
+      summary.appendRow([
+        TextCellValue('Total Daily Customers'),
+        IntCellValue(snapshot.totalWeeklyCustomers),
+        TextCellValue('Unique purchasing customers (Daily Prod. Calls)'),
+      ]);
+      if (snapshot.grandTargetProdCalls > 0 &&
+          snapshot.grandProdCallsPct != null) {
+        summary.appendRow([
+          TextCellValue('Daily Calls vs Target'),
+          TextCellValue('${snapshot.grandProdCallsPct!.toStringAsFixed(1)}%'),
+          TextCellValue('Target ${snapshot.grandTargetProdCalls} calls'),
+        ]);
+      } else {
+        summary.appendRow([
+          TextCellValue('Avg. Calls / Salesman'),
+          DoubleCellValue(snapshot.averageCallsPerSalesman),
+          TextCellValue(
+            'Across ${snapshot.activeSalesmenWithActivity > 0 ? snapshot.activeSalesmenWithActivity : snapshot.salesmenCount} active salesman(s)',
+          ),
+        ]);
+      }
+    } else {
+      summary.appendRow([
+        TextCellValue('Total Weekly Sales'),
+        DoubleCellValue(snapshot.totalWeeklySales),
+        TextCellValue('${snapshot.totalInvoices} invoice(s)'),
+      ]);
+      summary.appendRow([
+        TextCellValue('Average Daily Sales'),
+        DoubleCellValue(snapshot.averageDailySales),
+        TextCellValue(
+          'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
+        ),
+      ]);
+      summary.appendRow([
+        TextCellValue('Total Weekly Customers'),
+        IntCellValue(snapshot.totalWeeklyCustomers),
+        TextCellValue('Sum of daily unique customers (Prod. Calls)'),
+      ]);
+      summary.appendRow([
+        TextCellValue('Average Daily Customers'),
+        DoubleCellValue(snapshot.averageDailyCustomers),
+        TextCellValue(
+          'Across ${snapshot.effectiveWorkingDays} working day(s) (max ${TransactionsAnalyticsService.maxWorkingDaysPerWeek})',
+        ),
+      ]);
+    }
     summary.appendRow([
       TextCellValue('Total SI Booklet Used'),
       IntCellValue(snapshot.totalSiBookletsUsed),
@@ -219,8 +266,123 @@ class TransactionsAnalyticsExportService {
     );
 
     // -------------------------------------------------------------------------
-    // Sheet 2: Weekly Grids (First/Last Call, STT, Productive Calls)
+    // Sheet 2: Daily Performance (Single Day) OR Weekly Grids (7 Days)
     // -------------------------------------------------------------------------
+    if (isDaily) {
+      grids.appendRow([
+        TextCellValue('DAILY SALESMAN PERFORMANCE ($weekLabel)'),
+      ]);
+      grids.appendRow([
+        TextCellValue('Salesman'),
+        TextCellValue('First Call'),
+        TextCellValue('Last Call'),
+        TextCellValue('Actual Prod. Calls'),
+        TextCellValue('Target Prod. Calls'),
+        TextCellValue('Prod. %'),
+        TextCellValue('Actual STT'),
+        TextCellValue('Target STT'),
+        TextCellValue('STT %'),
+        TextCellValue('Invoices'),
+      ]);
+
+      for (final row in snapshot.salesmanRows) {
+        final dayCell = row.days.isNotEmpty ? row.days.first : null;
+        final fcText = (dayCell != null && dayCell.firstCallTime != null)
+            ? _timeFmt.format(dayCell.firstCallTime!.toLocal())
+            : (dayCell?.hasFirstCall == true ? 'Done' : '—');
+        final lcText = (dayCell != null &&
+                dayCell.hasLastCall &&
+                dayCell.lastCallTime != null)
+            ? _timeFmt.format(dayCell.lastCallTime!.toLocal())
+            : (dayCell?.hasFirstCall == true ? 'Pending' : '—');
+
+        grids.appendRow([
+          TextCellValue(row.salesmanLabel),
+          TextCellValue(fcText),
+          TextCellValue(lcText),
+          IntCellValue(row.totalActualProdCalls),
+          IntCellValue(row.totalTargetProdCalls),
+          TextCellValue(
+            row.weeklyProdCallsPct != null
+                ? '${row.weeklyProdCallsPct!.toStringAsFixed(1)}%'
+                : '—',
+          ),
+          DoubleCellValue(row.totalActualStt),
+          DoubleCellValue(row.totalTargetStt),
+          TextCellValue(
+            row.weeklySttPct != null
+                ? '${row.weeklySttPct!.toStringAsFixed(1)}%'
+                : '—',
+          ),
+          IntCellValue(row.totalInvoices),
+        ]);
+      }
+
+      int? totalRowIndex;
+      if (snapshot.salesmanRows.length > 1) {
+        totalRowIndex = grids.rows.length;
+        final completedCount = snapshot.salesmanRows
+            .where(
+              (r) =>
+                  r.days.isNotEmpty &&
+                  r.days.first.hasFirstCall &&
+                  r.days.first.hasLastCall,
+            )
+            .length;
+        grids.appendRow([
+          TextCellValue('TOTAL (${snapshot.salesmanRows.length} salesmen)'),
+          TextCellValue('$completedCount completed'),
+          TextCellValue(''),
+          IntCellValue(snapshot.grandActualProdCalls),
+          IntCellValue(snapshot.grandTargetProdCalls),
+          TextCellValue(
+            snapshot.grandProdCallsPct != null
+                ? '${snapshot.grandProdCallsPct!.toStringAsFixed(1)}%'
+                : '—',
+          ),
+          DoubleCellValue(snapshot.grandActualStt),
+          DoubleCellValue(snapshot.grandTargetStt),
+          TextCellValue(
+            snapshot.grandSttPct != null
+                ? '${snapshot.grandSttPct!.toStringAsFixed(1)}%'
+                : '—',
+          ),
+          IntCellValue(snapshot.totalInvoices),
+        ]);
+      }
+
+      ExcelSheetStyler.styleMergedBannerRow(
+        sheet: grids,
+        rowIndex: 0,
+        columnCount: 10,
+        text: 'DAILY SALESMAN PERFORMANCE ($weekLabel)',
+        theme: ExcelSheetTheme.teal,
+        rowHeight: 28,
+        fontSize: 12,
+      );
+      ExcelSheetStyler.styleTableSheet(
+        sheet: grids,
+        columnCount: 10,
+        headerRowIndex: 1,
+        totalRowIndex: totalRowIndex,
+        theme: ExcelSheetTheme.teal,
+        centerAlignCols: const {1, 2, 5, 8},
+        rightAlignCols: const {3, 4, 6, 7, 9},
+        boldCols: const {0, 6},
+        customColWidths: const {
+          0: 26,
+          1: 14,
+          2: 14,
+          3: 17,
+          4: 17,
+          5: 12,
+          6: 16,
+          7: 16,
+          8: 12,
+          9: 11,
+        },
+      );
+    } else {
     final dayHeaders = snapshot.weekDays.map((d) => _dayHeaderFmt.format(d)).toList();
     final dayCount = dayHeaders.length;
     final dayColIndices = {for (var i = 0; i < dayCount; i++) i + 1};
@@ -369,6 +531,7 @@ class TransactionsAnalyticsExportService {
       startRowIndex: 1,
       customWidths: gridWidths,
     );
+    }
 
     // -------------------------------------------------------------------------
     // Sheet 3: Barangay Breakdown

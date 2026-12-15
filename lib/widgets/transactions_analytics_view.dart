@@ -27,6 +27,7 @@ import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
 enum _MapHighlightMode { sales, prodCalls }
 enum _ExportFormat { png, pdf, excel }
+enum _AnalyticsPeriodMode { daily, weekly }
 
 class _WeekCacheEntry {
   final Set<String> loadedSalesmanIds = <String>{};
@@ -94,6 +95,8 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   Map<String, AppUser> _supervisorsById = const {};
   bool _supervisorsLoaded = false;
 
+  _AnalyticsPeriodMode _periodMode = _AnalyticsPeriodMode.daily;
+  late DateTime _selectedDate;
   late DateTime _selectedMonth;
   late int _selectedWeek;
   late String _selectedSalesmanKey; // salesman uid OR _allSalesmenSentinel
@@ -176,9 +179,14 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   @override
   void initState() {
     super.initState();
-    _selectedMonth = DateTime(widget.initialDate.year, widget.initialDate.month, 1);
+    _selectedDate = DateTime(
+      widget.initialDate.year,
+      widget.initialDate.month,
+      widget.initialDate.day,
+    );
+    _selectedMonth = DateTime(_selectedDate.year, _selectedDate.month, 1);
     _selectedWeek = TransactionsAnalyticsService.weekIndexForDate(
-      widget.initialDate,
+      _selectedDate,
       _selectedMonth,
     );
     final initId = widget.initialSalesmanId;
@@ -191,6 +199,77 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       _selectedSalesmanKey = _allSalesmenSentinel;
     }
     _loadCurrentScope();
+  }
+
+  List<DateTime> get _activePeriodDays {
+    if (_periodMode == _AnalyticsPeriodMode.daily) {
+      return [_selectedDate];
+    }
+    return TransactionsAnalyticsService.daysInSelectedWeek(
+      _selectedMonth,
+      _selectedWeek,
+    );
+  }
+
+  String get _activePeriodLabel {
+    if (_periodMode == _AnalyticsPeriodMode.daily) {
+      return TransactionsAnalyticsService.formatSingleDayLabel(_selectedDate);
+    }
+    return TransactionsAnalyticsService.formatWeekLabel(
+      _selectedMonth,
+      _selectedWeek,
+    );
+  }
+
+  bool get _isSelectedDateToday {
+    final now = DateTime.now();
+    return _selectedDate.year == now.year &&
+        _selectedDate.month == now.month &&
+        _selectedDate.day == now.day;
+  }
+
+  void _selectSingleDate(DateTime date) {
+    final normalized = DateTime(date.year, date.month, date.day);
+    final month = DateTime(normalized.year, normalized.month, 1);
+    final week = TransactionsAnalyticsService.weekIndexForDate(
+      normalized,
+      month,
+    );
+    setState(() {
+      _periodMode = _AnalyticsPeriodMode.daily;
+      _selectedDate = normalized;
+      _selectedMonth = month;
+      _selectedWeek = week;
+    });
+    _loadCurrentScope();
+  }
+
+  void _setPeriodMode(_AnalyticsPeriodMode mode) {
+    if (_periodMode == mode) return;
+    setState(() {
+      _periodMode = mode;
+      if (mode == _AnalyticsPeriodMode.weekly) {
+        _selectedMonth = DateTime(_selectedDate.year, _selectedDate.month, 1);
+        _selectedWeek = TransactionsAnalyticsService.weekIndexForDate(
+          _selectedDate,
+          _selectedMonth,
+        );
+      }
+    });
+    _loadCurrentScope();
+  }
+
+  Future<void> _pickSingleDate() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: DateTime(now.year - 5, 1, 1),
+      lastDate: DateTime(now.year + 1, 12, 31),
+    );
+    if (picked != null && mounted) {
+      _selectSingleDate(picked);
+    }
   }
 
   @override
@@ -263,14 +342,33 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     ]);
   }
 
+  /// Resolves an existing cache entry covering [periodDays], reusing an already
+  /// loaded 7-day week cache when switching into Daily mode for a day within
+  /// that week (0 extra Firestore reads).
+  _WeekCacheEntry? _findCoveringCache(List<DateTime> periodDays) {
+    final startStr = _dateKeyFmt.format(periodDays.first);
+    final endStr = _dateKeyFmt.format(periodDays.last);
+    final exactKey = '${startStr}_$endStr';
+    final exact = _weekCache[exactKey];
+    if (exact != null) return exact;
+
+    if (periodDays.length == 1) {
+      final d = periodDays.first;
+      final m = DateTime(d.year, d.month, 1);
+      final w = TransactionsAnalyticsService.weekIndexForDate(d, m);
+      final wDays = TransactionsAnalyticsService.daysInSelectedWeek(m, w);
+      final wKey =
+          '${_dateKeyFmt.format(wDays.first)}_${_dateKeyFmt.format(wDays.last)}';
+      return _weekCache[wKey];
+    }
+    return null;
+  }
+
   Future<void> _loadCurrentScope({bool forceRefresh = false}) async {
-    final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
-      _selectedMonth,
-      _selectedWeek,
-    );
-    final startStr = _dateKeyFmt.format(weekDays.first);
-    final endStr = _dateKeyFmt.format(weekDays.last);
-    final weekKey = '${startStr}_$endStr';
+    final periodDays = _activePeriodDays;
+    final startStr = _dateKeyFmt.format(periodDays.first);
+    final endStr = _dateKeyFmt.format(periodDays.last);
+    final cacheKey = '${startStr}_$endStr';
 
     setState(() {
       _isLoading = true;
@@ -287,10 +385,11 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       ]);
 
       final cache = forceRefresh
-          ? (_weekCache[weekKey] = _WeekCacheEntry())
-          : _weekCache.putIfAbsent(weekKey, () => _WeekCacheEntry());
+          ? (_weekCache[cacheKey] = _WeekCacheEntry())
+          : (_findCoveringCache(periodDays) ??
+                _weekCache.putIfAbsent(cacheKey, () => _WeekCacheEntry()));
 
-      // Preload all covered salesmen for this week ONCE into _weekCache so
+      // Preload all covered salesmen for this period ONCE into _weekCache so
       // opening the Salesman & Team Selector Modal and slicing/sorting costs 0 extra reads.
       final missingIds = _sortedSalesmen
           .map((s) => s.uid)
@@ -324,7 +423,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       }
 
       if (!mounted) return;
-      _recomputeSnapshot(cache: cache, weekDays: weekDays);
+      _recomputeSnapshot(cache: cache, weekDays: periodDays);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -364,10 +463,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     required List<DateTime> weekDays,
   }) {
     final baseSalesmen = _baseTeamScopeSalesmen;
-    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-      _selectedMonth,
-      _selectedWeek,
-    );
+    final weekLabel = _activePeriodLabel;
 
     List<AppUser> effectiveSalesmen = baseSalesmen;
     bool preserveOrder = false;
@@ -448,25 +544,16 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   }
 
   Future<void> _openScopeSelectorModal() async {
-    final weekDays = TransactionsAnalyticsService.daysInSelectedWeek(
-      _selectedMonth,
-      _selectedWeek,
-    );
-    final startStr = _dateKeyFmt.format(weekDays.first);
-    final endStr = _dateKeyFmt.format(weekDays.last);
-    final weekKey = '${startStr}_$endStr';
-    final cache = _weekCache[weekKey];
+    final periodDays = _activePeriodDays;
+    final cache = _findCoveringCache(periodDays);
     if (cache == null) return;
 
-    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-      _selectedMonth,
-      _selectedWeek,
-    );
-    final quickStats = _buildQuickStatsForWeek(cache, weekDays);
+    final periodLabel = _activePeriodLabel;
+    final quickStats = _buildQuickStatsForWeek(cache, periodDays);
 
     final picked = await showAnalyticsScopeSelectorDialog(
       context,
-      weekLabel: weekLabel,
+      weekLabel: periodLabel,
       salesmanStats: quickStats,
       supervisorsById: _supervisorsById,
       canFilterByTeam: _canFilterByTeam,
@@ -489,7 +576,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       _salesmanSort = picked.sort;
     });
     widget.onSelectedSalesmanChanged?.call(picked.selectedSalesmanId);
-    _recomputeSnapshot(cache: cache, weekDays: weekDays);
+    _recomputeSnapshot(cache: cache, weekDays: periodDays);
   }
 
   void _fitMapToPins(TransactionsAnalyticsSnapshot snap) {
@@ -597,12 +684,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
         throw StateError('Unable to capture analytics dashboard image.');
       }
 
-      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-        _selectedMonth,
-        _selectedWeek,
-      );
+      final periodLabel = _activePeriodLabel;
       final fileName =
-          '${_sanitizeSegment(snap.scopeTitle)}_${_sanitizeSegment(weekLabel)}_analytics.png';
+          '${_sanitizeSegment(snap.scopeTitle)}_${_sanitizeSegment(periodLabel)}_analytics.png';
       if (kIsWeb) {
         downloadFile(fileName, pngBytes);
       }
@@ -652,14 +736,11 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
         mapPngBytes = null;
       }
 
-      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-        _selectedMonth,
-        _selectedWeek,
-      );
+      final periodLabel = _activePeriodLabel;
       final fileName =
           await TransactionsAnalyticsPdfService.downloadAnalyticsPdf(
         snapshot: snap,
-        weekLabel: weekLabel,
+        weekLabel: periodLabel,
         companyTag: _effectiveCompanyId.isNotEmpty ? _effectiveCompanyId : null,
         mapImageBytes: mapPngBytes,
         mapBySales: _mapMode == _MapHighlightMode.sales,
@@ -687,13 +768,10 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     final snap = _snapshot;
     if (snap == null) return;
     try {
-      final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-        _selectedMonth,
-        _selectedWeek,
-      );
+      final periodLabel = _activePeriodLabel;
       final fileName = TransactionsAnalyticsExportService.downloadAnalyticsExcel(
         snapshot: snap,
-        weekLabel: weekLabel,
+        weekLabel: periodLabel,
       );
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Exported BI Analytics: $fileName')),
@@ -712,14 +790,11 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   }) {
     final snap = _snapshot;
     if (snap == null) return;
-    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-      _selectedMonth,
-      _selectedWeek,
-    );
+    final periodLabel = _activePeriodLabel;
     showAnalyticsHierarchyExplorerDialog(
       context,
       snapshot: snap,
-      weekLabel: weekLabel,
+      weekLabel: periodLabel,
       initialTab: initialTab,
       initialCity: initialCity,
       initialBarangayKey: initialBarangayKey,
@@ -776,11 +851,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                             ),
                           ),
                           Text(
-                            snap?.scopeSubtitle ??
-                                TransactionsAnalyticsService.formatWeekLabel(
-                                  _selectedMonth,
-                                  _selectedWeek,
-                                ),
+                            snap?.scopeSubtitle ?? _activePeriodLabel,
                             style: TextStyle(
                               fontSize: 12,
                               color: Colors.grey.shade600,
@@ -828,94 +899,219 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                         setState(
                           () => _salesmanFilter = AnalyticsSalesmanFilter.all,
                         );
-                        final weekDays =
-                            TransactionsAnalyticsService.daysInSelectedWeek(
-                          _selectedMonth,
-                          _selectedWeek,
-                        );
-                        final key =
-                            '${_dateKeyFmt.format(weekDays.first)}_${_dateKeyFmt.format(weekDays.last)}';
-                        final cache = _weekCache[key];
+                        final periodDays = _activePeriodDays;
+                        final cache = _findCoveringCache(periodDays);
                         if (cache != null) {
-                          _recomputeSnapshot(cache: cache, weekDays: weekDays);
+                          _recomputeSnapshot(
+                            cache: cache,
+                            weekDays: periodDays,
+                          );
                         }
                       },
                     ),
                 ],
               ),
 
-              // Right: Month + Week + Export Excel (exact Calls View style!)
+              // Right: [Daily | Weekly] mode toggle + Date or Month/Week + Export
               Wrap(
                 spacing: 10,
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  SizedBox(
-                    width: 138,
-                    child: DropdownButtonFormField<DateTime>(
-                      initialValue: _selectedMonth,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Month',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 9,
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _PeriodModePill(
+                          label: 'Daily',
+                          icon: Icons.today_rounded,
+                          selected: _periodMode == _AnalyticsPeriodMode.daily,
+                          onTap: () =>
+                              _setPeriodMode(_AnalyticsPeriodMode.daily),
                         ),
-                      ),
-                      items: months
-                          .map(
-                            (m) => DropdownMenuItem<DateTime>(
-                              value: m,
-                              child: Text(_monthFmt.format(m)),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (m) {
-                        if (m == null) return;
-                        setState(() {
-                          _selectedMonth = m;
-                          _selectedWeek = 1;
-                        });
-                        _loadCurrentScope();
-                      },
+                        const SizedBox(width: 2),
+                        _PeriodModePill(
+                          label: 'Weekly',
+                          icon: Icons.date_range_rounded,
+                          selected: _periodMode == _AnalyticsPeriodMode.weekly,
+                          onTap: () =>
+                              _setPeriodMode(_AnalyticsPeriodMode.weekly),
+                        ),
+                      ],
                     ),
                   ),
-                  SizedBox(
-                    width: 225,
-                    child: DropdownButtonFormField<int>(
-                      initialValue: _selectedWeek.clamp(1, totalWeeks),
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Week',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 9,
-                        ),
+                  if (_periodMode == _AnalyticsPeriodMode.daily) ...[
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.grey.shade400),
                       ),
-                      items: List.generate(
-                        totalWeeks,
-                        (i) => DropdownMenuItem<int>(
-                          value: i + 1,
-                          child: Text(
-                            TransactionsAnalyticsService.formatWeekLabel(
-                              _selectedMonth,
-                              i + 1,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Previous day',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _isLoading
+                                ? null
+                                : () => _selectSingleDate(
+                                      _selectedDate.subtract(
+                                        const Duration(days: 1),
+                                      ),
+                                    ),
+                            icon: const Icon(
+                              Icons.chevron_left_rounded,
+                              size: 19,
                             ),
-                            overflow: TextOverflow.ellipsis,
+                          ),
+                          InkWell(
+                            onTap: _isLoading ? null : _pickSingleDate,
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 8,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.calendar_today_rounded,
+                                    size: 14.5,
+                                    color: Colors.teal.shade700,
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    TransactionsAnalyticsService
+                                        .formatSingleDayLabel(_selectedDate),
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Next day',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _isLoading
+                                ? null
+                                : () => _selectSingleDate(
+                                      _selectedDate.add(
+                                        const Duration(days: 1),
+                                      ),
+                                    ),
+                            icon: const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 19,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (!_isSelectedDateToday)
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          foregroundColor: Colors.teal.shade800,
+                          backgroundColor: Colors.teal.shade50,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        onPressed: _isLoading
+                            ? null
+                            : () => _selectSingleDate(DateTime.now()),
+                        icon: const Icon(Icons.my_location_rounded, size: 14),
+                        label: const Text(
+                          'Today',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
-                      onChanged: (w) {
-                        if (w == null || w == _selectedWeek) return;
-                        setState(() => _selectedWeek = w);
-                        _loadCurrentScope();
-                      },
+                  ] else ...[
+                    SizedBox(
+                      width: 138,
+                      child: DropdownButtonFormField<DateTime>(
+                        initialValue: _selectedMonth,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Month',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                        ),
+                        items: months
+                            .map(
+                              (m) => DropdownMenuItem<DateTime>(
+                                value: m,
+                                child: Text(_monthFmt.format(m)),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (m) {
+                          if (m == null) return;
+                          setState(() {
+                            _selectedMonth = m;
+                            _selectedWeek = 1;
+                          });
+                          _loadCurrentScope();
+                        },
+                      ),
                     ),
-                  ),
+                    SizedBox(
+                      width: 225,
+                      child: DropdownButtonFormField<int>(
+                        initialValue: _selectedWeek.clamp(1, totalWeeks),
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Week',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                        ),
+                        items: List.generate(
+                          totalWeeks,
+                          (i) => DropdownMenuItem<int>(
+                            value: i + 1,
+                            child: Text(
+                              TransactionsAnalyticsService.formatWeekLabel(
+                                _selectedMonth,
+                                i + 1,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                        onChanged: (w) {
+                          if (w == null || w == _selectedWeek) return;
+                          setState(() => _selectedWeek = w);
+                          _loadCurrentScope();
+                        },
+                      ),
+                    ),
+                  ],
                   PopupMenuButton<_ExportFormat>(
                     enabled: snap != null && !_isLoading && !_isExporting,
                     tooltip: 'Export Analytics (PNG, PDF, Excel)',
@@ -1097,14 +1293,18 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                                   ],
                                   _buildTopThreeColumnBand(snap),
                                   const SizedBox(height: 18),
-                                  _buildFirstLastCallGrid(snap),
-                                  const SizedBox(height: 16),
-                                  _buildSttWeeklyGrid(snap),
-                                  const SizedBox(height: 16),
-                                  _buildProdCallsWeeklyGrid(snap),
+                                  if (snap.isSingleDay)
+                                    _buildDailySalesmanTable(snap)
+                                  else ...[
+                                    _buildFirstLastCallGrid(snap),
+                                    const SizedBox(height: 16),
+                                    _buildSttWeeklyGrid(snap),
+                                    const SizedBox(height: 16),
+                                    _buildProdCallsWeeklyGrid(snap),
+                                  ],
                                   if (_isCapturingPng) ...[
                                     const SizedBox(height: 14),
-                                    _buildExportBrandedFooter(),
+                                    _buildExportBrandedFooter(snap),
                                   ] else
                                     const SizedBox(height: 12),
                                 ],
@@ -1121,14 +1321,14 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   // GC-Ready Branded Header & Footer (shown only during PNG image capture)
   // ---------------------------------------------------------------------------
   Widget _buildExportBrandedHeader(TransactionsAnalyticsSnapshot snap) {
-    final weekLabel = TransactionsAnalyticsService.formatWeekLabel(
-      _selectedMonth,
-      _selectedWeek,
-    );
+    final periodLabel = _activePeriodLabel;
     final companyTag = _effectiveCompanyId;
     final scopeMeta = snap.salesmenCount > 1
         ? '${snap.salesmenCount} salesmen covered'
         : 'Individual Salesman Performance Report';
+    final reportTitlePrefix = snap.isSingleDay
+        ? 'Daily Transactions BI Analytics'
+        : 'Weekly Transactions BI Analytics';
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
@@ -1202,7 +1402,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Weekly Transactions BI Analytics  •  $scopeMeta',
+                  '$reportTitlePrefix  •  $scopeMeta',
                   style: const TextStyle(
                     fontSize: 12,
                     color: Color(0xFFE6FFFA),
@@ -1223,7 +1423,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Text(
-                  'REPORTING PERIOD',
+                  snap.isSingleDay ? 'REPORTING DATE' : 'REPORTING PERIOD',
                   style: TextStyle(
                     fontSize: 9,
                     fontWeight: FontWeight.w800,
@@ -1233,7 +1433,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  weekLabel,
+                  periodLabel,
                   style: TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w800,
@@ -1248,7 +1448,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
     );
   }
 
-  Widget _buildExportBrandedFooter() {
+  Widget _buildExportBrandedFooter(TransactionsAnalyticsSnapshot snap) {
     final generated = _generatedFmt.format(DateTime.now());
     return Container(
       padding: const EdgeInsets.only(top: 10),
@@ -1267,7 +1467,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             ),
           ),
           Text(
-            'Working days capped at ${TransactionsAnalyticsService.maxWorkingDaysPerWeek} / week',
+            snap.isSingleDay
+                ? 'Daily Snapshot • Single-Day Analysis'
+                : 'Working days capped at ${TransactionsAnalyticsService.maxWorkingDaysPerWeek} / week',
             style: TextStyle(
               fontSize: 10.5,
               color: Colors.grey.shade500,
@@ -1325,13 +1527,58 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
         ? '${snap.assignedSiPages} used + ${snap.voidedSiPages} voided'
         : '${snap.totalInvoices} invoice(s)';
 
+    final bool isDaily = snap.isSingleDay;
+    final activeSmCount = snap.activeSalesmenWithActivity > 0
+        ? snap.activeSalesmenWithActivity
+        : snap.salesmenCount;
+
+    final String secondSalesTitle;
+    final String secondSalesValue;
+    final String secondSalesSub;
+    if (isDaily) {
+      if (snap.grandTargetStt > 0 && snap.grandSttPct != null) {
+        secondSalesTitle = 'Daily Sales vs Target';
+        secondSalesValue = '${snap.grandSttPct!.toStringAsFixed(1)}%';
+        secondSalesSub = 'Target ₱${_moneyFmt.format(snap.grandTargetStt)}';
+      } else {
+        secondSalesTitle = 'Avg. Sales / Salesman';
+        secondSalesValue = '₱${_moneyFmt.format(snap.averageSalesPerSalesman)}';
+        secondSalesSub =
+            'Across $activeSmCount active salesm${activeSmCount == 1 ? 'an' : 'en'}';
+      }
+    } else {
+      secondSalesTitle = 'Average Daily Sales';
+      secondSalesValue = '₱${_moneyFmt.format(snap.averageDailySales)}';
+      secondSalesSub = activeDaysNote;
+    }
+
+    final String secondCallsTitle;
+    final String secondCallsValue;
+    final String secondCallsSub;
+    if (isDaily) {
+      if (snap.grandTargetProdCalls > 0 && snap.grandProdCallsPct != null) {
+        secondCallsTitle = 'Daily Calls vs Target';
+        secondCallsValue = '${snap.grandProdCallsPct!.toStringAsFixed(1)}%';
+        secondCallsSub = 'Target ${snap.grandTargetProdCalls} calls';
+      } else {
+        secondCallsTitle = 'Avg. Calls / Salesman';
+        secondCallsValue = snap.averageCallsPerSalesman.toStringAsFixed(1);
+        secondCallsSub =
+            'Across $activeSmCount active salesm${activeSmCount == 1 ? 'an' : 'en'}';
+      }
+    } else {
+      secondCallsTitle = 'Average Daily Customers';
+      secondCallsValue = snap.averageDailyCustomers.toStringAsFixed(1);
+      secondCallsSub = activeDaysNote;
+    }
+
     return Column(
       children: [
         Row(
           children: [
             Expanded(
               child: _BiKpiCard(
-                title: 'Total Weekly Sales',
+                title: isDaily ? 'Daily Sales' : 'Total Weekly Sales',
                 value: '₱${_moneyFmt.format(snap.totalWeeklySales)}',
                 subtitle: '${snap.totalInvoices} invoice(s)',
                 icon: Icons.payments_outlined,
@@ -1342,10 +1589,12 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             const SizedBox(width: 10),
             Expanded(
               child: _BiKpiCard(
-                title: 'Average Daily Sales',
-                value: '₱${_moneyFmt.format(snap.averageDailySales)}',
-                subtitle: activeDaysNote,
-                icon: Icons.show_chart_rounded,
+                title: secondSalesTitle,
+                value: secondSalesValue,
+                subtitle: secondSalesSub,
+                icon: isDaily && snap.grandTargetStt > 0
+                    ? Icons.track_changes_rounded
+                    : Icons.show_chart_rounded,
                 accent: Colors.teal.shade800,
               ),
             ),
@@ -1356,9 +1605,9 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
           children: [
             Expanded(
               child: _BiKpiCard(
-                title: 'Total Weekly Customers',
+                title: isDaily ? 'Daily Prod. Calls' : 'Total Weekly Customers',
                 value: '${snap.totalWeeklyCustomers}',
-                subtitle: 'Weekly Prod. Calls',
+                subtitle: isDaily ? 'Daily Prod. Calls' : 'Weekly Prod. Calls',
                 icon: Icons.storefront_outlined,
                 accent: Colors.indigo.shade700,
               ),
@@ -1366,10 +1615,12 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
             const SizedBox(width: 10),
             Expanded(
               child: _BiKpiCard(
-                title: 'Average Daily Customers',
-                value: snap.averageDailyCustomers.toStringAsFixed(1),
-                subtitle: activeDaysNote,
-                icon: Icons.groups_outlined,
+                title: secondCallsTitle,
+                value: secondCallsValue,
+                subtitle: secondCallsSub,
+                icon: isDaily && snap.grandTargetProdCalls > 0
+                    ? Icons.flag_outlined
+                    : Icons.groups_outlined,
                 accent: Colors.indigo.shade800,
               ),
             ),
@@ -2076,6 +2327,282 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
   }
 
   // ---------------------------------------------------------------------------
+  // Daily Mode: Unified Single-Day Salesman Performance Table
+  // ---------------------------------------------------------------------------
+  Widget _buildDailySalesmanTable(TransactionsAnalyticsSnapshot snap) {
+    final dayLabel = _activePeriodLabel;
+    final totalInvoices = snap.totalInvoices;
+    final grandProdPct = snap.grandProdCallsPct;
+    final grandSttPct = snap.grandSttPct;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade300),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.teal.shade700.withValues(alpha: 0.08),
+              border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.fact_check_outlined,
+                  size: 17,
+                  color: Colors.teal.shade700,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Daily Salesman Performance  •  $dayLabel',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.teal.shade800,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${snap.salesmanRows.length} salesm${snap.salesmanRows.length == 1 ? 'an' : 'en'}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.grey.shade600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const minTableWidth = 780.0;
+              final tableWidth = math.max(constraints.maxWidth, minTableWidth);
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: tableWidth,
+                  child: Table(
+                    defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+                    border: TableBorder(
+                      horizontalInside: BorderSide(color: Colors.grey.shade200),
+                      verticalInside: BorderSide(color: Colors.grey.shade200),
+                    ),
+                    columnWidths: const {
+                      0: FlexColumnWidth(2.0), // Salesman
+                      1: FlexColumnWidth(1.5), // First / Last Call
+                      2: FlexColumnWidth(1.5), // Prod. Calls (Actual / Target)
+                      3: FlexColumnWidth(1.8), // STT (Actual / Target)
+                      4: FlexColumnWidth(0.9), // Invoices
+                    },
+                    children: [
+                      TableRow(
+                        decoration: BoxDecoration(color: Colors.grey.shade50),
+                        children: const [
+                          Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              'Salesman',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              'First Call / Last Call',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              'Prod. Calls (Actual / Target)',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              'STT (Actual / Target)',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 9,
+                            ),
+                            child: Text(
+                              'Invoices',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      for (final row in snap.salesmanRows)
+                        TableRow(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 9,
+                              ),
+                              child: Text(
+                                row.salesmanLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            row.days.isNotEmpty
+                                ? _buildCallStatusCell(row.days.first)
+                                : const SizedBox.shrink(),
+                            _buildProdSummaryCell(
+                              actual: row.totalActualProdCalls,
+                              target: row.totalTargetProdCalls,
+                              pct: row.weeklyProdCallsPct,
+                            ),
+                            _buildSttSummaryCell(
+                              actual: row.totalActualStt,
+                              target: row.totalTargetStt,
+                              pct: row.weeklySttPct,
+                            ),
+                            Container(
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 8,
+                              ),
+                              child: Text(
+                                '${row.totalInvoices}',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: row.totalInvoices > 0
+                                      ? const Color(0xFF0F172A)
+                                      : Colors.grey.shade500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      if (snap.salesmanRows.length > 1)
+                        TableRow(
+                          decoration: BoxDecoration(
+                            color: Colors.teal.shade50.withValues(alpha: 0.45),
+                          ),
+                          children: [
+                            const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              child: Text(
+                                'TOTAL',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w900,
+                                  color: Color(0xFF0F172A),
+                                ),
+                              ),
+                            ),
+                            Container(
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 8,
+                              ),
+                              child: Text(
+                                '${snap.salesmanRows.where((r) => r.days.isNotEmpty && r.days.first.hasFirstCall && r.days.first.hasLastCall).length} / ${snap.salesmanRows.length} Completed',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.teal.shade900,
+                                ),
+                              ),
+                            ),
+                            _buildProdSummaryCell(
+                              actual: snap.grandActualProdCalls,
+                              target: snap.grandTargetProdCalls,
+                              pct: grandProdPct,
+                              bold: true,
+                            ),
+                            _buildSttSummaryCell(
+                              actual: snap.grandActualStt,
+                              target: snap.grandTargetStt,
+                              pct: grandSttPct,
+                              bold: true,
+                            ),
+                            Container(
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 8,
+                              ),
+                              child: Text(
+                                '$totalInvoices',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w900,
+                                  color: Colors.teal.shade900,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Bottom 3 Weekly Grids (First/Last Call, STT, Productive Calls)
   // ---------------------------------------------------------------------------
   Widget _buildFirstLastCallGrid(TransactionsAnalyticsSnapshot snap) {
@@ -2087,6 +2614,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       summaryHeader: 'Completed',
       dayHeaderFmt: _dayHeaderFmt,
       dayNumFmt: _dayNumFmt,
+      onDayHeaderTap: _selectSingleDate,
       rows: [
         for (final row in snap.salesmanRows)
           _BiWeeklyGridRowData(
@@ -2228,6 +2756,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       summaryHeader: 'Weekly Total',
       dayHeaderFmt: _dayHeaderFmt,
       dayNumFmt: _dayNumFmt,
+      onDayHeaderTap: _selectSingleDate,
       rows: rows,
     );
   }
@@ -2355,6 +2884,7 @@ class _TransactionsAnalyticsViewState extends State<TransactionsAnalyticsView> {
       summaryHeader: 'Weekly Total',
       dayHeaderFmt: _dayHeaderFmt,
       dayNumFmt: _dayNumFmt,
+      onDayHeaderTap: _selectSingleDate,
       rows: rows,
     );
   }
@@ -2553,6 +3083,55 @@ class _BiKpiCard extends StatelessWidget {
   }
 }
 
+class _PeriodModePill extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _PeriodModePill({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(7),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? Colors.teal.shade700 : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14.5,
+              color: selected ? Colors.white : const Color(0xFF475569),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: selected ? Colors.white : const Color(0xFF334155),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _MapModePill extends StatelessWidget {
   final String label;
   final bool selected;
@@ -2610,6 +3189,7 @@ class _BiWeeklyGridCard extends StatelessWidget {
   final DateFormat dayHeaderFmt;
   final DateFormat dayNumFmt;
   final List<_BiWeeklyGridRowData> rows;
+  final ValueChanged<DateTime>? onDayHeaderTap;
 
   const _BiWeeklyGridCard({
     required this.title,
@@ -2620,6 +3200,7 @@ class _BiWeeklyGridCard extends StatelessWidget {
     required this.dayHeaderFmt,
     required this.dayNumFmt,
     required this.rows,
+    this.onDayHeaderTap,
   });
 
   @override
@@ -2697,28 +3278,41 @@ class _BiWeeklyGridCard extends StatelessWidget {
                             ),
                           ),
                           for (final d in weekDays)
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 6,
-                              ),
-                              child: Column(
-                                children: [
-                                  Text(
-                                    dayHeaderFmt.format(d),
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w800,
-                                    ),
+                            Tooltip(
+                              message: onDayHeaderTap != null
+                                  ? 'View ${dayNumFmt.format(d)} in Daily mode'
+                                  : '',
+                              child: InkWell(
+                                onTap: onDayHeaderTap != null
+                                    ? () => onDayHeaderTap!(d)
+                                    : null,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 6,
                                   ),
-                                  Text(
-                                    dayNumFmt.format(d),
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: Colors.grey.shade600,
-                                    ),
+                                  child: Column(
+                                    children: [
+                                      Text(
+                                        dayHeaderFmt.format(d),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800,
+                                          color: onDayHeaderTap != null
+                                              ? Colors.teal.shade900
+                                              : null,
+                                        ),
+                                      ),
+                                      Text(
+                                        dayNumFmt.format(d),
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          color: Colors.grey.shade600,
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           Padding(

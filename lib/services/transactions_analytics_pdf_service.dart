@@ -139,6 +139,7 @@ class TransactionsAnalyticsPdfService {
             scopeTitle: cleanScope,
             salesmenCount: snapshot.salesmenCount,
             weekLabel: cleanWeek,
+            isSingleDay: snapshot.isSingleDay,
           ),
           pw.SizedBox(height: 10),
 
@@ -151,34 +152,45 @@ class TransactionsAnalyticsPdfService {
           ),
           pw.SizedBox(height: 12),
 
-          // Weekly Grid 1: First Call and Last Call
-          _buildSectionHeader(
-            title: 'FIRST CALL AND LAST CALL',
-            subtitle: 'Completed working days capped at $maxDays per week (Sun-Sat)',
-            accent: _tealPrimary,
-          ),
-          pw.SizedBox(height: 4),
-          _buildCallsTable(snapshot, maxWorkingDays: maxDays),
-          pw.SizedBox(height: 12),
+          if (snapshot.isSingleDay) ...[
+            _buildSectionHeader(
+              title: 'DAILY SALESMAN PERFORMANCE',
+              subtitle:
+                  'Single-day First/Last Call, Productive Calls, STT Actual vs Target, and Invoices ($cleanWeek)',
+              accent: _tealPrimary,
+            ),
+            pw.SizedBox(height: 4),
+            _buildDailySalesmanTable(snapshot),
+          ] else ...[
+            // Weekly Grid 1: First Call and Last Call
+            _buildSectionHeader(
+              title: 'FIRST CALL AND LAST CALL',
+              subtitle: 'Completed working days capped at $maxDays per week (Sun-Sat)',
+              accent: _tealPrimary,
+            ),
+            pw.SizedBox(height: 4),
+            _buildCallsTable(snapshot, maxWorkingDays: maxDays),
+            pw.SizedBox(height: 12),
 
-          // Weekly Grid 2: STT (Actual vs Target)
-          _buildSectionHeader(
-            title: 'STT (ACTUAL VS TARGET)',
-            subtitle: 'Daily sales performance against Agile STT targets',
-            accent: _indigo,
-          ),
-          pw.SizedBox(height: 4),
-          _buildSttTable(snapshot),
-          pw.SizedBox(height: 12),
+            // Weekly Grid 2: STT (Actual vs Target)
+            _buildSectionHeader(
+              title: 'STT (ACTUAL VS TARGET)',
+              subtitle: 'Daily sales performance against Agile STT targets',
+              accent: _indigo,
+            ),
+            pw.SizedBox(height: 4),
+            _buildSttTable(snapshot),
+            pw.SizedBox(height: 12),
 
-          // Weekly Grid 3: Productive Calls (Actual vs Target)
-          _buildSectionHeader(
-            title: 'PRODUCTIVE CALLS (ACTUAL VS TARGET)',
-            subtitle: 'Daily unique purchasing customers against Agile targets',
-            accent: _orange,
-          ),
-          pw.SizedBox(height: 4),
-          _buildProdCallsTable(snapshot),
+            // Weekly Grid 3: Productive Calls (Actual vs Target)
+            _buildSectionHeader(
+              title: 'PRODUCTIVE CALLS (ACTUAL VS TARGET)',
+              subtitle: 'Daily unique purchasing customers against Agile targets',
+              accent: _orange,
+            ),
+            pw.SizedBox(height: 4),
+            _buildProdCallsTable(snapshot),
+          ],
         ],
       ),
     );
@@ -218,10 +230,14 @@ class TransactionsAnalyticsPdfService {
     required String scopeTitle,
     required int salesmenCount,
     required String weekLabel,
+    bool isSingleDay = false,
   }) {
     final scopeMeta = salesmenCount > 1
         ? '$salesmenCount salesmen covered'
         : 'Individual Salesman Performance Report';
+    final reportPrefix = isSingleDay
+        ? 'Daily Transactions BI Analytics'
+        : 'Weekly Transactions BI Analytics';
     return pw.Container(
       padding: const pw.EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: pw.BoxDecoration(
@@ -281,7 +297,7 @@ class TransactionsAnalyticsPdfService {
                 ),
                 pw.SizedBox(height: 1),
                 pw.Text(
-                  'Weekly Transactions BI Analytics  |  $scopeMeta',
+                  '$reportPrefix  |  $scopeMeta',
                   style: const pw.TextStyle(
                     fontSize: 8.5,
                     color: PdfColor.fromInt(0xFFE6FFFA),
@@ -300,7 +316,7 @@ class TransactionsAnalyticsPdfService {
               crossAxisAlignment: pw.CrossAxisAlignment.end,
               children: [
                 pw.Text(
-                  'REPORTING PERIOD',
+                  isSingleDay ? 'REPORTING DATE' : 'REPORTING PERIOD',
                   style: pw.TextStyle(
                     fontSize: 6.5,
                     fontWeight: pw.FontWeight.bold,
@@ -334,6 +350,45 @@ class TransactionsAnalyticsPdfService {
     final workingDaysLabel = snapshot.effectiveWorkingDays > 0
         ? 'Avg across ${snapshot.effectiveWorkingDays} working day(s) (max $maxWorkingDays)'
         : 'No selling days recorded';
+    final isDaily = snapshot.isSingleDay;
+    final activeSmCount = snapshot.activeSalesmenWithActivity > 0
+        ? snapshot.activeSalesmenWithActivity
+        : snapshot.salesmenCount;
+
+    final secondSalesTitle = isDaily
+        ? (snapshot.grandTargetStt > 0 && snapshot.grandSttPct != null
+              ? 'Daily Sales vs Target'
+              : 'Avg. Sales / Salesman')
+        : 'Average Daily Sales';
+    final secondSalesValue = isDaily
+        ? (snapshot.grandTargetStt > 0 && snapshot.grandSttPct != null
+              ? '${snapshot.grandSttPct!.toStringAsFixed(1)}%'
+              : _php(snapshot.averageSalesPerSalesman))
+        : _php(snapshot.averageDailySales);
+    final secondSalesSub = isDaily
+        ? (snapshot.grandTargetStt > 0 && snapshot.grandSttPct != null
+              ? 'Target ${_php(snapshot.grandTargetStt)}'
+              : 'Across $activeSmCount active salesman(s)')
+        : workingDaysLabel;
+
+    final secondCallsTitle = isDaily
+        ? (snapshot.grandTargetProdCalls > 0 &&
+                  snapshot.grandProdCallsPct != null
+              ? 'Daily Calls vs Target'
+              : 'Avg. Calls / Salesman')
+        : 'Average Daily Customers';
+    final secondCallsValue = isDaily
+        ? (snapshot.grandTargetProdCalls > 0 &&
+                  snapshot.grandProdCallsPct != null
+              ? '${snapshot.grandProdCallsPct!.toStringAsFixed(1)}%'
+              : snapshot.averageCallsPerSalesman.toStringAsFixed(1))
+        : snapshot.averageDailyCustomers.toStringAsFixed(1);
+    final secondCallsSub = isDaily
+        ? (snapshot.grandTargetProdCalls > 0 &&
+                  snapshot.grandProdCallsPct != null
+              ? 'Target ${snapshot.grandTargetProdCalls} calls'
+              : 'Across $activeSmCount active salesman(s)')
+        : workingDaysLabel;
 
     final topHotspots = List<AnalyticsBarangayHotspot>.from(
       snapshot.barangayHotspots,
@@ -355,7 +410,7 @@ class TransactionsAnalyticsPdfService {
                 children: [
                   pw.Expanded(
                     child: _kpiBox(
-                      title: 'Total Weekly Sales',
+                      title: isDaily ? 'Daily Sales' : 'Total Weekly Sales',
                       value: _php(snapshot.totalWeeklySales),
                       subtitle: '${snapshot.totalInvoices} invoice(s)',
                       accent: _tealPrimary,
@@ -365,9 +420,9 @@ class TransactionsAnalyticsPdfService {
                   pw.SizedBox(width: 6),
                   pw.Expanded(
                     child: _kpiBox(
-                      title: 'Average Daily Sales',
-                      value: _php(snapshot.averageDailySales),
-                      subtitle: workingDaysLabel,
+                      title: secondSalesTitle,
+                      value: secondSalesValue,
+                      subtitle: secondSalesSub,
                       accent: _indigo,
                     ),
                   ),
@@ -378,18 +433,22 @@ class TransactionsAnalyticsPdfService {
                 children: [
                   pw.Expanded(
                     child: _kpiBox(
-                      title: 'Total Weekly Customers',
+                      title: isDaily
+                          ? 'Daily Prod. Calls'
+                          : 'Total Weekly Customers',
                       value: '${snapshot.totalWeeklyCustomers}',
-                      subtitle: 'Productive calls (weekly)',
+                      subtitle: isDaily
+                          ? 'Productive calls (daily)'
+                          : 'Productive calls (weekly)',
                       accent: _orange,
                     ),
                   ),
                   pw.SizedBox(width: 6),
                   pw.Expanded(
                     child: _kpiBox(
-                      title: 'Average Daily Customers',
-                      value: snapshot.averageDailyCustomers.toStringAsFixed(1),
-                      subtitle: workingDaysLabel,
+                      title: secondCallsTitle,
+                      value: secondCallsValue,
+                      subtitle: secondCallsSub,
                       accent: _tealDark,
                     ),
                   ),
@@ -1210,6 +1269,225 @@ class TransactionsAnalyticsPdfService {
                 fontWeight: pw.FontWeight.bold,
                 color: pctColor,
               ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  static pw.Widget _buildDailySalesmanTable(
+    TransactionsAnalyticsSnapshot snapshot,
+  ) {
+    final rows = <pw.TableRow>[
+      pw.TableRow(
+        decoration: const pw.BoxDecoration(color: _headerBg),
+        children: [
+          _dailyHeaderCell('Salesman', align: pw.Alignment.centerLeft),
+          _dailyHeaderCell('First Call / Last Call'),
+          _dailyHeaderCell('Prod. Calls (Actual / Target)'),
+          _dailyHeaderCell('STT (Actual / Target)'),
+          _dailyHeaderCell('Invoices'),
+        ],
+      ),
+    ];
+
+    for (final row in snapshot.salesmanRows) {
+      final dayCell = row.days.isNotEmpty ? row.days.first : null;
+      rows.add(
+        pw.TableRow(
+          children: [
+            _nameCell(row.salesmanLabel),
+            _dailyCallCell(dayCell),
+            _summaryMetricCell(
+              actualText: '${row.totalActualProdCalls}',
+              targetText: row.totalTargetProdCalls > 0
+                  ? 'Tgt ${row.totalTargetProdCalls}'
+                  : null,
+              pct: row.weeklyProdCallsPct,
+            ),
+            _summaryMetricCell(
+              actualText: _php(row.totalActualStt),
+              targetText: row.totalTargetStt > 0
+                  ? 'Tgt ${_php(row.totalTargetStt, compact: true)}'
+                  : null,
+              pct: row.weeklySttPct,
+            ),
+            pw.Container(
+              padding: const pw.EdgeInsets.symmetric(
+                horizontal: 4,
+                vertical: 4,
+              ),
+              alignment: pw.Alignment.center,
+              child: pw.Text(
+                '${row.totalInvoices}',
+                style: pw.TextStyle(
+                  fontSize: 7.5,
+                  fontWeight: pw.FontWeight.bold,
+                  color: row.totalInvoices > 0 ? _textDark : _textMuted,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (snapshot.salesmanRows.length > 1) {
+      final completedCount = snapshot.salesmanRows
+          .where(
+            (r) =>
+                r.days.isNotEmpty &&
+                r.days.first.hasFirstCall &&
+                r.days.first.hasLastCall,
+          )
+          .length;
+      rows.add(
+        pw.TableRow(
+          decoration: const pw.BoxDecoration(color: _tealSoft),
+          children: [
+            _nameCell(
+              'TOTAL (${snapshot.salesmanRows.length} salesmen)',
+              bold: true,
+            ),
+            pw.Container(
+              padding: const pw.EdgeInsets.symmetric(
+                horizontal: 4,
+                vertical: 4,
+              ),
+              alignment: pw.Alignment.center,
+              child: pw.Text(
+                '$completedCount / ${snapshot.salesmanRows.length} Completed',
+                style: pw.TextStyle(
+                  fontSize: 7.2,
+                  fontWeight: pw.FontWeight.bold,
+                  color: _tealDark,
+                ),
+              ),
+            ),
+            _summaryMetricCell(
+              actualText: '${snapshot.grandActualProdCalls}',
+              targetText: snapshot.grandTargetProdCalls > 0
+                  ? 'Tgt ${snapshot.grandTargetProdCalls}'
+                  : null,
+              pct: snapshot.grandProdCallsPct,
+              bold: true,
+            ),
+            _summaryMetricCell(
+              actualText: _php(snapshot.grandActualStt),
+              targetText: snapshot.grandTargetStt > 0
+                  ? 'Tgt ${_php(snapshot.grandTargetStt, compact: true)}'
+                  : null,
+              pct: snapshot.grandSttPct,
+              bold: true,
+            ),
+            pw.Container(
+              padding: const pw.EdgeInsets.symmetric(
+                horizontal: 4,
+                vertical: 4,
+              ),
+              alignment: pw.Alignment.center,
+              child: pw.Text(
+                '${snapshot.totalInvoices}',
+                style: pw.TextStyle(
+                  fontSize: 7.8,
+                  fontWeight: pw.FontWeight.bold,
+                  color: _tealDark,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return pw.Table(
+      border: pw.TableBorder.all(color: _border, width: 0.5),
+      columnWidths: const {
+        0: pw.FlexColumnWidth(2.1),
+        1: pw.FlexColumnWidth(1.5),
+        2: pw.FlexColumnWidth(1.5),
+        3: pw.FlexColumnWidth(1.8),
+        4: pw.FlexColumnWidth(0.9),
+      },
+      defaultVerticalAlignment: pw.TableCellVerticalAlignment.middle,
+      children: rows,
+    );
+  }
+
+  static pw.Widget _dailyHeaderCell(
+    String text, {
+    pw.Alignment align = pw.Alignment.center,
+  }) {
+    return pw.Container(
+      padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 5),
+      alignment: align,
+      child: pw.Text(
+        _safeAscii(text),
+        style: pw.TextStyle(
+          fontSize: 7.4,
+          fontWeight: pw.FontWeight.bold,
+          color: _textDark,
+        ),
+      ),
+    );
+  }
+
+  static pw.Widget _dailyCallCell(AnalyticsDayCell? cell) {
+    if (cell == null || cell.isFuture) {
+      return pw.Container(
+        color: _futureBg,
+        padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+        alignment: pw.Alignment.center,
+        child: pw.Text('-', style: const pw.TextStyle(fontSize: 7, color: _textMuted)),
+      );
+    }
+
+    PdfColor bg;
+    PdfColor fg;
+    String line1;
+    String line2 = '';
+
+    if (cell.hasFirstCall && cell.hasLastCall) {
+      bg = _greenBg;
+      fg = _greenFg;
+      line1 = cell.firstCallTime != null
+          ? 'FC ${_timeFmt.format(cell.firstCallTime!.toLocal())}'
+          : 'FC OK';
+      line2 = cell.lastCallTime != null
+          ? 'LC ${_timeFmt.format(cell.lastCallTime!.toLocal())}'
+          : 'LC OK';
+    } else if (cell.hasFirstCall) {
+      bg = _amberBg;
+      fg = _amberFg;
+      line1 = cell.firstCallTime != null
+          ? 'FC ${_timeFmt.format(cell.firstCallTime!.toLocal())}'
+          : 'FC OK';
+      line2 = 'LC Pending';
+    } else {
+      bg = _redBg;
+      fg = _redFg;
+      line1 = 'No Calls';
+      if (cell.invoiceCount > 0) line2 = '${cell.invoiceCount} inv';
+    }
+
+    return pw.Container(
+      color: bg,
+      padding: const pw.EdgeInsets.symmetric(horizontal: 4, vertical: 3.5),
+      alignment: pw.Alignment.center,
+      child: pw.Column(
+        children: [
+          pw.Text(
+            line1,
+            style: pw.TextStyle(
+              fontSize: 7,
+              fontWeight: pw.FontWeight.bold,
+              color: fg,
+            ),
+          ),
+          if (line2.isNotEmpty)
+            pw.Text(
+              line2,
+              style: pw.TextStyle(fontSize: 6.3, color: fg),
             ),
         ],
       ),

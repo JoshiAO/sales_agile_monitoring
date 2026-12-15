@@ -828,5 +828,159 @@ void main() {
         expect(byProdAsc.map((s) => s.salesman.uid), ['s3', 's1', 's2']);
       },
     );
+
+    test(
+      'Daily single-day Analytics snapshot filters strictly to selected date and exports Daily Excel & PDF',
+      () async {
+        final sm = AppUser(
+          uid: 's_daily',
+          email: 'kne0099@kenea.com',
+          name: 'Daily Rep',
+          role: UserRole.salesman,
+          salesmanClassification: SalesmanClassification.vanExTruck,
+          companyId: 'COMP1',
+          supervisorId: 'sup1',
+          active: true,
+          logoutRequestPending: false,
+          logoutRequestApproved: false,
+        );
+
+        final day15 = DateTime(2026, 12, 15);
+        final txDay14 = RouteTransaction(
+          transactionId: 'tx_14',
+          routeDate: '2026-12-14',
+          salesRepName: 'Daily Rep',
+          salesRepCode: 'KNE0099',
+          customerName: 'OLD STORE',
+          customerCode: 'C1',
+          address: 'BRGY. SAN JOSE, CABANATUAN CITY',
+          invoiceCode: 'INV-14',
+          invoiceDate: '2026-12-14',
+          items: const [],
+          csQty: 1,
+          scQty: 0,
+          pcQty: 0,
+          totalAmount: 9999.0,
+          pageCount: 1,
+          lat: 15.48,
+          lon: 120.96,
+          capturedAt: DateTime(2026, 12, 14, 10, 0),
+        );
+        final txDay15 = RouteTransaction(
+          transactionId: 'tx_15',
+          routeDate: '2026-12-15',
+          salesRepName: 'Daily Rep',
+          salesRepCode: 'KNE0099',
+          customerName: 'TODAY STORE',
+          customerCode: 'C2',
+          address: 'BRGY. SUCLAYIN, BALER',
+          invoiceCode: 'INV-15',
+          invoiceDate: '2026-12-15',
+          items: const [],
+          csQty: 2,
+          scQty: 0,
+          pcQty: 0,
+          totalAmount: 2500.0,
+          pageCount: 1,
+          lat: 15.76,
+          lon: 121.56,
+          capturedAt: DateTime(2026, 12, 15, 11, 0),
+        );
+
+        final routes = [
+          SalesRoute(
+            routeId: 'r14',
+            salesmanId: 's_daily',
+            supervisorId: 'sup1',
+            date: '2026-12-14',
+            hasFirstCall: true,
+            hasLastCall: true,
+            first: RoutePoint(
+              lat: 15.48,
+              lon: 120.96,
+              imageUrl: '',
+              timestamp: DateTime(2026, 12, 14, 8, 0),
+            ),
+            last: RoutePoint(
+              lat: 15.48,
+              lon: 120.96,
+              imageUrl: '',
+              timestamp: DateTime(2026, 12, 14, 16, 0),
+            ),
+            transactions: [txDay14],
+          ),
+          SalesRoute(
+            routeId: 'r15',
+            salesmanId: 's_daily',
+            supervisorId: 'sup1',
+            date: '2026-12-15',
+            hasFirstCall: true,
+            hasLastCall: true,
+            first: RoutePoint(
+              lat: 15.76,
+              lon: 121.56,
+              imageUrl: '',
+              timestamp: DateTime(2026, 12, 15, 8, 15),
+            ),
+            last: RoutePoint(
+              lat: 15.76,
+              lon: 121.56,
+              imageUrl: '',
+              timestamp: DateTime(2026, 12, 15, 15, 45),
+            ),
+            transactions: [txDay15],
+          ),
+        ];
+
+        const targets = [
+          AgileTarget(
+            salesmanId: 's_daily',
+            supervisorId: 'sup1',
+            date: '2026-12-15',
+            productiveCallsTarget: 4,
+            sttTarget: 5000.0,
+          ),
+        ];
+
+        final snap = TransactionsAnalyticsService.compute(
+          salesmen: [sm],
+          weekDays: [day15],
+          routes: routes,
+          targets: targets,
+          scopeTitle: 'Daily Rep',
+          scopeSubtitle: TransactionsAnalyticsService.formatSingleDayLabel(day15),
+          referenceToday: day15,
+        );
+
+        expect(snap.isSingleDay, isTrue);
+        expect(snap.totalInvoices, 1);
+        expect(snap.totalWeeklySales, closeTo(2500.0, 0.01));
+        expect(snap.grandSttPct, closeTo(50.0, 0.01));
+        expect(snap.grandProdCallsPct, closeTo(25.0, 0.01));
+
+        final dayLabel = TransactionsAnalyticsService.formatSingleDayLabel(day15);
+        expect(dayLabel, 'Tue, Dec 15, 2026');
+
+        // Daily Excel export uses "Daily Performance" sheet
+        final excelBytes = TransactionsAnalyticsExportService.buildWorkbookBytes(
+          snapshot: snap,
+          weekLabel: dayLabel,
+        );
+        final workbook = Excel.decodeBytes(excelBytes);
+        expect(
+          workbook.tables.keys,
+          containsAll(['BI Summary', 'Daily Performance', 'Barangay Breakdown']),
+        );
+
+        // Daily PDF export succeeds with valid PDF header
+        final pdfBytes = await TransactionsAnalyticsPdfService.buildPdfBytes(
+          snapshot: snap,
+          weekLabel: dayLabel,
+          generatedAt: DateTime(2026, 12, 15, 16, 10),
+        );
+        expect(pdfBytes.length, greaterThan(1000));
+        expect(String.fromCharCodes(pdfBytes.take(5)), '%PDF-');
+      },
+    );
   });
 }
