@@ -168,6 +168,29 @@ class CachedPolylinePoint {
   };
 }
 
+enum RouteStopKind { firstCall, checkpoint, transaction, lastCall }
+
+/// A single chronological GPS stop along a [SalesRoute] (First Call, Checkpoint,
+/// GPS-captured Transaction, or Last Call).
+class RouteStopAnchor {
+  final double lat;
+  final double lon;
+  final DateTime timestamp;
+  final RouteStopKind kind;
+
+  const RouteStopAnchor({
+    required this.lat,
+    required this.lon,
+    required this.timestamp,
+    required this.kind,
+  });
+
+  /// First Call, GPS-captured Transactions, and Last Call are protected stops
+  /// that must never be dropped by indoor jitter filtering or checkpoint
+  /// downsampling.
+  bool get isProtected => kind != RouteStopKind.checkpoint;
+}
+
 class SalesRoute {
   final String routeId;
   final String salesmanId;
@@ -320,34 +343,121 @@ class SalesRoute {
     return List.unmodifiable(ordered);
   }
 
-  // Point-to-point great-circle distance sum including first call, checkpoints, and last call (if any).
+  /// Builds the chronological sequence of GPS stops along this route:
+  /// `First Call` → interleaved `Checkpoints` + GPS-captured `Transactions`
+  /// (strictly sorted by timestamp) → `Last Call`.
+  ///
+  /// Manual/imported transactions and stops without valid GPS coordinates
+  /// `(0.0, 0.0)` are excluded. When [maxCheckpoints] is provided, only
+  /// checkpoints are evenly downsampled — transactions are never dropped.
+  List<RouteStopAnchor> buildChronologicalStops({int? maxCheckpoints}) {
+    bool hasCoords(double lat, double lon) => lat != 0.0 || lon != 0.0;
+
+    final stops = <RouteStopAnchor>[];
+
+    if (hasFirstCall && hasCoords(first.lat, first.lon)) {
+      stops.add(
+        RouteStopAnchor(
+          lat: first.lat,
+          lon: first.lon,
+          timestamp: first.timestamp,
+          kind: RouteStopKind.firstCall,
+        ),
+      );
+    }
+
+    final validCheckpoints = sortedCheckpoints
+        .where((cp) => hasCoords(cp.lat, cp.lon))
+        .toList();
+
+    final List<RouteCheckpoint> effectiveCheckpoints;
+    if (maxCheckpoints != null &&
+        maxCheckpoints > 0 &&
+        validCheckpoints.length > maxCheckpoints) {
+      final step = (validCheckpoints.length / maxCheckpoints).ceil();
+      effectiveCheckpoints = <RouteCheckpoint>[];
+      for (var i = 0; i < validCheckpoints.length; i += step) {
+        effectiveCheckpoints.add(validCheckpoints[i]);
+      }
+      if (effectiveCheckpoints.last != validCheckpoints.last) {
+        effectiveCheckpoints.add(validCheckpoints.last);
+      }
+    } else {
+      effectiveCheckpoints = validCheckpoints;
+    }
+
+    final middleStops = <({RouteStopAnchor anchor, int order})>[];
+    var orderCounter = 0;
+
+    for (final cp in effectiveCheckpoints) {
+      middleStops.add((
+        anchor: RouteStopAnchor(
+          lat: cp.lat,
+          lon: cp.lon,
+          timestamp: cp.timestamp,
+          kind: RouteStopKind.checkpoint,
+        ),
+        order: orderCounter++,
+      ));
+    }
+
+    for (final tx in sortedTransactions) {
+      if (tx.isManual || tx.isImported || !tx.hasValidLocation) {
+        continue;
+      }
+      middleStops.add((
+        anchor: RouteStopAnchor(
+          lat: tx.lat,
+          lon: tx.lon,
+          timestamp: tx.capturedAt,
+          kind: RouteStopKind.transaction,
+        ),
+        order: orderCounter++,
+      ));
+    }
+
+    middleStops.sort((a, b) {
+      final cmp = a.anchor.timestamp.compareTo(b.anchor.timestamp);
+      if (cmp != 0) return cmp;
+      return a.order.compareTo(b.order);
+    });
+
+    for (final entry in middleStops) {
+      stops.add(entry.anchor);
+    }
+
+    if (hasLastCall && hasCoords(last.lat, last.lon)) {
+      stops.add(
+        RouteStopAnchor(
+          lat: last.lat,
+          lon: last.lon,
+          timestamp: last.timestamp,
+          kind: RouteStopKind.lastCall,
+        ),
+      );
+    }
+
+    return stops;
+  }
+
+  // Point-to-point great-circle distance sum across chronological stops
+  // (First Call, interleaved Checkpoints & GPS Transactions, and Last Call).
   double get estimatedDistanceKm {
     if (!hasFirstCall) return 0.0;
 
+    final stops = buildChronologicalStops();
+    if (stops.length < 2) return 0.0;
+
     double totalDistance = 0.0;
-    
-    // Build a sequential list of coordinates
-    final List<Map<String, double>> pathPoints = [];
-    pathPoints.add({'lat': first.lat, 'lon': first.lon});
-    
-    for (final cp in sortedCheckpoints) {
-      pathPoints.add({'lat': cp.lat, 'lon': cp.lon});
-    }
-    
-    if (hasLastCall) {
-      pathPoints.add({'lat': last.lat, 'lon': last.lon});
-    }
-    
-    // Sum the distance between consecutive points
-    for (int i = 0; i < pathPoints.length - 1; i++) {
+    for (int i = 0; i < stops.length - 1; i++) {
       totalDistance += _haversineKm(
-        pathPoints[i]['lat']!,
-        pathPoints[i]['lon']!,
-        pathPoints[i + 1]['lat']!,
-        pathPoints[i + 1]['lon']!,
+        stops[i].lat,
+        stops[i].lon,
+        stops[i + 1].lat,
+        stops[i + 1].lon,
       );
     }
-    
+
     return totalDistance;
   }
 

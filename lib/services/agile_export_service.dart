@@ -32,6 +32,7 @@ class AgileExportService {
     required AppUser supervisor,
     required DateTime startDate,
     required DateTime endDate,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final start = DateFormat('yyyy-MM-dd').format(startDate);
     final end = DateFormat('yyyy-MM-dd').format(endDate);
@@ -55,10 +56,35 @@ class AgileExportService {
       ),
     ]);
 
-    final team = results[0] as List<AppUser>;
-    final routes = results[1] as List<SalesRoute>;
-    final targets = results[2] as Map<String, AgileTarget>;
-    final submissions = results[3] as Map<String, AgileSubmission>;
+    final rawTeam = results[0] as List<AppUser>;
+    final rawRoutes = results[1] as List<SalesRoute>;
+    final rawTargets = results[2] as Map<String, AgileTarget>;
+    final rawSubmissions = results[3] as Map<String, AgileSubmission>;
+
+    final team = allowedSalesmanIds == null
+        ? rawTeam
+        : rawTeam
+            .where((salesman) => allowedSalesmanIds.contains(salesman.uid))
+            .toList();
+    final routes = allowedSalesmanIds == null
+        ? rawRoutes
+        : rawRoutes
+            .where((route) => allowedSalesmanIds.contains(route.salesmanId))
+            .toList();
+    final targets = allowedSalesmanIds == null
+        ? rawTargets
+        : Map<String, AgileTarget>.fromEntries(
+            rawTargets.entries.where(
+              (entry) => allowedSalesmanIds.contains(entry.value.salesmanId),
+            ),
+          );
+    final submissions = allowedSalesmanIds == null
+        ? rawSubmissions
+        : Map<String, AgileSubmission>.fromEntries(
+            rawSubmissions.entries.where(
+              (entry) => allowedSalesmanIds.contains(entry.value.salesmanId),
+            ),
+          );
 
     final teamById = {for (final salesman in team) salesman.uid: salesman};
     final rows = _buildRows(
@@ -88,6 +114,8 @@ class AgileExportService {
   Future<AgileExportResult> exportSuperuserAgileZip({
     required DateTime startDate,
     required DateTime endDate,
+    Set<String>? allowedSupervisorIds,
+    Set<String>? allowedSalesmanIds,
   }) async {
     final start = DateFormat('yyyy-MM-dd').format(startDate);
     final end = DateFormat('yyyy-MM-dd').format(endDate);
@@ -106,11 +134,41 @@ class AgileExportService {
       ),
     ]);
 
-    final supervisors = results[0] as List<AppUser>;
-    final salesmen = results[1] as List<AppUser>;
-    final allRoutes = results[2] as List<SalesRoute>;
-    final targets = results[3] as Map<String, AgileTarget>;
-    final submissions = results[4] as Map<String, AgileSubmission>;
+    final rawSupervisors = results[0] as List<AppUser>;
+    final rawSalesmen = results[1] as List<AppUser>;
+    final rawRoutes = results[2] as List<SalesRoute>;
+    final rawTargets = results[3] as Map<String, AgileTarget>;
+    final rawSubmissions = results[4] as Map<String, AgileSubmission>;
+
+    final supervisors = allowedSupervisorIds == null
+        ? rawSupervisors
+        : rawSupervisors
+            .where((u) => allowedSupervisorIds.contains(u.uid))
+            .toList();
+    final salesmen = allowedSalesmanIds == null
+        ? rawSalesmen
+        : rawSalesmen
+            .where((u) => allowedSalesmanIds.contains(u.uid))
+            .toList();
+    final allRoutes = allowedSalesmanIds == null
+        ? rawRoutes
+        : rawRoutes
+            .where((r) => allowedSalesmanIds.contains(r.salesmanId))
+            .toList();
+    final targets = allowedSalesmanIds == null
+        ? rawTargets
+        : Map<String, AgileTarget>.fromEntries(
+            rawTargets.entries.where(
+              (e) => allowedSalesmanIds.contains(e.value.salesmanId),
+            ),
+          );
+    final submissions = allowedSalesmanIds == null
+        ? rawSubmissions
+        : Map<String, AgileSubmission>.fromEntries(
+            rawSubmissions.entries.where(
+              (e) => allowedSalesmanIds.contains(e.value.salesmanId),
+            ),
+          );
 
     final salesmenBySupervisor = <String, Map<String, AppUser>>{};
     for (final salesman in salesmen) {

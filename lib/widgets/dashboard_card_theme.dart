@@ -150,6 +150,7 @@ class DashboardMetricTile extends StatelessWidget {
   final IconData? icon;
   final Color accentColor;
   final double? progressPercent;
+  final Widget? trailingAction;
 
   const DashboardMetricTile({
     super.key,
@@ -159,6 +160,7 @@ class DashboardMetricTile extends StatelessWidget {
     this.icon,
     this.accentColor = const Color(0xFF4F46E5),
     this.progressPercent,
+    this.trailingAction,
   });
 
   @override
@@ -197,6 +199,10 @@ class DashboardMetricTile extends StatelessWidget {
                   ),
                 ),
               ),
+              if (trailingAction != null) ...[
+                const SizedBox(width: 4),
+                trailingAction!,
+              ],
             ],
           ),
           const SizedBox(height: 5),

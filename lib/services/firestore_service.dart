@@ -977,6 +977,39 @@ class FirestoreService {
         }, SetOptions(merge: true));
   }
 
+  /// Batch-upserts multiple [AgileTarget] documents in Firestore `WriteBatch`
+  /// chunks (max 400 ops per batch) for fast monthly/daily template imports.
+  Future<void> batchUpsertAgileTargets(List<AgileTarget> targets) async {
+    if (targets.isEmpty) return;
+
+    final collection = _firebaseService.firestore.collection('agile_targets');
+    const chunkSize = 400;
+
+    for (var i = 0; i < targets.length; i += chunkSize) {
+      final chunk = targets.sublist(i, min(i + chunkSize, targets.length));
+      final batch = _firebaseService.firestore.batch();
+      for (final target in chunk) {
+        final docId = _agileDocId(
+          date: target.date,
+          salesmanId: target.salesmanId,
+        );
+        batch.set(
+          collection.doc(docId),
+          {
+            'supervisorId': target.supervisorId,
+            'salesmanId': target.salesmanId,
+            'date': target.date,
+            'productiveCallsTarget': target.productiveCallsTarget,
+            'sttTarget': target.sttTarget,
+            'updatedAt': FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
+      }
+      await batch.commit();
+    }
+  }
+
   Future<Map<String, AgileTarget>> getAgileTargetsForSupervisorByDate({
     required String supervisorId,
     required String date,

@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:compact_sales_monitoring/widgets/device_activation_banner.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
-import 'package:android_intent_plus/android_intent.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
@@ -10,19 +8,16 @@ import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
-import 'package:compact_sales_monitoring/services/agile_export_service.dart';
 import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
+import 'package:compact_sales_monitoring/widgets/agile_target_manager_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
 import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 import 'package:compact_sales_monitoring/widgets/date_selector_widget.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 enum _SuperuserAgileViewMode { wide, compact }
-
-enum _AgileExportChoice { selectedDate, dateRange }
 
 class SuperuserAgilePage extends StatefulWidget {
   const SuperuserAgilePage({super.key});
@@ -33,12 +28,11 @@ class SuperuserAgilePage extends StatefulWidget {
 
 class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
   final FirestoreService _firestoreService = FirestoreService();
-  final AgileExportService _agileExportService = AgileExportService();
 
   late DateTime _selectedDate;
   late Future<_SuperuserAgileData> _pageFuture;
+  _SuperuserAgileData? _latestData;
   _SuperuserAgileViewMode _viewMode = _SuperuserAgileViewMode.wide;
-  bool _isExporting = false;
   List<CompanyBranch> _branches = const [];
   Map<String, CompanyBranch> _branchesById = const {};
   String _selectedBranchFilter = BranchFilterValue.all;
@@ -144,12 +138,17 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
         )
         .toList();
 
-    return _SuperuserAgileData(
+    final loaded = _SuperuserAgileData(
       date: date,
       summaries: summaries,
+      allSalesmen: salesmen,
       targetsBySalesman: targetsBySalesman,
       submissionsBySalesman: submissionsBySalesman,
     );
+    if (mounted) {
+      _latestData = loaded;
+    }
+    return loaded;
   }
 
   String _displayName(AppUser user) {
@@ -165,25 +164,6 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
     await nextFuture;
   }
 
-  int _cardsPerRow(double maxWidth) {
-    final isMobileLayout = maxWidth < 700;
-    if (isMobileLayout) {
-      return 1;
-    }
-
-    if (kIsWeb) {
-      if (maxWidth >= 1500) return 4;
-      if (maxWidth >= 760) return 3;
-      if (maxWidth >= 560) return 2;
-      return 1;
-    }
-
-    if (maxWidth >= 1200) return 4;
-    if (maxWidth >= 900) return 3;
-    if (maxWidth >= 600) return 2;
-    return 1;
-  }
-
   void _onDateChanged(DateTime newDate) {
     setState(() {
       _selectedDate = newDate;
@@ -191,178 +171,65 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
     });
   }
 
-  Future<DateTimeRange?> _pickExportRange() async {
-    final choice = await showDialog<_AgileExportChoice>(
-      context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('Export Agile Data'),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.of(
-              dialogContext,
-            ).pop(_AgileExportChoice.selectedDate),
-            child: const Text('Present Date'),
-          ),
-          SimpleDialogOption(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(_AgileExportChoice.dateRange),
-            child: const Text('Specific Date Range'),
-          ),
-        ],
-      ),
-    );
-
-    if (choice == null) return null;
-    if (choice == _AgileExportChoice.selectedDate) {
-      return DateTimeRange(start: _selectedDate, end: _selectedDate);
+  String _currentScopeLabel(List<CompanyBranch> visibleBranches) {
+    if (_selectedBranchFilter == BranchFilterValue.all) {
+      return visibleBranches.length > 1
+          ? 'All Branches (${visibleBranches.length})'
+          : 'All Scoped Teams';
     }
-    if (!mounted) return null;
-
-    final now = DateTime.now();
-    return showDateRangePicker(
-      context: context,
-      firstDate: DateTime(now.year - 5),
-      lastDate: now,
-      initialDateRange: DateTimeRange(start: _selectedDate, end: _selectedDate),
-      saveText: 'Export',
-    );
-  }
-
-  Future<void> _exportAgileZip() async {
-    if (_isExporting) return;
-
-    final range = await _pickExportRange();
-    if (range == null || !mounted) return;
-
-    setState(() => _isExporting = true);
-    try {
-      final result = await _agileExportService.exportSuperuserAgileZip(
-        startDate: range.start,
-        endDate: range.end,
-      );
-
-      if (!mounted) return;
-      await _showExportSuccessDialog(
-        title: 'ZIP Export Complete',
-        fileName: result.fileName,
-        outputPath: result.outputPath,
-        rowCount: result.rowCount,
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Export failed: $error')));
-    } finally {
-      if (mounted) {
-        setState(() => _isExporting = false);
+    for (final b in visibleBranches) {
+      if (b.id == _selectedBranchFilter) {
+        return b.name;
       }
     }
+    return 'Filtered Branch';
   }
 
-  Future<void> _showExportSuccessDialog({
-    required String title,
-    required String fileName,
-    required String outputPath,
-    required int rowCount,
-  }) async {
-    final normalizedOutputPath = outputPath.replaceAll('\\', '/');
-    final separatorIndex = normalizedOutputPath.lastIndexOf('/');
-    final normalizedFolderPath = separatorIndex > 0
-        ? normalizedOutputPath.substring(0, separatorIndex)
-        : normalizedOutputPath;
+  Future<void> _openTargetManager(
+    List<CompanyBranch> visibleBranches,
+  ) async {
+    final user = context.read<AuthProvider>().currentUser;
+    if (user == null) return;
+
+    _SuperuserAgileData? data = _latestData;
+    if (data == null) {
+      try {
+        data = await _pageFuture;
+      } catch (_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please wait for team data to load first.'),
+          ),
+        );
+        return;
+      }
+    }
+
+    if (!mounted) return;
+
+    final allowedSupervisorIds = data.summaries
+        .map((s) => s.supervisor.uid)
+        .where((id) => id.isNotEmpty)
+        .toSet();
 
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: Text(title),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Rows exported: $rowCount'),
-              const SizedBox(height: 8),
-              Text('File: $fileName'),
-              const SizedBox(height: 8),
-              const Text(
-                'Saved to:',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 4),
-              SelectableText(outputPath),
-            ],
-          ),
-          actions: [
-            if (!kIsWeb)
-              TextButton(
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: outputPath));
-                  if (!dialogContext.mounted) return;
-                  ScaffoldMessenger.of(
-                    dialogContext,
-                  ).showSnackBar(const SnackBar(content: Text('Path copied')));
-                },
-                child: const Text('Copy Path'),
-              ),
-            if (!kIsWeb)
-              TextButton(
-                onPressed: () =>
-                    _openExportFolder(dialogContext, normalizedFolderPath),
-                child: const Text('Open Folder'),
-              ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Close'),
-            ),
-          ],
-        );
-      },
+      builder: (dialogContext) => AgileTargetManagerDialog(
+        supervisor: user,
+        team: data!.allSalesmen,
+        initialSelectedDate: _selectedDate,
+        scopeLabel: _currentScopeLabel(visibleBranches),
+        multiTeamMode: true,
+        allowedSupervisorIds:
+            allowedSupervisorIds.isEmpty ? null : allowedSupervisorIds,
+        onTargetsImported: () {
+          if (mounted) {
+            _refresh();
+          }
+        },
+      ),
     );
-  }
-
-  Future<void> _openExportFolder(
-    BuildContext dialogContext,
-    String folderPath,
-  ) async {
-    final normalized = folderPath.replaceAll('\\', '/');
-
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      try {
-        const intent = AndroidIntent(
-          action: 'android.intent.action.VIEW_DOWNLOADS',
-        );
-        await intent.launch();
-        return;
-      } catch (_) {
-        // Fallback to URL launcher below.
-      }
-    }
-
-    Uri? uri;
-    if (defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.linux) {
-      uri = Uri.file(normalized);
-    }
-
-    if (uri == null) {
-      if (!dialogContext.mounted) return;
-      ScaffoldMessenger.of(dialogContext).showSnackBar(
-        const SnackBar(
-          content: Text('Open folder is not supported on this platform.'),
-        ),
-      );
-      return;
-    }
-
-    final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!opened && dialogContext.mounted) {
-      ScaffoldMessenger.of(dialogContext).showSnackBar(
-        const SnackBar(content: Text('Unable to open folder. Try Copy Path.')),
-      );
-    }
   }
 
   @override
@@ -404,17 +271,17 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Center(
-              child: OutlinedButton.icon(
-                onPressed: _isExporting ? null : _exportAgileZip,
-                icon: _isExporting
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.file_download_outlined, size: 18),
-                label: const Text('Export'),
-              ),
+              child: MediaQuery.sizeOf(context).width < 680
+                  ? IconButton(
+                      tooltip: 'Target Manager',
+                      onPressed: () => _openTargetManager(visibleBranches),
+                      icon: const Icon(Icons.tune_rounded),
+                    )
+                  : OutlinedButton.icon(
+                      onPressed: () => _openTargetManager(visibleBranches),
+                      icon: const Icon(Icons.tune_rounded, size: 18),
+                      label: const Text('Target Manager'),
+                    ),
             ),
           ),
         ],
@@ -1315,12 +1182,14 @@ class _StatusTag extends StatelessWidget {
 class _SuperuserAgileData {
   final String date;
   final List<_SupervisorAgileSummary> summaries;
+  final List<AppUser> allSalesmen;
   final Map<String, AgileTarget> targetsBySalesman;
   final Map<String, AgileSubmission> submissionsBySalesman;
 
   const _SuperuserAgileData({
     required this.date,
     required this.summaries,
+    required this.allSalesmen,
     required this.targetsBySalesman,
     required this.submissionsBySalesman,
   });

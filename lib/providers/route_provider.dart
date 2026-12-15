@@ -16,13 +16,21 @@ class RouteSegment {
 class RouteProvider extends ChangeNotifier {
   static final List<Color> _routeColorPalette = _buildRouteColorPalette();
 
-  final FirestoreService _firestoreService = FirestoreService();
-  final RoutingService _routingService = RoutingService();
+  RouteProvider({
+    FirestoreService? firestoreService,
+    RoutingService? routingService,
+  })  : _firestoreServiceOverride = firestoreService,
+        _routingService = routingService ?? RoutingService();
+
+  final FirestoreService? _firestoreServiceOverride;
+  late final FirestoreService _firestoreService =
+      _firestoreServiceOverride ?? FirestoreService();
+  final RoutingService _routingService;
 
   List<SalesRoute> _routes = [];
   Map<String, List<RouteSegment>> _routePolylines = {};
 
-  /// Route IDs whose polyline is approximate (straight-line fallback).
+  /// Route IDs whose polyline is approximate (road alignment failed overall).
   final Set<String> _approximatePolylines = {};
   final Map<String, Color> _salesmanRouteColors = {};
   bool _isLoading = false;
@@ -33,9 +41,16 @@ class RouteProvider extends ChangeNotifier {
   List<SalesRoute> get routes => _routes;
   Map<String, List<RouteSegment>> get routePolylines => _routePolylines;
 
-  /// Returns true for a given routeId if the displayed line is a
-  /// straight-line fallback due to an offline/error condition.
+  /// Returns true for a given routeId if road alignment failed overall and the
+  /// displayed route is a straight-line fallback.
   bool isApproximate(String routeId) => _approximatePolylines.contains(routeId);
+
+  @visibleForTesting
+  void setRoutesForTesting(List<SalesRoute> routes) {
+    _routes = List<SalesRoute>.from(routes);
+    _assignDistinctSalesmanColors();
+    _seedImmediatePolylines();
+  }
 
   Color routeColorForSalesman(String salesmanId) {
     final existingColor = _salesmanRouteColors[salesmanId];
@@ -168,19 +183,42 @@ class RouteProvider extends ChangeNotifier {
     }
   }
 
-  Future<RouteRealignResult> realignRoutesToRoads() async {
+  /// Re-aligns routes to roads after clearing the in-memory routing cache so
+  /// fresh shortest road paths are fetched. When [routeId] is provided and
+  /// matches a loaded route, only that focused route is re-aligned.
+  Future<RouteRealignResult> realignRoutesToRoads({String? routeId}) async {
     final gen = ++_roadAlignGeneration;
     _isAligningRoads = true;
     _error = null;
     notifyListeners();
 
     try {
-      await _generatePolylines(generation: gen, forceRoadRefresh: true);
-      final fallbackRoutes = _approximatePolylines.length;
+      _routingService.clearCache();
+
+      final targetRoutes = (routeId != null && routeId.isNotEmpty)
+          ? _routes.where((r) => r.routeId == routeId).toList()
+          : List<SalesRoute>.from(_routes);
+
+      final effectiveTargets = targetRoutes.isNotEmpty
+          ? targetRoutes
+          : List<SalesRoute>.from(_routes);
+      final isFocusedSingle =
+          routeId != null && routeId.isNotEmpty && targetRoutes.isNotEmpty;
+
+      await _generatePolylines(
+        generation: gen,
+        targetRoutes: effectiveTargets,
+      );
+
+      final fallbackRoutes = effectiveTargets
+          .where((r) => _approximatePolylines.contains(r.routeId))
+          .length;
+
       return RouteRealignResult(
-        totalRoutes: _routes.length,
-        roadAlignedRoutes: _routes.length - fallbackRoutes,
+        totalRoutes: effectiveTargets.length,
+        roadAlignedRoutes: effectiveTargets.length - fallbackRoutes,
         fallbackRoutes: fallbackRoutes,
+        isSingleRoute: isFocusedSingle,
       );
     } catch (e) {
       _error = e.toString();
@@ -193,46 +231,49 @@ class RouteProvider extends ChangeNotifier {
     }
   }
 
-  List<LatLng> _extractFilteredAnchors(SalesRoute route) {
-    final sortedCps = route.sortedCheckpoints;
+  /// Extracts chronological route anchors (First Call → interleaved Checkpoints
+  /// & GPS-captured Transactions → Last Call), preserving all protected stops
+  /// (First Call, Transactions, Last Call) during jitter filtering and
+  /// checkpoint downsampling.
+  @visibleForTesting
+  List<LatLng> extractFilteredAnchors(SalesRoute route) {
+    final stops = route.buildChronologicalStops(maxCheckpoints: 200);
+    if (stops.isEmpty) return const [];
 
-    // Downsample checkpoints if oversized for fast OSRM road snapping
-    final List<RouteCheckpoint> effectiveCheckpoints;
-    if (sortedCps.length > 200) {
-      final step = (sortedCps.length / 200).ceil();
-      effectiveCheckpoints = <RouteCheckpoint>[];
-      for (var i = 0; i < sortedCps.length; i += step) {
-        effectiveCheckpoints.add(sortedCps[i]);
-      }
-      if (sortedCps.isNotEmpty && effectiveCheckpoints.last != sortedCps.last) {
-        effectiveCheckpoints.add(sortedCps.last);
-      }
-    } else {
-      effectiveCheckpoints = sortedCps;
-    }
-
-    final rawAnchors = <LatLng>[];
-    if (route.hasFirstCall) {
-      rawAnchors.add(LatLng(route.first.lat, route.first.lon));
-    }
-    for (final checkpoint in effectiveCheckpoints) {
-      rawAnchors.add(LatLng(checkpoint.lat, checkpoint.lon));
-    }
-    if (route.hasLastCall) {
-      rawAnchors.add(LatLng(route.last.lat, route.last.lon));
-    }
-
-    return _filterTeleportSpikes(_filterIndoorJitterAnchors(rawAnchors));
+    final jitterFiltered = _filterIndoorJitterStops(stops);
+    final spikeFiltered = _filterTeleportSpikeStops(jitterFiltered);
+    return spikeFiltered.map((s) => LatLng(s.lat, s.lon)).toList();
   }
 
+  /// Smooth, monotonic upper bound for an acceptable road leg distance in
+  /// meters given the straight-line distance between two consecutive stops.
+  /// Any road leg exceeding this threshold is treated as a sharp detour (e.g.,
+  /// forced one-way loop or broken OSM junction).
+  @visibleForTesting
+  static double maxAcceptableRoadMeters(double straightMeters) =>
+      straightMeters * 2.5 + 150.0;
+
+  @visibleForTesting
+  static bool isSharpDetour(double roadMeters, double straightMeters) =>
+      roadMeters > maxAcceptableRoadMeters(straightMeters);
+
+  @visibleForTesting
+  static bool shouldCheckShorterAlternative(
+    double roadMeters,
+    double straightMeters,
+  ) =>
+      straightMeters >= 30.0 &&
+      roadMeters > straightMeters * 1.25 &&
+      (roadMeters - straightMeters) > 80.0;
+
   /// Phase 1: Immediately populates [_routePolylines] from raw filtered GPS
-  /// checkpoints so the map, markers, and paths render without waiting on OSRM.
+  /// stops so the map, markers, and paths render without waiting on OSRM.
   void _seedImmediatePolylines() {
     _routePolylines.clear();
     _approximatePolylines.clear();
 
     for (final route in _routes) {
-      final anchors = _extractFilteredAnchors(route);
+      final anchors = extractFilteredAnchors(route);
       _routePolylines[route.routeId] = [
         RouteSegment(points: anchors, isApproximate: true),
       ];
@@ -256,10 +297,10 @@ class RouteProvider extends ChangeNotifier {
 
   Future<void> _generatePolylines({
     int? generation,
-    bool forceRoadRefresh = false,
+    List<SalesRoute>? targetRoutes,
   }) async {
     final activeGen = generation ?? _roadAlignGeneration;
-    final routesSnapshot = List<SalesRoute>.from(_routes);
+    final routesSnapshot = targetRoutes ?? List<SalesRoute>.from(_routes);
     const concurrency = 3;
 
     for (var i = 0; i < routesSnapshot.length; i += concurrency) {
@@ -277,7 +318,7 @@ class RouteProvider extends ChangeNotifier {
   }
 
   Future<void> _snapSingleRoute(SalesRoute route, int activeGen) async {
-    final anchors = _extractFilteredAnchors(route);
+    final anchors = extractFilteredAnchors(route);
     if (anchors.length < 2) {
       if (activeGen != _roadAlignGeneration) return;
       _routePolylines[route.routeId] = [
@@ -287,12 +328,129 @@ class RouteProvider extends ChangeNotifier {
       return;
     }
 
-    const distanceCalc = Distance();
-    final roadWaypoints = <LatLng>[anchors.first];
-    var isApproximate = false;
+    final segments = <RouteSegment>[];
+    var roadAlignedLegs = 0;
+    var fallbackLegs = 0;
+    var routingErrorLegs = 0;
 
-    // Batch consecutive waypoints (up to 25 per OSRM request) to avoid N-1 sequential HTTP calls.
-    const maxBatchWaypoints = 25;
+    void appendLeg(List<LatLng> legPoints, {required bool isApproximate}) {
+      if (legPoints.isEmpty) return;
+
+      if (segments.isEmpty) {
+        segments.add(
+          RouteSegment(
+            points: List<LatLng>.from(legPoints),
+            isApproximate: isApproximate,
+          ),
+        );
+        return;
+      }
+
+      final prevSegment = segments.last;
+      final seamPoint = prevSegment.points.last;
+
+      if (prevSegment.isApproximate == isApproximate) {
+        final startIdx = _isSameCoord(seamPoint, legPoints.first) ? 1 : 0;
+        prevSegment.points.addAll(legPoints.skip(startIdx));
+        return;
+      }
+
+      // Transitioning between solid and dotted segments: bridge seamlessly from
+      // the previous segment's final coordinate so there is never a visual gap.
+      final bridged = <LatLng>[];
+      if (!_isSameCoord(seamPoint, legPoints.first)) {
+        bridged.add(seamPoint);
+      }
+      bridged.addAll(legPoints);
+      segments.add(
+        RouteSegment(points: bridged, isApproximate: isApproximate),
+      );
+    }
+
+    Future<void> resolveSingleLeg(
+      LatLng start,
+      LatLng end, {
+      RoadLegResult? initialBatchLeg,
+    }) async {
+      final straightMeters = RoutingService.haversineMeters(start, end);
+
+      // Very close consecutive stops (< 15m, e.g., checkpoint right at the same
+      // storefront as a transaction) connect cleanly without OSRM snapping away.
+      if (straightMeters < 15.0) {
+        appendLeg([start, end], isApproximate: false);
+        return;
+      }
+
+      RoadLegResult? bestDriving = initialBatchLeg;
+      var drivingFailed = false;
+
+      if (bestDriving == null) {
+        try {
+          bestDriving = await _routingService.getShortestDrivingLeg(start, end);
+        } catch (_) {
+          drivingFailed = true;
+        }
+      } else if (shouldCheckShorterAlternative(
+        bestDriving.distanceMeters,
+        straightMeters,
+      )) {
+        // Batched OSRM routes optimize for fastest driving duration; inspect
+        // 2-point alternatives and switch whenever a shorter road exists.
+        try {
+          final shortestCandidate =
+              await _routingService.getShortestDrivingLeg(start, end);
+          if (shortestCandidate.points.length >= 2 &&
+              shortestCandidate.distanceMeters < bestDriving.distanceMeters) {
+            bestDriving = shortestCandidate;
+          }
+        } catch (_) {
+          // Keep the batched leg if the refinement query fails.
+        }
+      }
+
+      final acceptableLimit = maxAcceptableRoadMeters(straightMeters);
+
+      if (bestDriving != null &&
+          bestDriving.points.length >= 2 &&
+          !isSharpDetour(bestDriving.distanceMeters, straightMeters)) {
+        roadAlignedLegs++;
+        appendLeg(bestDriving.points, isApproximate: false);
+        return;
+      }
+
+      // Sharp detour (or driving lookup failed): attempt smart non-one-way
+      // shortest road recovery (reverse driving, then OSM bike/foot roads).
+      RoadLegResult? recovered;
+      try {
+        recovered = await _routingService.getShortestFallbackRoadLeg(
+          start,
+          end,
+          maxAcceptableMeters: acceptableLimit,
+        );
+      } catch (_) {
+        recovered = null;
+      }
+
+      if (recovered != null &&
+          recovered.points.length >= 2 &&
+          !isSharpDetour(recovered.distanceMeters, straightMeters)) {
+        roadAlignedLegs++;
+        appendLeg(recovered.points, isApproximate: false);
+        return;
+      }
+
+      // No direct OSM road exists (e.g., private compound or unmapped alley) or
+      // routing failed: emit a dotted straight-line fallback for ONLY this leg.
+      fallbackLegs++;
+      if (drivingFailed && recovered == null) {
+        routingErrorLegs++;
+      }
+      appendLeg([start, end], isApproximate: true);
+    }
+
+    // Batch consecutive non-trivial anchors (up to 20 per OSRM request) to get
+    // per-leg distances & geometries cleanly without hammering public OSRM.
+    const maxBatchWaypoints = 20;
     var index = 0;
 
     while (index < anchors.length - 1) {
@@ -300,55 +458,52 @@ class RouteProvider extends ChangeNotifier {
 
       final start = anchors[index];
       final next = anchors[index + 1];
-      final firstStepMeters = distanceCalc.as(LengthUnit.Meter, start, next);
+      final firstStepMeters = RoutingService.haversineMeters(start, next);
 
-      if (firstStepMeters < 15) {
-        roadWaypoints.add(next);
+      if (firstStepMeters < 15.0) {
+        appendLeg([start, next], isApproximate: false);
         index++;
         continue;
       }
 
-      // Build a multi-waypoint chunk starting at index
       final chunk = <LatLng>[start];
-      var chunkStraightMeters = 0.0;
       var cursor = index;
 
       while (cursor < anchors.length - 1 && chunk.length < maxBatchWaypoints) {
         final a = anchors[cursor];
         final b = anchors[cursor + 1];
-        final stepMeters = distanceCalc.as(LengthUnit.Meter, a, b);
-        if (stepMeters < 15 && chunk.length > 1) {
+        final stepMeters = RoutingService.haversineMeters(a, b);
+        if (stepMeters < 15.0 && chunk.length > 1) {
           break;
         }
         chunk.add(b);
-        chunkStraightMeters += stepMeters;
         cursor++;
       }
 
-      try {
-        final osrmSegment = await _routingService.getRouteForWaypoints(chunk);
-        if (osrmSegment.length >= 2) {
-          var osrmMeters = 0.0;
-          for (var k = 0; k < osrmSegment.length - 1; k++) {
-            osrmMeters += distanceCalc.as(
-              LengthUnit.Meter,
-              osrmSegment[k],
-              osrmSegment[k + 1],
-            );
-          }
-
-          if (osrmMeters <= chunkStraightMeters * 5.0 ||
-              chunkStraightMeters < 500) {
-            roadWaypoints.addAll(osrmSegment.skip(1));
-          } else {
-            roadWaypoints.addAll(chunk.skip(1));
-          }
-        } else {
-          roadWaypoints.addAll(chunk.skip(1));
+      List<RoadLegResult>? batchLegs;
+      if (chunk.length > 2) {
+        try {
+          batchLegs = await _routingService.getRouteLegsForWaypoints(chunk);
+        } catch (e) {
+          developer.log(
+            '[RouteProvider] Batched leg lookup failed, falling back per-leg: $e',
+            name: 'RouteProvider',
+          );
+          batchLegs = null;
         }
-      } catch (_) {
-        isApproximate = true;
-        roadWaypoints.addAll(chunk.skip(1));
+      }
+
+      for (var legIdx = 0; legIdx < chunk.length - 1; legIdx++) {
+        if (activeGen != _roadAlignGeneration) return;
+        final initialLeg =
+            (batchLegs != null && legIdx < batchLegs.length)
+                ? batchLegs[legIdx]
+                : null;
+        await resolveSingleLeg(
+          chunk[legIdx],
+          chunk[legIdx + 1],
+          initialBatchLeg: initialLeg,
+        );
       }
 
       index = cursor;
@@ -356,142 +511,28 @@ class RouteProvider extends ChangeNotifier {
 
     if (activeGen != _roadAlignGeneration) return;
 
-    final finalPoints = roadWaypoints.length >= 2 ? roadWaypoints : anchors;
-    _routePolylines[route.routeId] = [
-      RouteSegment(points: finalPoints, isApproximate: isApproximate),
-    ];
+    final finalSegments = segments.isNotEmpty
+        ? segments
+        : [RouteSegment(points: anchors, isApproximate: true)];
 
-    if (isApproximate) {
+    // Keep the Route Status badge as "Road" whenever road alignment succeeded
+    // overall (even if 1-2 disconnected alley legs are dotted). Only flag the
+    // route as "Approx" if road alignment failed overall.
+    final routeIsApproximate = (roadAlignedLegs == 0 && fallbackLegs > 0) ||
+        (routingErrorLegs > 0 && routingErrorLegs >= roadAlignedLegs);
+
+    _routePolylines[route.routeId] = finalSegments;
+
+    if (routeIsApproximate) {
       _approximatePolylines.add(route.routeId);
     } else {
       _approximatePolylines.remove(route.routeId);
     }
   }
 
-  bool _isCacheFresh(SalesRoute route) {
-    if (route.cachedPolyline.isEmpty) return false;
-    final cacheTime = route.cachedPolyline
-        .map((point) => point.timestamp)
-        .whereType<DateTime>()
-        .fold<DateTime?>(null, (latest, current) {
-          if (latest == null) return current;
-          return current.isAfter(latest) ? current : latest;
-        });
-
-    // If no timestamps are present (older cache format), treat as fresh rather
-    // than discarding a valid cached polyline and forcing unnecessary re-routing.
-    if (cacheTime == null) {
-      return true;
-    }
-
-    final routeLatest = <DateTime>[
-      route.first.timestamp,
-      if (route.hasLastCall) route.last.timestamp,
-      ...route.sortedCheckpoints.map((checkpoint) => checkpoint.timestamp),
-    ].reduce((left, right) => left.isAfter(right) ? left : right);
-
-    return !cacheTime.isBefore(routeLatest);
-  }
-
-  List<CachedPolylinePoint> _buildFallbackCachePoints(SalesRoute route) {
-    final points = <CachedPolylinePoint>[];
-
-    if (route.hasFirstCall) {
-      points.add(
-        CachedPolylinePoint(
-          lat: route.first.lat,
-          lon: route.first.lon,
-          timestamp: route.first.timestamp,
-        ),
-      );
-    }
-
-    for (final checkpoint in route.sortedCheckpoints) {
-      points.add(
-        CachedPolylinePoint(
-          lat: checkpoint.lat,
-          lon: checkpoint.lon,
-          timestamp: checkpoint.timestamp,
-        ),
-      );
-    }
-
-    if (route.hasLastCall) {
-      points.add(
-        CachedPolylinePoint(
-          lat: route.last.lat,
-          lon: route.last.lon,
-          timestamp: route.last.timestamp,
-        ),
-      );
-    }
-
-    return points;
-  }
-
-  List<CachedPolylinePoint> _buildTimedCachePointsFromPolyline(
-    SalesRoute route,
-    List<LatLng> polyline,
-  ) {
-    if (polyline.isEmpty) return const [];
-
-    final startTime = route.first.timestamp;
-    final endTime = route.hasLastCall
-        ? route.last.timestamp
-        : (route.sortedCheckpoints.isNotEmpty
-              ? route.sortedCheckpoints.last.timestamp
-              : DateTime.now());
-
-    var totalMs = endTime.difference(startTime).inMilliseconds;
-    final minimumSpanMs = polyline.length - 1;
-    if (totalMs < minimumSpanMs) {
-      totalMs = minimumSpanMs;
-    }
-
-    if (polyline.length == 1) {
-      return [
-        CachedPolylinePoint(
-          lat: polyline.first.latitude,
-          lon: polyline.first.longitude,
-          timestamp: startTime,
-        ),
-      ];
-    }
-
-    return polyline
-        .asMap()
-        .entries
-        .map(
-          (entry) => CachedPolylinePoint(
-            lat: entry.value.latitude,
-            lon: entry.value.longitude,
-            // Interpolate timestamps across the actual route window so fallback
-            // checkpoints remain monotonic and closer to real chronology.
-            timestamp: startTime.add(
-              Duration(
-                milliseconds: ((totalMs * entry.key) / (polyline.length - 1))
-                    .round(),
-              ),
-            ),
-          ),
-        )
-        .toList();
-  }
-
-  bool _matchesAnchorPolyline(List<LatLng> polyline, List<LatLng> anchors) {
-    if (polyline.length != anchors.length) return false;
-
-    const epsilon = 0.000001;
-    for (var i = 0; i < anchors.length; i++) {
-      final cached = polyline[i];
-      final anchor = anchors[i];
-      if ((cached.latitude - anchor.latitude).abs() > epsilon ||
-          (cached.longitude - anchor.longitude).abs() > epsilon) {
-        return false;
-      }
-    }
-
-    return true;
+  static bool _isSameCoord(LatLng a, LatLng b) {
+    return (a.latitude - b.latitude).abs() < 0.000001 &&
+        (a.longitude - b.longitude).abs() < 0.000001;
   }
 
   void _assignDistinctSalesmanColors() {
@@ -595,20 +636,32 @@ class RouteProvider extends ChangeNotifier {
     return hsl.toColor();
   }
 
-  List<LatLng> _filterIndoorJitterAnchors(List<LatLng> rawAnchors) {
-    if (rawAnchors.length <= 2) return rawAnchors;
+  List<RouteStopAnchor> _filterIndoorJitterStops(List<RouteStopAnchor> stops) {
+    if (stops.length <= 2) return stops;
 
-    final distanceCalc = const Distance();
-    final filtered = <LatLng>[rawAnchors.first];
+    final filtered = <RouteStopAnchor>[stops.first];
 
-    for (var i = 1; i < rawAnchors.length; i++) {
+    for (var i = 1; i < stops.length; i++) {
       final prev = filtered.last;
-      final current = rawAnchors[i];
-      final dist = distanceCalc.as(LengthUnit.Meter, prev, current);
+      final current = stops[i];
+      final prevPoint = LatLng(prev.lat, prev.lon);
+      final currentPoint = LatLng(current.lat, current.lon);
 
-      // If consecutive checkpoint is within 50m of previous (indoor establishment dwell),
-      // suppress rooftop micro-bouncing and keep entry establishment coordinate.
-      if (dist < 50 && i < rawAnchors.length - 1) {
+      // Deduplicate exact identical coordinates even for protected stops.
+      if (_isSameCoord(prevPoint, currentPoint)) {
+        continue;
+      }
+
+      // Never drop protected stops (First Call, GPS Transactions, Last Call)
+      // to indoor jitter filtering.
+      if (current.isProtected || i == stops.length - 1) {
+        filtered.add(current);
+        continue;
+      }
+
+      final dist = RoutingService.haversineMeters(prevPoint, currentPoint);
+      // Suppress indoor micro-bouncing (< 50m) for non-protected checkpoints.
+      if (dist < 50.0) {
         continue;
       }
 
@@ -618,32 +671,42 @@ class RouteProvider extends ChangeNotifier {
     return filtered;
   }
 
-  List<LatLng> _filterTeleportSpikes(List<LatLng> rawAnchors) {
-    if (rawAnchors.length <= 2) return rawAnchors;
+  List<RouteStopAnchor> _filterTeleportSpikeStops(List<RouteStopAnchor> stops) {
+    if (stops.length <= 2) return stops;
 
-    final distanceCalc = const Distance();
-    final result = <LatLng>[rawAnchors.first];
+    final result = <RouteStopAnchor>[stops.first];
 
-    for (var i = 1; i < rawAnchors.length - 1; i++) {
+    for (var i = 1; i < stops.length - 1; i++) {
       final prev = result.last;
-      final current = rawAnchors[i];
-      final next = rawAnchors[i + 1];
+      final current = stops[i];
+      final next = stops[i + 1];
 
-      final distPrevCurrent = distanceCalc.as(LengthUnit.Meter, prev, current);
-      final distCurrentNext = distanceCalc.as(LengthUnit.Meter, current, next);
-      final distPrevNext = distanceCalc.as(LengthUnit.Meter, prev, next);
+      final prevPoint = LatLng(prev.lat, prev.lon);
+      final currentPoint = LatLng(current.lat, current.lon);
+      final nextPoint = LatLng(next.lat, next.lon);
 
-      // If current point is >25km away from both prev and next, but prev and next are <15km apart,
-      // it's an isolated V-shaped teleport spike (e.g. stale checkpoint from yesterday 50km away).
-      if (distPrevCurrent > 25000 && distCurrentNext > 25000 && distPrevNext < 15000) {
-        developer.log('[RouteProvider] Filtered V-shaped teleport spike checkpoint at $current');
+      final distPrevCurrent =
+          RoutingService.haversineMeters(prevPoint, currentPoint);
+      final distCurrentNext =
+          RoutingService.haversineMeters(currentPoint, nextPoint);
+      final distPrevNext =
+          RoutingService.haversineMeters(prevPoint, nextPoint);
+
+      // If current point is >25km away from both prev and next, but prev and
+      // next are <15km apart, it's an isolated V-shaped teleport spike.
+      if (distPrevCurrent > 25000 &&
+          distCurrentNext > 25000 &&
+          distPrevNext < 15000) {
+        developer.log(
+          '[RouteProvider] Filtered V-shaped teleport spike stop at ($currentPoint)',
+        );
         continue;
       }
 
       result.add(current);
     }
 
-    result.add(rawAnchors.last);
+    result.add(stops.last);
     return result;
   }
 
@@ -665,10 +728,12 @@ class RouteRealignResult {
   final int totalRoutes;
   final int roadAlignedRoutes;
   final int fallbackRoutes;
+  final bool isSingleRoute;
 
   const RouteRealignResult({
     required this.totalRoutes,
     required this.roadAlignedRoutes,
     required this.fallbackRoutes,
+    this.isSingleRoute = false,
   });
 }

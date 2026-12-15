@@ -134,12 +134,18 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
   Future<void> _realignRoutesToRoads() async {
     final routeProvider = context.read<RouteProvider>();
     try {
-      final result = await routeProvider.realignRoutesToRoads();
+      final result = await routeProvider.realignRoutesToRoads(
+        routeId: _focusedRouteId,
+      );
       if (!mounted) return;
 
-      final message = result.fallbackRoutes == 0
-          ? 'All ${result.totalRoutes} routes are now road-aligned.'
-          : '${result.roadAlignedRoutes}/${result.totalRoutes} road-aligned. ${result.fallbackRoutes} still fallback.';
+      final message = result.isSingleRoute
+          ? (result.fallbackRoutes == 0
+                ? 'Focused route is now road-aligned.'
+                : 'Focused route fell back to approximate path.')
+          : (result.fallbackRoutes == 0
+                ? 'All ${result.totalRoutes} routes are now road-aligned.'
+                : '${result.roadAlignedRoutes}/${result.totalRoutes} road-aligned. ${result.fallbackRoutes} still fallback.');
 
       ScaffoldMessenger.of(
         context,
@@ -708,7 +714,9 @@ class _SuperUserDashboardState extends State<SuperUserDashboard> {
                   (routeProvider.isLoading || routeProvider.isAligningRoads)
                   ? null
                   : _realignRoutesToRoads,
-              tooltip: 'Re-align all routes to roads',
+              tooltip: _focusedRouteId != null
+                  ? 'Re-align focused route to roads'
+                  : 'Re-align all routes to roads',
               icon: const Icon(Icons.alt_route),
             ),
           ),
