@@ -328,16 +328,30 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
           final data = snapshot.data!;
           final filtered = data.summaries;
 
-          final overallProductive = data.summaries
-              .expand((summary) => summary.team)
+          final allScopedTeam =
+              data.summaries.expand((summary) => summary.team).toList();
+          final overallProductiveTarget = allScopedTeam
+              .map(
+                (salesman) =>
+                    data.targetsBySalesman[salesman.uid]
+                        ?.productiveCallsTarget ??
+                    0,
+              )
+              .fold<int>(0, (sum, value) => sum + value);
+          final overallProductive = allScopedTeam
               .map(
                 (salesman) =>
                     data.submissionsBySalesman[salesman.uid]?.productiveCalls ??
                     0,
               )
               .fold<int>(0, (sum, value) => sum + value);
-          final overallSale = data.summaries
-              .expand((summary) => summary.team)
+          final overallSttTarget = allScopedTeam
+              .map(
+                (salesman) =>
+                    data.targetsBySalesman[salesman.uid]?.sttTarget ?? 0.0,
+              )
+              .fold<double>(0.0, (sum, value) => sum + value);
+          final overallSale = allScopedTeam
               .map(
                 (salesman) =>
                     data.submissionsBySalesman[salesman.uid]?.sttActual ?? 0.0,
@@ -454,36 +468,105 @@ class _SuperuserAgilePageState extends State<SuperuserAgilePage> {
                           ),
                           const SizedBox(height: 12),
                           LayoutBuilder(
-                            builder: (context, constraints) {
-                              final stacked = constraints.maxWidth < 560;
-                              final first = DashboardHeroKpiCard(
-                                label: 'Overall Productive Calls',
+                            builder: (context, kpiConstraints) {
+                              final prodRatio = overallProductiveTarget > 0
+                                  ? overallProductive / overallProductiveTarget
+                                  : 0.0;
+                              final salesRatio = overallSttTarget > 0
+                                  ? overallSale / overallSttTarget
+                                  : 0.0;
+
+                              final prodTargetCard = DashboardHeroKpiCard(
+                                label: 'Prod. Calls Target',
+                                value: '$overallProductiveTarget',
+                                subtitle:
+                                    '${allScopedTeam.length} active salesm${allScopedTeam.length == 1 ? 'an' : 'en'}',
+                                icon: Icons.flag_rounded,
+                                accentColor: const Color(0xFF4F46E5),
+                              );
+                              final prodActualCard = DashboardHeroKpiCard(
+                                label: 'Actual Prod. Calls',
                                 value: '$overallProductive',
+                                subtitle: overallProductiveTarget > 0
+                                    ? '${(prodRatio * 100).toStringAsFixed(1)}% of target • ${prodRatio.toStringAsFixed(2)}x'
+                                    : 'No target set',
                                 icon: Icons.storefront_rounded,
                                 accentColor: const Color(0xFF2563EB),
                               );
-                              final second = DashboardHeroKpiCard(
-                                label: 'Overall Actual Sale',
+                              final salesTargetCard = DashboardHeroKpiCard(
+                                label: 'Sales Target',
+                                value: '₱${currency.format(overallSttTarget)}',
+                                subtitle: 'Overall daily STT goal',
+                                icon: Icons.track_changes_rounded,
+                                accentColor: const Color(0xFF7C3AED),
+                              );
+                              final salesActualCard = DashboardHeroKpiCard(
+                                label: 'Actual Sales',
                                 value: '₱${currency.format(overallSale)}',
+                                subtitle: overallSttTarget > 0
+                                    ? '${(salesRatio * 100).toStringAsFixed(1)}% of target • ${salesRatio.toStringAsFixed(2)}x'
+                                    : 'No target set',
                                 icon: Icons.payments_rounded,
                                 accentColor: const Color(0xFF0D9488),
                               );
 
-                              if (stacked) {
+                              if (kpiConstraints.maxWidth >= 960) {
+                                return IntrinsicHeight(
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      Expanded(child: prodTargetCard),
+                                      const SizedBox(width: 10),
+                                      Expanded(child: prodActualCard),
+                                      const SizedBox(width: 10),
+                                      Expanded(child: salesTargetCard),
+                                      const SizedBox(width: 10),
+                                      Expanded(child: salesActualCard),
+                                    ],
+                                  ),
+                                );
+                              }
+
+                              if (kpiConstraints.maxWidth >= 520) {
                                 return Column(
                                   children: [
-                                    first,
+                                    IntrinsicHeight(
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          Expanded(child: prodTargetCard),
+                                          const SizedBox(width: 10),
+                                          Expanded(child: prodActualCard),
+                                        ],
+                                      ),
+                                    ),
                                     const SizedBox(height: 10),
-                                    second,
+                                    IntrinsicHeight(
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          Expanded(child: salesTargetCard),
+                                          const SizedBox(width: 10),
+                                          Expanded(child: salesActualCard),
+                                        ],
+                                      ),
+                                    ),
                                   ],
                                 );
                               }
 
-                              return Row(
+                              return Column(
                                 children: [
-                                  Expanded(child: first),
-                                  const SizedBox(width: 10),
-                                  Expanded(child: second),
+                                  prodTargetCard,
+                                  const SizedBox(height: 10),
+                                  prodActualCard,
+                                  const SizedBox(height: 10),
+                                  salesTargetCard,
+                                  const SizedBox(height: 10),
+                                  salesActualCard,
                                 ],
                               );
                             },

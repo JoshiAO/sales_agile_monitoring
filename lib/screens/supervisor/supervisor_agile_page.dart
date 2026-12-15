@@ -558,6 +558,9 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
 
             final data = snapshot.data!;
             final pageUnsavedCount = _countUnsavedTargetFields(data);
+            final totalProductiveTarget = data.team
+                .map((salesman) => _productiveTargetFor(salesman.uid))
+                .fold<int>(0, (sum, value) => sum + value);
             final totalProductive = data.team
                 .map(
                   (salesman) =>
@@ -566,6 +569,9 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
                       0,
                 )
                 .fold<int>(0, (sum, value) => sum + value);
+            final totalSttTarget = data.team
+                .map((salesman) => _sttTargetFor(salesman.uid))
+                .fold<double>(0.0, (sum, value) => sum + value);
             final totalActualSale = data.team
                 .map(
                   (salesman) =>
@@ -706,36 +712,105 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
                               ],
                               const SizedBox(height: 12),
                               LayoutBuilder(
-                                builder: (context, constraints) {
-                                  final stacked = constraints.maxWidth < 560;
-                                  final first = DashboardHeroKpiCard(
-                                    label: 'Team Productive Calls',
+                                builder: (context, kpiConstraints) {
+                                  final prodRatio = totalProductiveTarget > 0
+                                      ? totalProductive / totalProductiveTarget
+                                      : 0.0;
+                                  final salesRatio = totalSttTarget > 0
+                                      ? totalActualSale / totalSttTarget
+                                      : 0.0;
+
+                                  final prodTargetCard = DashboardHeroKpiCard(
+                                    label: 'Prod. Calls Target',
+                                    value: '$totalProductiveTarget',
+                                    subtitle:
+                                        '${data.team.length} active salesm${data.team.length == 1 ? 'an' : 'en'}',
+                                    icon: Icons.flag_rounded,
+                                    accentColor: const Color(0xFF4F46E5),
+                                  );
+                                  final prodActualCard = DashboardHeroKpiCard(
+                                    label: 'Actual Prod. Calls',
                                     value: '$totalProductive',
+                                    subtitle: totalProductiveTarget > 0
+                                        ? '${(prodRatio * 100).toStringAsFixed(1)}% of target • ${prodRatio.toStringAsFixed(2)}x'
+                                        : 'No target set',
                                     icon: Icons.storefront_rounded,
                                     accentColor: const Color(0xFF2563EB),
                                   );
-                                  final second = DashboardHeroKpiCard(
-                                    label: 'Team Actual Sale',
+                                  final salesTargetCard = DashboardHeroKpiCard(
+                                    label: 'Sales Target',
+                                    value: '₱${currency.format(totalSttTarget)}',
+                                    subtitle: 'Daily team STT goal',
+                                    icon: Icons.track_changes_rounded,
+                                    accentColor: const Color(0xFF7C3AED),
+                                  );
+                                  final salesActualCard = DashboardHeroKpiCard(
+                                    label: 'Actual Sales',
                                     value: '₱${currency.format(totalActualSale)}',
+                                    subtitle: totalSttTarget > 0
+                                        ? '${(salesRatio * 100).toStringAsFixed(1)}% of target • ${salesRatio.toStringAsFixed(2)}x'
+                                        : 'No target set',
                                     icon: Icons.payments_rounded,
                                     accentColor: const Color(0xFF0D9488),
                                   );
 
-                                  if (stacked) {
+                                  if (kpiConstraints.maxWidth >= 960) {
+                                    return IntrinsicHeight(
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          Expanded(child: prodTargetCard),
+                                          const SizedBox(width: 10),
+                                          Expanded(child: prodActualCard),
+                                          const SizedBox(width: 10),
+                                          Expanded(child: salesTargetCard),
+                                          const SizedBox(width: 10),
+                                          Expanded(child: salesActualCard),
+                                        ],
+                                      ),
+                                    );
+                                  }
+
+                                  if (kpiConstraints.maxWidth >= 520) {
                                     return Column(
                                       children: [
-                                        first,
+                                        IntrinsicHeight(
+                                          child: Row(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              Expanded(child: prodTargetCard),
+                                              const SizedBox(width: 10),
+                                              Expanded(child: prodActualCard),
+                                            ],
+                                          ),
+                                        ),
                                         const SizedBox(height: 10),
-                                        second,
+                                        IntrinsicHeight(
+                                          child: Row(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              Expanded(child: salesTargetCard),
+                                              const SizedBox(width: 10),
+                                              Expanded(child: salesActualCard),
+                                            ],
+                                          ),
+                                        ),
                                       ],
                                     );
                                   }
 
-                                  return Row(
+                                  return Column(
                                     children: [
-                                      Expanded(child: first),
-                                      const SizedBox(width: 10),
-                                      Expanded(child: second),
+                                      prodTargetCard,
+                                      const SizedBox(height: 10),
+                                      prodActualCard,
+                                      const SizedBox(height: 10),
+                                      salesTargetCard,
+                                      const SizedBox(height: 10),
+                                      salesActualCard,
                                     ],
                                   );
                                 },
@@ -944,6 +1019,7 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
     required String labelText,
     required String hintText,
     required bool isDirty,
+    required Color accentColor,
     required VoidCallback onPaste,
     required String pasteTooltip,
   }) {
@@ -972,10 +1048,11 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
             )
           : null,
       contentPadding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
-      suffixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      suffixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
       suffixIcon: _MiniPasteSuffixButton(
         tooltip: pasteTooltip,
         isDirty: isDirty,
+        accentColor: accentColor,
         onTap: onPaste,
       ),
     );
@@ -1066,6 +1143,7 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
                     labelText: 'Prod. Calls Target',
                     hintText: '0-100',
                     isDirty: isProductiveDirty,
+                    accentColor: const Color(0xFF2563EB),
                     pasteTooltip: 'Paste Prod. Calls target from clipboard',
                     onPaste: () => _pasteProductiveTarget(context),
                   ),
@@ -1091,6 +1169,7 @@ class _SupervisorSalesmanAgileCard extends StatelessWidget {
                     labelText: 'STT Target',
                     hintText: 'e.g. 5000.00',
                     isDirty: isSttDirty,
+                    accentColor: const Color(0xFF0D9488),
                     pasteTooltip: 'Paste STT target from clipboard',
                     onPaste: () => _pasteSttTarget(context),
                   ),
@@ -1289,34 +1368,45 @@ class _MiniCopyActionButtonState extends State<_MiniCopyActionButton> {
 class _MiniPasteSuffixButton extends StatelessWidget {
   final String tooltip;
   final bool isDirty;
+  final Color accentColor;
   final VoidCallback onTap;
 
   const _MiniPasteSuffixButton({
     required this.tooltip,
     required this.isDirty,
+    required this.accentColor,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final color = isDirty ? const Color(0xFFDC2626) : const Color(0xFF475569);
-    return Padding(
-      padding: const EdgeInsets.only(right: 4),
-      child: Tooltip(
-        message: tooltip,
-        child: Material(
-          color: color.withValues(alpha: 0.08),
-          borderRadius: BorderRadius.circular(7),
-          child: InkWell(
-            onTap: onTap,
-            borderRadius: BorderRadius.circular(7),
-            child: SizedBox(
-              width: 26,
-              height: 26,
-              child: Icon(
-                Icons.content_paste_rounded,
-                size: 14.5,
-                color: color,
+    final color = isDirty ? const Color(0xFFDC2626) : accentColor;
+    return Center(
+      widthFactor: 1.0,
+      heightFactor: 1.0,
+      child: Padding(
+        padding: const EdgeInsets.only(right: 5),
+        child: Tooltip(
+          message: tooltip,
+          child: Material(
+            color: color.withValues(alpha: 0.1),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(7),
+              side: BorderSide(color: color.withValues(alpha: 0.25), width: 0.8),
+            ),
+            child: InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(7),
+              child: SizedBox(
+                width: 26,
+                height: 26,
+                child: Center(
+                  child: Icon(
+                    Icons.content_paste_rounded,
+                    size: 15,
+                    color: color,
+                  ),
+                ),
               ),
             ),
           ),

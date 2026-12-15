@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 
 DateTime? _parseCustomerMasterDate(dynamic value) {
   if (value == null) return null;
@@ -335,6 +336,24 @@ class CustomerMasterdata {
       TextCellValue('Nueva Ecija'),
       TextCellValue(''),
     ]);
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 7,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: const {0, 6},
+      boldCols: const {0, 1},
+      customColWidths: const {
+        0: 16,
+        1: 26,
+        2: 40,
+        3: 20,
+        4: 20,
+        5: 18,
+        6: 18,
+      },
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {

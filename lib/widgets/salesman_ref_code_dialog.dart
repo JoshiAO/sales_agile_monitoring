@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:excel/excel.dart' as xl;
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:compact_sales_monitoring/models/branch_model.dart';
@@ -128,6 +129,15 @@ class _SalesmanRefCodeDialogState extends State<_SalesmanRefCodeDialog> {
         xl.TextCellValue(_codeControllers[s.uid]?.text.trim().toUpperCase() ?? ''),
       ]);
     }
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 3,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {2},
+      boldCols: const {1, 2},
+      customColWidths: const {0: 30, 1: 26, 2: 18},
+    );
     final bytes = excel.encode();
     if (bytes != null) {
       downloadFile('salesmen_reference_codes.xlsx', bytes);

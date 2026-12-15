@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 
 DateTime? _parseMasterDate(dynamic value) {
   if (value == null) return null;
@@ -452,6 +453,17 @@ class ItemMasterdata {
       const DoubleCellValue(61.29),
       const DoubleCellValue(6.13),
     ]);
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 5,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.teal,
+      centerAlignCols: const {0},
+      rightAlignCols: const {2, 3, 4},
+      boldCols: const {0},
+      customColWidths: const {0: 15, 1: 40, 2: 14, 3: 14, 4: 14},
+    );
+
     final encoded = excel.encode();
     if (encoded == null) {
       throw StateError('Failed to generate Item Masterdata template.');

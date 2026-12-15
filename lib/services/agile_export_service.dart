@@ -4,6 +4,7 @@ import 'package:archive/archive.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/salesman_performance_helper.dart';
 import 'package:excel/excel.dart';
@@ -98,9 +99,12 @@ class AgileExportService {
       throw StateError('No Agile dataset found for the selected date range.');
     }
 
-    final workbook = _buildWorkbook(rows);
     final rangeLabel = _formatRangeLabel(startDate, endDate);
     final supervisorName = _displayName(supervisor);
+    final workbook = _buildWorkbook(
+      rows,
+      title: 'Agile Performance Report — $supervisorName ($rangeLabel)',
+    );
     final fileName = '${_sanitizeFileName(supervisorName)} - $rangeLabel.xlsx';
     final outputPath = await _saveToDownloads(fileName, workbook);
 
@@ -217,9 +221,14 @@ class AgileExportService {
         continue;
       }
 
-      final workbookBytes = _buildWorkbook(rows);
+      final supervisorDisplay = _displayName(supervisor);
+      final rangeLabel = _formatRangeLabel(startDate, endDate);
+      final workbookBytes = _buildWorkbook(
+        rows,
+        title: 'Agile Performance Report — $supervisorDisplay ($rangeLabel)',
+      );
       final supervisorFileName =
-          '${_sanitizeFileName(_displayName(supervisor))} - ${_formatRangeLabel(startDate, endDate)}.xlsx';
+          '${_sanitizeFileName(supervisorDisplay)} - $rangeLabel.xlsx';
 
       archive.addFile(
         ArchiveFile(supervisorFileName, workbookBytes.length, workbookBytes),
@@ -351,10 +360,19 @@ class AgileExportService {
     return rows;
   }
 
-  Uint8List _buildWorkbook(List<_AgileExportRow> rows) {
+  Uint8List _buildWorkbook(
+    List<_AgileExportRow> rows, {
+    required String title,
+  }) {
     final excel = Excel.createExcel();
-    final sheet = excel['Agile'];
+    const sheetName = 'Agile';
+    ExcelSheetStyler.renameOrCleanDefaultSheet(excel, sheetName);
+    final sheet = excel[sheetName];
 
+    // Row 0: Executive Title Banner (merged across all 13 columns below)
+    sheet.appendRow([TextCellValue(title)]);
+
+    // Row 1: Column Headers
     sheet.appendRow([
       TextCellValue('Date'),
       TextCellValue('Salesman ID'),
@@ -363,13 +381,34 @@ class AgileExportService {
       TextCellValue('First Call'),
       TextCellValue('Last Call'),
       TextCellValue('Route Total Calls'),
-      TextCellValue('Productive Calls Target'),
-      TextCellValue('Actual Productive Calls'),
+      TextCellValue('Prod. Calls Target'),
+      TextCellValue('Actual Prod. Calls'),
+      TextCellValue('Prod. Calls %'),
       TextCellValue('STT Target'),
       TextCellValue('Actual STT'),
+      TextCellValue('STT %'),
     ]);
 
+    var sumRouteCalls = 0;
+    var sumProdTarget = 0;
+    var sumProdActual = 0;
+    var sumSttTarget = 0.0;
+    var sumSttActual = 0.0;
+
     for (final row in rows) {
+      sumRouteCalls += row.routeTotalCalls;
+      sumProdTarget += row.productiveCallsTarget;
+      sumProdActual += row.actualProductiveCalls;
+      sumSttTarget += row.sttTarget;
+      sumSttActual += row.actualStt;
+
+      final prodPct = row.productiveCallsTarget > 0
+          ? '${((row.actualProductiveCalls / row.productiveCallsTarget) * 100).toStringAsFixed(1)}%'
+          : '—';
+      final sttPct = row.sttTarget > 0
+          ? '${((row.actualStt / row.sttTarget) * 100).toStringAsFixed(1)}%'
+          : '—';
+
       sheet.appendRow([
         TextCellValue(row.date),
         TextCellValue(row.salesmanId),
@@ -377,15 +416,76 @@ class AgileExportService {
         TextCellValue(row.salesmanName),
         TextCellValue(row.firstCall),
         TextCellValue(row.lastCall),
-        TextCellValue('${row.routeTotalCalls}'),
-        TextCellValue('${row.productiveCallsTarget}'),
-        TextCellValue('${row.actualProductiveCalls}'),
-        TextCellValue(row.sttTarget.toStringAsFixed(2)),
-        TextCellValue(row.actualStt.toStringAsFixed(2)),
+        IntCellValue(row.routeTotalCalls),
+        IntCellValue(row.productiveCallsTarget),
+        IntCellValue(row.actualProductiveCalls),
+        TextCellValue(prodPct),
+        DoubleCellValue(double.parse(row.sttTarget.toStringAsFixed(2))),
+        DoubleCellValue(double.parse(row.actualStt.toStringAsFixed(2))),
+        TextCellValue(sttPct),
       ]);
     }
 
-    excel.setDefaultSheet('Agile');
+    // Bottom Summary / Totals Row
+    final totalProdPct = sumProdTarget > 0
+        ? '${((sumProdActual / sumProdTarget) * 100).toStringAsFixed(1)}%'
+        : '—';
+    final totalSttPct = sumSttTarget > 0
+        ? '${((sumSttActual / sumSttTarget) * 100).toStringAsFixed(1)}%'
+        : '—';
+    final totalRowIndex = sheet.rows.length;
+    sheet.appendRow([
+      TextCellValue('TOTAL (${rows.length} rows)'),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      TextCellValue(''),
+      IntCellValue(sumRouteCalls),
+      IntCellValue(sumProdTarget),
+      IntCellValue(sumProdActual),
+      TextCellValue(totalProdPct),
+      DoubleCellValue(double.parse(sumSttTarget.toStringAsFixed(2))),
+      DoubleCellValue(double.parse(sumSttActual.toStringAsFixed(2))),
+      TextCellValue(totalSttPct),
+    ]);
+
+    ExcelSheetStyler.styleMergedBannerRow(
+      sheet: sheet,
+      rowIndex: 0,
+      columnCount: 13,
+      text: title,
+      theme: ExcelSheetTheme.indigo,
+      rowHeight: 30,
+      fontSize: 12,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 13,
+      headerRowIndex: 1,
+      totalRowIndex: totalRowIndex,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {0, 2, 4, 5, 9, 12},
+      rightAlignCols: const {6, 7, 8, 10, 11},
+      boldCols: const {2, 3},
+      customColWidths: const {
+        0: 13,
+        1: 22,
+        2: 15,
+        3: 24,
+        4: 12,
+        5: 12,
+        6: 16,
+        7: 17,
+        8: 17,
+        9: 14,
+        10: 15,
+        11: 15,
+        12: 12,
+      },
+    );
+
+    excel.setDefaultSheet(sheetName);
     final bytes = excel.encode();
     if (bytes == null) {
       throw StateError('Unable to generate Agile workbook.');

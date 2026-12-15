@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:excel/excel.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 
 DateTime? _parseGeoDate(dynamic value) {
   if (value == null) return null;
@@ -546,6 +547,16 @@ class GeoHierarchyData {
       TextCellValue('San Isidro'),
       TextCellValue('3110'),
     ]);
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 4,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: const {3},
+      boldCols: const {0},
+      customColWidths: const {0: 22, 1: 22, 2: 24, 3: 13},
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {

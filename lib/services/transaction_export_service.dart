@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
 class SalesmanTransactionExportRecord {
@@ -178,6 +179,64 @@ class TransactionExportService {
         ]);
       }
     }
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: summarySheet,
+      columnCount: 19,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {0, 1, 4, 5, 6, 8, 17, 18},
+      rightAlignCols: const {10, 11, 12, 13, 14, 15, 16},
+      boldCols: const {4, 16},
+      customColWidths: const {
+        0: 13,
+        1: 15,
+        2: 24,
+        3: 18,
+        4: 20,
+        5: 14,
+        6: 16,
+        7: 28,
+        8: 16,
+        9: 34,
+        10: 9,
+        11: 9,
+        12: 9,
+        13: 12,
+        14: 15,
+        15: 13,
+        16: 16,
+        17: 16,
+        18: 16,
+      },
+    );
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: itemizedSheet,
+      columnCount: 15,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.teal,
+      centerAlignCols: const {0, 1, 4, 6, 7, 8, 11, 14},
+      rightAlignCols: const {10, 12, 13},
+      boldCols: const {4, 13},
+      customColWidths: const {
+        0: 13,
+        1: 15,
+        2: 24,
+        3: 18,
+        4: 20,
+        5: 28,
+        6: 10,
+        7: 8,
+        8: 14,
+        9: 36,
+        10: 10,
+        11: 9,
+        12: 14,
+        13: 15,
+        14: 14,
+      },
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {

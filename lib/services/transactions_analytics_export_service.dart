@@ -1,6 +1,7 @@
 import 'package:excel/excel.dart';
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/transactions_analytics_service.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
@@ -59,6 +60,7 @@ class TransactionsAnalyticsExportService {
     ]);
     summary.appendRow([TextCellValue('')]);
 
+    final kpiHeaderRow = summary.rows.length;
     summary.appendRow([
       TextCellValue('KPI Metric'),
       TextCellValue('Value'),
@@ -115,8 +117,10 @@ class TransactionsAnalyticsExportService {
       TextCellValue(snapshot.highestCustomer?.customerName ?? 'N/A'),
       DoubleCellValue(snapshot.highestCustomer?.totalSales ?? 0.0),
     ]);
+    final kpiLastRow = summary.rows.length - 1;
 
     summary.appendRow([TextCellValue('')]);
+    final citiesHeaderRow = summary.rows.length;
     summary.appendRow([
       TextCellValue('Top Cities'),
       TextCellValue('Sales'),
@@ -131,8 +135,10 @@ class TransactionsAnalyticsExportService {
         IntCellValue(c.invoiceCount),
       ]);
     }
+    final citiesLastRow = summary.rows.length - 1;
 
     summary.appendRow([TextCellValue('')]);
+    final customersHeaderRow = summary.rows.length;
     summary.appendRow([
       TextCellValue('Top Customers'),
       TextCellValue('City'),
@@ -149,14 +155,80 @@ class TransactionsAnalyticsExportService {
         IntCellValue(c.invoiceCount),
       ]);
     }
+    final customersLastRow = summary.rows.length - 1;
+
+    // Style Sheet 1: BI Summary
+    ExcelSheetStyler.styleMergedBannerRow(
+      sheet: summary,
+      rowIndex: 0,
+      columnCount: 5,
+      text: 'Transactions BI Analytics Report — ${snapshot.scopeTitle}',
+      theme: ExcelSheetTheme.indigo,
+      rowHeight: 30,
+      fontSize: 12,
+    );
+    ExcelSheetStyler.styleMetaRow(
+      sheet: summary,
+      rowIndex: 1,
+      columnCount: 5,
+      theme: ExcelSheetTheme.indigo,
+      boldCols: const {0},
+    );
+    ExcelSheetStyler.styleMetaRow(
+      sheet: summary,
+      rowIndex: 2,
+      columnCount: 5,
+      theme: ExcelSheetTheme.indigo,
+      boldCols: const {0},
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: summary,
+      columnCount: 3,
+      headerRowIndex: kpiHeaderRow,
+      lastDataRowIndex: kpiLastRow,
+      theme: ExcelSheetTheme.indigo,
+      rightAlignCols: const {1},
+      boldCols: const {0, 1},
+      autoFitColumns: false,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: summary,
+      columnCount: 4,
+      headerRowIndex: citiesHeaderRow,
+      lastDataRowIndex: citiesLastRow,
+      theme: ExcelSheetTheme.teal,
+      rightAlignCols: const {1, 2, 3},
+      boldCols: const {0},
+      autoFitColumns: false,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: summary,
+      columnCount: 5,
+      headerRowIndex: customersHeaderRow,
+      lastDataRowIndex: customersLastRow,
+      theme: ExcelSheetTheme.slateBlue,
+      rightAlignCols: const {3, 4},
+      boldCols: const {0},
+      autoFitColumns: false,
+    );
+    ExcelSheetStyler.autoSizeColumns(
+      sheet: summary,
+      columnCount: 5,
+      startRowIndex: 1,
+      customWidths: const {0: 32, 1: 24, 2: 36, 3: 18, 4: 14},
+    );
 
     // -------------------------------------------------------------------------
     // Sheet 2: Weekly Grids (First/Last Call, STT, Productive Calls)
     // -------------------------------------------------------------------------
     final dayHeaders = snapshot.weekDays.map((d) => _dayHeaderFmt.format(d)).toList();
+    final dayCount = dayHeaders.length;
+    final dayColIndices = {for (var i = 0; i < dayCount; i++) i + 1};
 
     // Section A: First Call & Last Call
+    final secATitleRow = grids.rows.length;
     grids.appendRow([TextCellValue('FIRST CALL & LAST CALL ($weekLabel)')]);
+    final secAHeaderRow = grids.rows.length;
     grids.appendRow([
       TextCellValue('Salesman'),
       for (final h in dayHeaders) TextCellValue(h),
@@ -172,11 +244,14 @@ class TransactionsAnalyticsExportService {
         ),
       ]);
     }
+    final secALastRow = grids.rows.length - 1;
 
     grids.appendRow([TextCellValue('')]);
 
     // Section B: STT (Actual vs Target)
+    final secBTitleRow = grids.rows.length;
     grids.appendRow([TextCellValue('STT — ACTUAL / TARGET ($weekLabel)')]);
+    final secBHeaderRow = grids.rows.length;
     grids.appendRow([
       TextCellValue('Salesman'),
       for (final h in dayHeaders) TextCellValue(h),
@@ -198,11 +273,14 @@ class TransactionsAnalyticsExportService {
         ),
       ]);
     }
+    final secBLastRow = grids.rows.length - 1;
 
     grids.appendRow([TextCellValue('')]);
 
     // Section C: Productive Calls (Actual vs Target)
+    final secCTitleRow = grids.rows.length;
     grids.appendRow([TextCellValue('PRODUCTIVE CALLS — ACTUAL / TARGET ($weekLabel)')]);
+    final secCHeaderRow = grids.rows.length;
     grids.appendRow([
       TextCellValue('Salesman'),
       for (final h in dayHeaders) TextCellValue(h),
@@ -224,6 +302,73 @@ class TransactionsAnalyticsExportService {
         ),
       ]);
     }
+    final secCLastRow = grids.rows.length - 1;
+
+    final secACols = 2 + dayCount;
+    final secBCCols = 4 + dayCount;
+    ExcelSheetStyler.styleSectionHeaderRow(
+      sheet: grids,
+      rowIndex: secATitleRow,
+      columnCount: secACols,
+      theme: ExcelSheetTheme.slateBlue,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: grids,
+      columnCount: secACols,
+      headerRowIndex: secAHeaderRow,
+      lastDataRowIndex: secALastRow,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: {...dayColIndices, dayCount + 1},
+      boldCols: const {0},
+      autoFitColumns: false,
+    );
+    ExcelSheetStyler.styleSectionHeaderRow(
+      sheet: grids,
+      rowIndex: secBTitleRow,
+      columnCount: secBCCols,
+      theme: ExcelSheetTheme.teal,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: grids,
+      columnCount: secBCCols,
+      headerRowIndex: secBHeaderRow,
+      lastDataRowIndex: secBLastRow,
+      theme: ExcelSheetTheme.teal,
+      centerAlignCols: {...dayColIndices, dayCount + 3},
+      rightAlignCols: {dayCount + 1, dayCount + 2},
+      boldCols: {0, dayCount + 1, dayCount + 3},
+      autoFitColumns: false,
+    );
+    ExcelSheetStyler.styleSectionHeaderRow(
+      sheet: grids,
+      rowIndex: secCTitleRow,
+      columnCount: secBCCols,
+      theme: ExcelSheetTheme.indigo,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: grids,
+      columnCount: secBCCols,
+      headerRowIndex: secCHeaderRow,
+      lastDataRowIndex: secCLastRow,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: {...dayColIndices, dayCount + 3},
+      rightAlignCols: {dayCount + 1, dayCount + 2},
+      boldCols: {0, dayCount + 1, dayCount + 3},
+      autoFitColumns: false,
+    );
+    final gridWidths = <int, double>{
+      0: 26,
+      for (var i = 0; i < dayCount; i++) i + 1: 20,
+      dayCount + 1: 18,
+      dayCount + 2: 18,
+      dayCount + 3: 15,
+    };
+    ExcelSheetStyler.autoSizeColumns(
+      sheet: grids,
+      columnCount: secBCCols,
+      startRowIndex: 1,
+      customWidths: gridWidths,
+    );
 
     // -------------------------------------------------------------------------
     // Sheet 3: Barangay Breakdown
@@ -258,6 +403,27 @@ class TransactionsAnalyticsExportService {
             : TextCellValue(''),
       ]);
     }
+    ExcelSheetStyler.styleTableSheet(
+      sheet: brgy,
+      columnCount: 10,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: const {0, 1},
+      rightAlignCols: const {4, 5, 6, 7, 8, 9},
+      boldCols: const {2, 4},
+      customColWidths: const {
+        0: 12,
+        1: 16,
+        2: 24,
+        3: 24,
+        4: 16,
+        5: 16,
+        6: 12,
+        7: 11,
+        8: 14,
+        9: 14,
+      },
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {

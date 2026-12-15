@@ -6,6 +6,7 @@ import 'package:compact_sales_monitoring/models/item_masterdata_model.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/invoice_paginator.dart';
 import 'package:compact_sales_monitoring/services/virtual_printer/sfa_invoice_parser.dart';
@@ -352,6 +353,40 @@ class TransactionImportService {
       ]);
     }
 
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 13,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {0, 1, 2, 5, 6, 9, 12},
+      rightAlignCols: const {8, 10, 11},
+      boldCols: const {1, 11},
+      customColWidths: const {
+        0: 14,
+        1: 20,
+        2: 16,
+        3: 26,
+        4: 32,
+        5: 16,
+        6: 13,
+        7: 34,
+        8: 10,
+        9: 9,
+        10: 13,
+        11: 14,
+        12: 14,
+      },
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: guide,
+      columnCount: 3,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.amber,
+      centerAlignCols: const {1},
+      boldCols: const {0},
+      customColWidths: const {0: 20, 1: 14, 2: 72},
+    );
+
     final encoded = excel.encode();
     if (encoded == null) {
       throw StateError('Failed to generate Transactions Import template.');
@@ -506,6 +541,41 @@ class TransactionImportService {
         TextCellValue(r[2]),
       ]);
     }
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 14,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {0, 1, 2, 3, 6, 7, 10, 13},
+      rightAlignCols: const {9, 11, 12},
+      boldCols: const {0, 2, 12},
+      customColWidths: const {
+        0: 15,
+        1: 14,
+        2: 20,
+        3: 16,
+        4: 26,
+        5: 32,
+        6: 16,
+        7: 13,
+        8: 34,
+        9: 10,
+        10: 9,
+        11: 13,
+        12: 14,
+        13: 14,
+      },
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: guide,
+      columnCount: 3,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.amber,
+      centerAlignCols: const {1},
+      boldCols: const {0},
+      customColWidths: const {0: 20, 1: 14, 2: 72},
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {

@@ -4,6 +4,7 @@ import 'package:excel/excel.dart';
 import 'package:intl/intl.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/export_file_saver/export_file_saver.dart';
 
 enum AgileTargetTemplateType {
@@ -184,6 +185,21 @@ class AgileTargetTemplateService {
       supervisorId: supervisor.uid,
     );
 
+    ExcelSheetStyler.styleMonthlyTargetMatrixSheet(
+      sheet: prodSheet,
+      bannerText:
+          'AGILE TARGET TEMPLATE — MONTHLY DAILY BREAKDOWN ($period)  •  PROD. CALLS TARGET (0–100)  •  Leave cells blank to keep saved targets unchanged (Sundays shaded)',
+      dates: dates,
+      theme: ExcelSheetTheme.indigo,
+    );
+    ExcelSheetStyler.styleMonthlyTargetMatrixSheet(
+      sheet: sttSheet,
+      bannerText:
+          'AGILE TARGET TEMPLATE — MONTHLY DAILY BREAKDOWN ($period)  •  STT TARGET (PHP)  •  Leave cells blank to keep saved targets unchanged (Sundays shaded)',
+      dates: dates,
+      theme: ExcelSheetTheme.teal,
+    );
+
     excel.setDefaultSheet(monthlyProdSheetName);
     final encoded = excel.encode();
     if (encoded == null) {
@@ -243,6 +259,27 @@ class AgileTargetTemplateService {
       supervisorId: supervisor.uid,
     );
 
+    ExcelSheetStyler.styleMergedBannerRow(
+      sheet: sheet,
+      rowIndex: 0,
+      columnCount: 4,
+      text:
+          'AGILE TARGET TEMPLATE — SINGLE-DAY SNAPSHOT ($period)  •  Leave cells blank to keep saved targets unchanged',
+      theme: ExcelSheetTheme.indigo,
+      rowHeight: 30,
+      fontSize: 11,
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 4,
+      headerRowIndex: 1,
+      theme: ExcelSheetTheme.indigo,
+      centerAlignCols: const {0},
+      rightAlignCols: const {2, 3},
+      boldCols: const {0, 1},
+      customColWidths: const {0: 18, 1: 28, 2: 20, 3: 20},
+    );
+
     excel.setDefaultSheet(singleDaySheetName);
     final encoded = excel.encode();
     if (encoded == null) {
@@ -277,6 +314,14 @@ class AgileTargetTemplateService {
         'DO NOT EDIT THIS SHEET. Required for strict Target Template validation.',
       ),
     ]);
+    ExcelSheetStyler.styleTableSheet(
+      sheet: metaSheet,
+      columnCount: 2,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.amber,
+      boldCols: const {0},
+      customColWidths: const {0: 18, 1: 62},
+    );
   }
 
   /// Generates and downloads the Monthly Target Template `.xlsx`.

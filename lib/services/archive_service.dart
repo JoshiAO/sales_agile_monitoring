@@ -9,6 +9,7 @@ import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/storage_service.dart';
 
@@ -388,7 +389,9 @@ class ArchiveService {
     required Map<String, AppUser> usersById,
   }) {
     final excel = Excel.createExcel();
-    final sheet = excel['Routes'];
+    const sheetName = 'Routes';
+    ExcelSheetStyler.renameOrCleanDefaultSheet(excel, sheetName);
+    final sheet = excel[sheetName];
 
     sheet.appendRow([
       TextCellValue('Archive Start'),
@@ -443,7 +446,45 @@ class ArchiveService {
       ]);
     }
 
-    excel.setDefaultSheet('Routes');
+    ExcelSheetStyler.styleMetaRow(
+      sheet: sheet,
+      rowIndex: 0,
+      columnCount: 18,
+      theme: ExcelSheetTheme.slateBlue,
+      boldCols: const {0, 2},
+    );
+    ExcelSheetStyler.styleTableSheet(
+      sheet: sheet,
+      columnCount: 18,
+      headerRowIndex: 1,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: const {0, 2, 6, 9, 14, 15, 16, 17},
+      rightAlignCols: const {7, 8, 10, 11, 12, 13},
+      boldCols: const {1, 2},
+      statusCols: const {14, 15, 16, 17},
+      customColWidths: const {
+        0: 13,
+        1: 24,
+        2: 15,
+        3: 24,
+        4: 26,
+        5: 22,
+        6: 20,
+        7: 14,
+        8: 14,
+        9: 20,
+        10: 14,
+        11: 14,
+        12: 16,
+        13: 13,
+        14: 18,
+        15: 18,
+        16: 18,
+        17: 18,
+      },
+    );
+
+    excel.setDefaultSheet(sheetName);
     final bytes = excel.encode();
     if (bytes == null) {
       throw StateError('Unable to generate archive workbook.');

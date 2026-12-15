@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
+import 'package:compact_sales_monitoring/services/excel_sheet_styler.dart';
 import 'package:compact_sales_monitoring/services/web_downloader.dart';
 
 class SalesmanSiBookletExportRecord {
@@ -316,6 +317,82 @@ class SiBookletExportService {
         ]);
       }
     }
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: subRangesSheet,
+      columnCount: 13,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.slateBlue,
+      centerAlignCols: const {1, 2, 3, 4, 5, 7, 8, 9},
+      rightAlignCols: const {6},
+      boldCols: const {0, 2},
+      statusCols: const {9},
+      customColWidths: const {
+        0: 24,
+        1: 15,
+        2: 18,
+        3: 9,
+        4: 16,
+        5: 16,
+        6: 12,
+        7: 22,
+        8: 16,
+        9: 14,
+        10: 20,
+        11: 20,
+        12: 28,
+      },
+    );
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: summarySheet,
+      columnCount: 16,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.teal,
+      centerAlignCols: const {1, 2, 3, 4, 10, 11, 12, 13},
+      rightAlignCols: const {5, 6, 7, 8, 14, 15},
+      boldCols: const {0, 2},
+      statusCols: const {10},
+      customColWidths: const {
+        0: 24,
+        1: 15,
+        2: 18,
+        3: 13,
+        4: 13,
+        5: 12,
+        6: 12,
+        7: 18,
+        8: 18,
+        9: 24,
+        10: 15,
+        11: 14,
+        12: 18,
+        13: 18,
+        14: 10,
+        15: 13,
+      },
+    );
+
+    ExcelSheetStyler.styleTableSheet(
+      sheet: voidsSheet,
+      columnCount: 10,
+      headerRowIndex: 0,
+      theme: ExcelSheetTheme.rose,
+      centerAlignCols: const {0, 2, 3, 4, 5, 6, 9},
+      boldCols: const {3},
+      customColWidths: const {
+        0: 20,
+        1: 24,
+        2: 15,
+        3: 14,
+        4: 10,
+        5: 18,
+        6: 18,
+        7: 30,
+        8: 20,
+        9: 14,
+      },
+    );
 
     final encoded = excel.encode();
     if (encoded == null) {
