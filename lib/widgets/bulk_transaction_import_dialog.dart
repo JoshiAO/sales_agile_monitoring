@@ -97,6 +97,10 @@ class _BulkTransactionImportDialogState
   ItemMasterdata? _itemMasterdata;
   SiLineConfig _siLineConfig = SiLineConfig.fallback;
   String? _selectedFileName;
+  Uint8List? _selectedFileBytes;
+  Map<String, List<RouteTransaction>> _cachedExistingTxBySalesman = const {};
+  Map<String, SalesmanSiBookletState?> _cachedBookletsBySalesman = const {};
+  bool _overrideExistingSi = false;
   BulkTransactionImportParseResult? _parseResult;
 
   String get _effectiveCompanyId {
@@ -261,10 +265,14 @@ class _BulkTransactionImportDialogState
         itemMasterdata: _itemMasterdata,
         actorUid: widget.actorUid,
         actorName: widget.actorName,
+        overrideExistingSi: _overrideExistingSi,
       );
 
       if (!mounted) return;
       setState(() {
+        _selectedFileBytes = picked!.bytes;
+        _cachedExistingTxBySalesman = existingTxBySalesman;
+        _cachedBookletsBySalesman = bookletsBySalesman;
         _parseResult = parsed;
         _isParsingFile = false;
       });
@@ -277,12 +285,42 @@ class _BulkTransactionImportDialogState
     }
   }
 
+  void _toggleOverrideExistingSi(bool nextVal) {
+    if (_overrideExistingSi == nextVal || _isParsingFile || _isCommitting) {
+      return;
+    }
+    setState(() {
+      _overrideExistingSi = nextVal;
+      _statusError = null;
+      if (_selectedFileBytes != null && _selectedFileName != null) {
+        final linesPerPageBySalesman = <String, int>{
+          for (final s in widget.salesmen)
+            s.uid: _siLineConfig.linesPerPageForBranch(s.branchId),
+        };
+        _parseResult = TransactionImportService.parseBulkImportBytes(
+          bytes: _selectedFileBytes!,
+          fileName: _selectedFileName!,
+          defaultRouteDate: _isoDateFmt.format(_fallbackDate),
+          salesmen: widget.salesmen,
+          existingTransactionsBySalesman: _cachedExistingTxBySalesman,
+          bookletStatesBySalesman: _cachedBookletsBySalesman,
+          linesPerPageBySalesman: linesPerPageBySalesman,
+          defaultLinesPerPage: _siLineConfig.defaultLinesPerPage,
+          itemMasterdata: _itemMasterdata,
+          actorUid: widget.actorUid,
+          actorName: widget.actorName,
+          overrideExistingSi: _overrideExistingSi,
+        );
+      }
+    });
+  }
+
   Future<void> _handleCommitBulkImport() async {
     final res = _parseResult;
-    if (res == null || !res.hasReadyInvoices || _isCommitting) return;
+    if (res == null || !res.hasActionableChanges || _isCommitting) return;
 
     final readyBuckets =
-        res.buckets.where((b) => b.result.hasReadyInvoices).toList();
+        res.buckets.where((b) => b.result.hasActionableChanges).toList();
     setState(() {
       _isCommitting = true;
       _commitCompletedSalesmen = 0;
@@ -300,6 +338,9 @@ class _BulkTransactionImportDialogState
           salesman: bucket.salesman,
           transactions:
               bucket.result.readyInvoices.map((e) => e.transaction).toList(),
+          siOverrideTransactions: bucket.result.siOverrides
+              .map((e) => e.updatedTransaction)
+              .toList(),
           updatedBookletState: bucket.result.updatedBookletState,
           companyId: _effectiveCompanyId,
         );
@@ -513,6 +554,45 @@ class _BulkTransactionImportDialogState
                         fontWeight: FontWeight.w600,
                       ),
                     ),
+                  Tooltip(
+                    message:
+                        'When enabled, existing invoices matched by Salesman Code + Date + Invoice Code with a non-empty SI No. will update their SI numbers without modifying items or GPS.',
+                    child: FilterChip(
+                      selected: _overrideExistingSi,
+                      onSelected: (_isBootstrapping ||
+                              _isParsingFile ||
+                              _isCommitting)
+                          ? null
+                          : _toggleOverrideExistingSi,
+                      avatar: Icon(
+                        Icons.format_list_numbered_rounded,
+                        size: 16,
+                        color: _overrideExistingSi
+                            ? Colors.deepPurple.shade800
+                            : Colors.grey.shade700,
+                      ),
+                      selectedColor: Colors.deepPurple.shade50,
+                      checkmarkColor: Colors.deepPurple.shade800,
+                      side: BorderSide(
+                        color: _overrideExistingSi
+                            ? Colors.deepPurple.shade300
+                            : Colors.grey.shade300,
+                      ),
+                      label: Text(
+                        'Update SI No. on existing invoices',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: _overrideExistingSi
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: _overrideExistingSi
+                              ? Colors.deepPurple.shade900
+                              : Colors.grey.shade800,
+                        ),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -553,7 +633,7 @@ class _BulkTransactionImportDialogState
                     _buildStatPill(
                       icon: Icons.people_alt_outlined,
                       label: 'Matched Salesmen',
-                      value: '${res.readySalesmanCount} / ${res.matchedSalesmanCount}',
+                      value: '${res.actionableSalesmanCount} / ${res.matchedSalesmanCount}',
                       color: Colors.purple.shade700,
                     ),
                     _buildStatPill(
@@ -562,6 +642,13 @@ class _BulkTransactionImportDialogState
                       value: '${res.totalReadyInvoices}',
                       color: Colors.green.shade700,
                     ),
+                    if (res.hasSiOverrides)
+                      _buildStatPill(
+                        icon: Icons.format_list_numbered_rounded,
+                        label: 'SI Overrides',
+                        value: '${res.totalSiOverrides}',
+                        color: Colors.deepPurple.shade700,
+                      ),
                     _buildStatPill(
                       icon: Icons.payments_outlined,
                       label: 'Total Sales',
@@ -695,7 +782,7 @@ class _BulkTransactionImportDialogState
                                 color: Colors.white,
                                 borderRadius: BorderRadius.circular(12),
                                 border: Border.all(
-                                  color: r.hasReadyInvoices
+                                  color: r.hasActionableChanges
                                       ? Colors.purple.shade200
                                       : Colors.grey.shade300,
                                 ),
@@ -741,6 +828,7 @@ class _BulkTransactionImportDialogState
                                   padding: const EdgeInsets.only(top: 4),
                                   child: Text(
                                     '${r.totalReadyInvoices} ready invoice(s) • ₱${_moneyFmt.format(r.totalReadySales)}'
+                                    '${r.hasSiOverrides ? ' • ${r.totalSiOverrides} SI override(s)' : ''}'
                                     '${r.skippedDuplicates.isNotEmpty ? ' • ${r.skippedDuplicates.length} duplicate(s) skipped' : ''}'
                                     ' • Dates: ${datesList.join(', ')}',
                                     style: TextStyle(
@@ -751,6 +839,35 @@ class _BulkTransactionImportDialogState
                                 ),
                                 children: [
                                   const Divider(height: 1),
+                                  for (final ov in r.siOverrides)
+                                    ListTile(
+                                      dense: true,
+                                      leading: Icon(
+                                        Icons.format_list_numbered_rounded,
+                                        color: Colors.deepPurple.shade700,
+                                        size: 18,
+                                      ),
+                                      title: Text(
+                                        '${ov.originalTransaction.invoiceCode} — ${ov.originalTransaction.customerName} (SI Override)',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.deepPurple.shade900,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        'Date: ${ov.originalTransaction.routeDate} • Items & GPS preserved',
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      trailing: Text(
+                                        '${ov.previousSiSummary.isEmpty ? 'Unassigned' : ov.previousSiSummary} → ${ov.newSiSummary}',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w800,
+                                          fontSize: 12.5,
+                                          color: Colors.deepPurple.shade800,
+                                        ),
+                                      ),
+                                    ),
                                   for (final inv in r.readyInvoices)
                                     ListTile(
                                       dense: true,
@@ -841,7 +958,7 @@ class _BulkTransactionImportDialogState
                       foregroundColor: Colors.white,
                     ),
                     onPressed: (res == null ||
-                            !res.hasReadyInvoices ||
+                            !res.hasActionableChanges ||
                             _isCommitting)
                         ? null
                         : _handleCommitBulkImport,
@@ -858,7 +975,15 @@ class _BulkTransactionImportDialogState
                     label: Text(
                       _isCommitting
                           ? 'Importing...'
-                          : 'Import ${res?.totalReadyInvoices ?? 0} Invoice(s) (${res?.readySalesmanCount ?? 0} Salesmen)',
+                          : (res != null &&
+                                  res.hasSiOverrides &&
+                                  !res.hasReadyInvoices
+                              ? 'Apply ${res.totalSiOverrides} SI Override(s) (${res.actionableSalesmanCount} Salesmen)'
+                              : (res != null &&
+                                      res.hasSiOverrides &&
+                                      res.hasReadyInvoices
+                                  ? 'Import ${res.totalReadyInvoices} & Update ${res.totalSiOverrides} SI (${res.actionableSalesmanCount} Salesmen)'
+                                  : 'Import ${res?.totalReadyInvoices ?? 0} Invoice(s) (${res?.readySalesmanCount ?? 0} Salesmen)')),
                     ),
                   ),
                 ],

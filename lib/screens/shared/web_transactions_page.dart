@@ -19,6 +19,7 @@ import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dar
 import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_manager_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/superuser_transaction_override_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/transaction_import_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 
@@ -874,6 +875,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
 
   Widget _buildRightPane(AppUser? activeSalesman) {
     final currentUser = context.read<AuthProvider>().currentUser;
+    final isSuperuser = currentUser?.role == UserRole.superuser;
     final canManageSiBooklets = currentUser != null &&
         (currentUser.role == UserRole.encoder ||
             currentUser.role == UserRole.superuser);
@@ -1113,7 +1115,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content: Text(
-                                'Imported $importedCount transaction(s) for ${_displayName(activeSalesman)}.',
+                                'Applied $importedCount transaction / SI update(s) for ${_displayName(activeSalesman)}.',
                               ),
                             ),
                           );
@@ -1291,8 +1293,30 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           transaction: tx,
                           moneyFormat: _moneyFormat,
                           timeFormat: _timeFormat,
-                          onEditManual:
-                              (canManageSiBooklets && tx.isEditableOnWeb)
+                          onEditManual: isSuperuser
+                              ? () async {
+                                  final messenger = ScaffoldMessenger.of(context);
+                                  final saved =
+                                      await showSuperuserTransactionOverrideDialog(
+                                    context,
+                                    salesman: activeSalesman,
+                                    actor: currentUser!,
+                                    salesmanRoutes: salesmanRoutes,
+                                    allSalesmanTransactions: txs,
+                                    transaction: tx,
+                                  );
+                                  if (saved && mounted) {
+                                    messenger.showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Transaction override saved.',
+                                        ),
+                                      ),
+                                    );
+                                    await _loadData();
+                                  }
+                                }
+                              : (canManageSiBooklets && tx.isEditableOnWeb)
                                   ? () async {
                                       final saved =
                                           await showManualTransactionDialog(
@@ -1313,6 +1337,7 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                                       }
                                     }
                                   : null,
+                          isSuperuserOverrideEdit: isSuperuser,
                           onDeleteManual:
                               (canManageSiBooklets && tx.isEditableOnWeb)
                                   ? () => _confirmDeleteManualTransaction(
@@ -1715,6 +1740,7 @@ class _FullWidthTransactionCard extends StatelessWidget {
   final DateFormat timeFormat;
   final VoidCallback onTap;
   final VoidCallback? onEditManual;
+  final bool isSuperuserOverrideEdit;
   final VoidCallback? onDeleteManual;
 
   const _FullWidthTransactionCard({
@@ -1724,6 +1750,7 @@ class _FullWidthTransactionCard extends StatelessWidget {
     required this.timeFormat,
     required this.onTap,
     this.onEditManual,
+    this.isSuperuserOverrideEdit = false,
     this.onDeleteManual,
   });
 
@@ -1958,12 +1985,18 @@ class _FullWidthTransactionCard extends StatelessWidget {
               const SizedBox(width: 10),
               if (onEditManual != null)
                 IconButton(
-                  tooltip: 'Edit Manual Transaction',
+                  tooltip: isSuperuserOverrideEdit
+                      ? 'Superuser Override Transaction Details'
+                      : 'Edit Manual Transaction',
                   visualDensity: VisualDensity.compact,
                   icon: Icon(
-                    Icons.edit_outlined,
-                    size: 19,
-                    color: Colors.indigo.shade700,
+                    isSuperuserOverrideEdit
+                        ? Icons.edit_note_rounded
+                        : Icons.edit_outlined,
+                    size: isSuperuserOverrideEdit ? 21 : 19,
+                    color: isSuperuserOverrideEdit
+                        ? Colors.deepPurple.shade700
+                        : Colors.indigo.shade700,
                   ),
                   onPressed: onEditManual,
                 ),

@@ -55,9 +55,29 @@ class ImportedTransactionPreview {
   });
 }
 
+/// An existing transaction matched by `(routeDate, invoiceCode)` whose SI
+/// numbering will be overridden from the uploaded spreadsheet without altering
+/// its line items, customer details, or GPS telemetry.
+class ExistingInvoiceSiOverride {
+  final RouteTransaction originalTransaction;
+  final RouteTransaction updatedTransaction;
+  final String previousSiSummary;
+  final String newSiSummary;
+  final int rowNumber;
+
+  const ExistingInvoiceSiOverride({
+    required this.originalTransaction,
+    required this.updatedTransaction,
+    required this.previousSiSummary,
+    required this.newSiSummary,
+    required this.rowNumber,
+  });
+}
+
 /// Complete parse + validation result returned before committing to Firestore.
 class TransactionImportParseResult {
   final List<ImportedTransactionPreview> readyInvoices;
+  final List<ExistingInvoiceSiOverride> siOverrides;
   final List<SkippedDuplicateInvoice> skippedDuplicates;
   final List<ImportRowIssue> errors;
   final SalesmanSiBookletState? updatedBookletState;
@@ -67,6 +87,7 @@ class TransactionImportParseResult {
 
   const TransactionImportParseResult({
     required this.readyInvoices,
+    this.siOverrides = const [],
     required this.skippedDuplicates,
     required this.errors,
     this.updatedBookletState,
@@ -76,6 +97,7 @@ class TransactionImportParseResult {
   });
 
   int get totalReadyInvoices => readyInvoices.length;
+  int get totalSiOverrides => siOverrides.length;
   int get totalReadyLineItems =>
       readyInvoices.fold<int>(0, (s, e) => s + e.transaction.items.length);
   double get totalReadySales => InvoicePaginator.round2(
@@ -90,6 +112,9 @@ class TransactionImportParseResult {
   int get totalMasterdataPricesUsed =>
       readyInvoices.fold<int>(0, (s, e) => s + e.masterdataPricesUsed);
   bool get hasReadyInvoices => readyInvoices.isNotEmpty;
+  bool get hasSiOverrides => siOverrides.isNotEmpty;
+  bool get hasActionableChanges =>
+      readyInvoices.isNotEmpty || siOverrides.isNotEmpty;
 }
 
 /// Per-salesman result bucket produced by bulk multi-salesman Excel/CSV import.
@@ -120,8 +145,12 @@ class BulkTransactionImportParseResult {
   int get matchedSalesmanCount => buckets.length;
   int get readySalesmanCount =>
       buckets.where((b) => b.result.hasReadyInvoices).length;
+  int get actionableSalesmanCount =>
+      buckets.where((b) => b.result.hasActionableChanges).length;
   int get totalReadyInvoices =>
       buckets.fold<int>(0, (s, b) => s + b.result.totalReadyInvoices);
+  int get totalSiOverrides =>
+      buckets.fold<int>(0, (s, b) => s + b.result.totalSiOverrides);
   int get totalReadyLineItems =>
       buckets.fold<int>(0, (s, b) => s + b.result.totalReadyLineItems);
   double get totalReadySales => InvoicePaginator.round2(
@@ -133,6 +162,9 @@ class BulkTransactionImportParseResult {
       globalErrors.length +
       buckets.fold<int>(0, (s, b) => s + b.result.errors.length);
   bool get hasReadyInvoices => totalReadyInvoices > 0;
+  bool get hasSiOverrides => totalSiOverrides > 0;
+  bool get hasActionableChanges =>
+      totalReadyInvoices > 0 || totalSiOverrides > 0;
 }
 
 class _RawImportedLine {
@@ -660,6 +692,7 @@ class TransactionImportService {
     ItemMasterdata? itemMasterdata,
     String? actorUid,
     String? actorName,
+    bool overrideExistingSi = false,
     DateTime? now,
   }) {
     final rows = _decodeSpreadsheetRows(bytes: bytes, fileName: fileName);
@@ -794,6 +827,7 @@ class TransactionImportService {
         existingTransactions: existingTransactionsBySalesman[uid] ?? const [],
         bookletState: bookletStatesBySalesman[uid],
         linesPerPage: linesPerPageBySalesman[uid] ?? defaultLinesPerPage,
+        overrideExistingSi: overrideExistingSi,
         now: now,
       );
       buckets.add(BulkSalesmanImportBucket(salesman: salesman, result: res));
@@ -852,6 +886,7 @@ class TransactionImportService {
     List<RouteTransaction> existingTransactions = const [],
     SalesmanSiBookletState? bookletState,
     int linesPerPage = InvoicePaginator.maxLinesPerPage,
+    bool overrideExistingSi = false,
     DateTime? now,
   }) {
     final rows = _decodeSpreadsheetRows(bytes: bytes, fileName: fileName);
@@ -921,6 +956,7 @@ class TransactionImportService {
       existingTransactions: existingTransactions,
       bookletState: bookletState,
       linesPerPage: linesPerPage,
+      overrideExistingSi: overrideExistingSi,
       now: now,
     );
   }
@@ -950,6 +986,7 @@ class TransactionImportService {
     List<RouteTransaction> existingTransactions = const [],
     SalesmanSiBookletState? bookletState,
     int linesPerPage = InvoicePaginator.maxLinesPerPage,
+    bool overrideExistingSi = false,
     DateTime? now,
   }) {
     final effectiveLinesPerPage =
@@ -963,6 +1000,21 @@ class TransactionImportService {
     final parsedLines = <_RawImportedLine>[];
     final affectedDates = <String>{};
     var totalRowsRead = 0;
+
+    // Lookup existing transactions by `(routeDate, INVOICE_CODE)` so that when
+    // `overrideExistingSi` is enabled we can update SI numbers even from
+    // minimal spreadsheets (Date + Invoice Code + SI No.) without requiring
+    // line item columns.
+    final existingByKey = <String, RouteTransaction>{};
+    for (final tx in existingTransactions) {
+      final inv = tx.invoiceCode.trim().toUpperCase();
+      if (inv.isNotEmpty) {
+        existingByKey['${tx.routeDate.trim()}|$inv'] = tx;
+      }
+    }
+    final existingOverrideOrder = <String>[];
+    final existingOverrideBuckets =
+        <String, ({int firstRow, RouteTransaction tx, String rawSiText, int rowCount})>{};
 
     for (final entry in indexedRows) {
       final row = entry.row;
@@ -1010,6 +1062,29 @@ class TransactionImportService {
             message: 'Missing Invoice Code.',
           ),
         );
+        continue;
+      }
+
+      final invoiceKey = '$routeDate|${invoiceCode.toUpperCase()}';
+      if (overrideExistingSi && existingByKey.containsKey(invoiceKey)) {
+        final rawSiText = cellStr(colSiNo);
+        final prev = existingOverrideBuckets[invoiceKey];
+        if (prev == null) {
+          existingOverrideOrder.add(invoiceKey);
+          existingOverrideBuckets[invoiceKey] = (
+            firstRow: excelRowNo,
+            tx: existingByKey[invoiceKey]!,
+            rawSiText: rawSiText,
+            rowCount: 1,
+          );
+        } else {
+          existingOverrideBuckets[invoiceKey] = (
+            firstRow: prev.firstRow,
+            tx: prev.tx,
+            rawSiText: prev.rawSiText.isNotEmpty ? prev.rawSiText : rawSiText,
+            rowCount: prev.rowCount + 1,
+          );
+        }
         continue;
       }
 
@@ -1159,12 +1234,291 @@ class TransactionImportService {
     };
 
     final readyInvoices = <ImportedTransactionPreview>[];
+    final siOverrides = <ExistingInvoiceSiOverride>[];
     final skippedDuplicates = <SkippedDuplicateInvoice>[];
 
     var workingBookletState = bookletState;
     var bookletMutated = false;
     final workingAllTransactions =
         List<RouteTransaction>.from(existingTransactions);
+
+    // Process SI overrides on existing invoices first (swap-safe two-phase
+    // release + assign so renumbering/shifting multiple invoices in one upload
+    // never triggers false self-collisions).
+    if (overrideExistingSi && existingOverrideOrder.isNotEmpty) {
+      final candidates = <({
+        int rowNumber,
+        RouteTransaction existingTx,
+        List<String> normalizedSis,
+        List<int> numerics,
+      })>[];
+
+      for (final key in existingOverrideOrder) {
+        final bucket = existingOverrideBuckets[key]!;
+        final existingTx = bucket.tx;
+        final rawSiText = bucket.rawSiText.trim();
+        if (rawSiText.isEmpty) {
+          skippedDuplicates.add(
+            SkippedDuplicateInvoice(
+              routeDate: existingTx.routeDate,
+              invoiceCode: existingTx.invoiceCode,
+              customerName: existingTx.customerName,
+              lineItemCount: bucket.rowCount,
+            ),
+          );
+          continue;
+        }
+
+        final parsedSis = parseSiSeriesCell(rawSiText);
+        if (parsedSis == null || parsedSis.isEmpty) {
+          errors.add(
+            ImportRowIssue(
+              rowNumber: bucket.firstRow,
+              invoiceCode: existingTx.invoiceCode,
+              message:
+                  'Invalid SI No. "$rawSiText". Use digits (e.g. 168892 or 168886,168887 or 168886-887).',
+            ),
+          );
+          continue;
+        }
+
+        final expectedPages =
+            existingTx.pageCount > 0 ? existingTx.pageCount : 1;
+        if (parsedSis.length != expectedPages) {
+          errors.add(
+            ImportRowIssue(
+              rowNumber: bucket.firstRow,
+              invoiceCode: existingTx.invoiceCode,
+              message:
+                  'Existing invoice ${existingTx.invoiceCode} has $expectedPages page(s) but SI No. "$rawSiText" lists ${parsedSis.length} SI number(s).',
+            ),
+          );
+          continue;
+        }
+
+        if (workingBookletState == null || !workingBookletState.hasBooklets) {
+          errors.add(
+            ImportRowIssue(
+              rowNumber: bucket.firstRow,
+              invoiceCode: existingTx.invoiceCode,
+              message:
+                  'Cannot override SI No. "$rawSiText": this salesman has no SI booklets configured.',
+            ),
+          );
+          continue;
+        }
+
+        final normalizedSis = <String>[];
+        final numerics = <int>[];
+        final seenInInvoice = <int>{};
+        String? bookletError;
+        for (final s in parsedSis) {
+          final n = int.tryParse(s.trim());
+          if (n == null) {
+            bookletError = 'Invalid SI number "$s".';
+            break;
+          }
+          if (!seenInInvoice.add(n)) {
+            bookletError =
+                'Duplicate SI number "$s" listed across pages of ${existingTx.invoiceCode}.';
+            break;
+          }
+          final booklet =
+              SiSeriesEngine.findBookletContaining(workingBookletState, n);
+          if (booklet == null) {
+            bookletError =
+                'SI number "$s" does not belong to any booklet assigned to this salesman.';
+            break;
+          }
+          normalizedSis.add(booklet.formatValue(n));
+          numerics.add(n);
+        }
+        if (bookletError != null) {
+          errors.add(
+            ImportRowIssue(
+              rowNumber: bucket.firstRow,
+              invoiceCode: existingTx.invoiceCode,
+              message: 'SI No. "$rawSiText" rejected: $bookletError',
+            ),
+          );
+          continue;
+        }
+
+        // Skip cleanly if the existing invoice already has these exact SI numbers.
+        final currentPages = List<String?>.generate(
+          expectedPages,
+          (i) => i < existingTx.pageSiNumbers.length
+              ? existingTx.pageSiNumbers[i]?.trim()
+              : null,
+        );
+        var identical = true;
+        for (var i = 0; i < expectedPages; i++) {
+          final cur = currentPages[i] ?? '';
+          final req = normalizedSis[i];
+          final curNum = int.tryParse(cur);
+          final reqNum = int.tryParse(req);
+          if (cur.isEmpty ||
+              (curNum != null && reqNum != null ? curNum != reqNum : cur != req)) {
+            identical = false;
+            break;
+          }
+        }
+        if (identical) {
+          skippedDuplicates.add(
+            SkippedDuplicateInvoice(
+              routeDate: existingTx.routeDate,
+              invoiceCode: existingTx.invoiceCode,
+              customerName: existingTx.customerName,
+              lineItemCount: bucket.rowCount,
+            ),
+          );
+          continue;
+        }
+
+        candidates.add((
+          rowNumber: bucket.firstRow,
+          existingTx: existingTx,
+          normalizedSis: normalizedSis,
+          numerics: numerics,
+        ));
+      }
+
+      // Fixed-point collision validation so valid swaps/shifts succeed while
+      // collisions against non-overridden invoices, voids, or duplicate rows in
+      // the same file are cleanly rejected without mutating booklets.
+      var surviving = List.of(candidates);
+      var changed = true;
+      while (changed && surviving.isNotEmpty && workingBookletState != null) {
+        changed = false;
+        final survivingIds =
+            surviving.map((c) => c.existingTx.transactionId).toSet();
+        final blocked = <int>{
+          for (final v in workingBookletState.recentVoids)
+            if (v.numericValue > 0) v.numericValue,
+        };
+        for (final tx in workingAllTransactions) {
+          for (final v in tx.voidedSiEntries) {
+            if (v.numericValue > 0) blocked.add(v.numericValue);
+          }
+          if (survivingIds.contains(tx.transactionId)) continue;
+          for (final raw in tx.pageSiNumbers) {
+            final n = int.tryParse(raw?.trim() ?? '');
+            if (n != null) blocked.add(n);
+          }
+        }
+
+        final claimedByBatch = <int, String>{};
+        final nextSurviving = <({
+          int rowNumber,
+          RouteTransaction existingTx,
+          List<String> normalizedSis,
+          List<int> numerics,
+        })>[];
+
+        for (final cand in surviving) {
+          String? collisionMsg;
+          for (var i = 0; i < cand.numerics.length; i++) {
+            final n = cand.numerics[i];
+            final formatted = cand.normalizedSis[i];
+            if (blocked.contains(n)) {
+              collisionMsg =
+                  'SI number "$formatted" is already used by another invoice or voided.';
+              break;
+            }
+            final otherInv = claimedByBatch[n];
+            if (otherInv != null) {
+              collisionMsg =
+                  'SI number "$formatted" is also assigned to invoice $otherInv in this upload.';
+              break;
+            }
+          }
+          if (collisionMsg != null) {
+            errors.add(
+              ImportRowIssue(
+                rowNumber: cand.rowNumber,
+                invoiceCode: cand.existingTx.invoiceCode,
+                message: 'SI override rejected: $collisionMsg',
+              ),
+            );
+            changed = true;
+            continue;
+          }
+          for (final n in cand.numerics) {
+            claimedByBatch[n] = cand.existingTx.invoiceCode;
+          }
+          nextSurviving.add(cand);
+        }
+        surviving = nextSurviving;
+      }
+
+      if (surviving.isNotEmpty && workingBookletState != null) {
+        // Phase 1: release old SIs for all approved overrides
+        final clearedByTxId = <String, RouteTransaction>{};
+        for (final cand in surviving) {
+          final orig = cand.existingTx;
+          if (orig.hasAnySiAssigned) {
+            final rem = SiSeriesEngine.removeSiFromTransaction(
+              state: workingBookletState!,
+              transaction: orig,
+              now: baseTime,
+            );
+            workingBookletState = rem.updatedState;
+            clearedByTxId[orig.transactionId] = rem.updatedTransaction;
+            final idx = workingAllTransactions.indexWhere(
+              (t) => t.transactionId == orig.transactionId,
+            );
+            if (idx >= 0) {
+              workingAllTransactions[idx] = rem.updatedTransaction;
+            }
+          } else {
+            clearedByTxId[orig.transactionId] = orig;
+          }
+        }
+
+        // Phase 2: assign new SIs for all approved overrides
+        for (final cand in surviving) {
+          final orig = cand.existingTx;
+          final cleared = clearedByTxId[orig.transactionId] ?? orig;
+          try {
+            final adj = SiSeriesEngine.adjustTransactionSiManually(
+              state: workingBookletState!,
+              transaction: cleared,
+              newPageSiNumbers: cand.normalizedSis,
+              allSalesmanTransactions: workingAllTransactions,
+              now: baseTime,
+            );
+            final updatedTx = adj.updatedTransaction.copyWith(
+              siRevision: orig.siRevision + 1,
+            );
+            workingBookletState = adj.updatedState;
+            bookletMutated = true;
+            final idx = workingAllTransactions.indexWhere(
+              (t) => t.transactionId == orig.transactionId,
+            );
+            if (idx >= 0) {
+              workingAllTransactions[idx] = updatedTx;
+            }
+            siOverrides.add(
+              ExistingInvoiceSiOverride(
+                originalTransaction: orig,
+                updatedTransaction: updatedTx,
+                previousSiSummary: orig.formattedSiSeriesSummary,
+                newSiSummary: updatedTx.formattedSiSeriesSummary,
+                rowNumber: cand.rowNumber,
+              ),
+            );
+          } catch (e) {
+            errors.add(
+              ImportRowIssue(
+                rowNumber: cand.rowNumber,
+                invoiceCode: orig.invoiceCode,
+                message: 'SI override rejected: $e',
+              ),
+            );
+          }
+        }
+      }
+    }
 
     // Offset seconds slightly per invoice when imported dates lack explicit times
     // so chronological ordering matches row order in Excel.
@@ -1361,6 +1715,7 @@ class TransactionImportService {
 
     return TransactionImportParseResult(
       readyInvoices: List.unmodifiable(readyInvoices),
+      siOverrides: List.unmodifiable(siOverrides),
       skippedDuplicates: List.unmodifiable(skippedDuplicates),
       errors: List.unmodifiable(errors),
       updatedBookletState: bookletMutated ? workingBookletState : null,

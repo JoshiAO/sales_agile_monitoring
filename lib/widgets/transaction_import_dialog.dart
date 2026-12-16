@@ -71,6 +71,9 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
   int _linesPerPage = 9;
 
   String? _selectedFileName;
+  Uint8List? _selectedFileBytes;
+  List<RouteTransaction> _cachedExistingTxs = const [];
+  bool _overrideExistingSi = false;
   TransactionImportParseResult? _parseResult;
 
   String get _effectiveCompanyId {
@@ -194,10 +197,13 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
         existingTransactions: existingTxs,
         bookletState: _bookletState,
         linesPerPage: _linesPerPage,
+        overrideExistingSi: _overrideExistingSi,
       );
 
       if (!mounted) return;
       setState(() {
+        _selectedFileBytes = picked!.bytes;
+        _cachedExistingTxs = existingTxs;
         _parseResult = parsed;
         _isParsingFile = false;
       });
@@ -210,9 +216,35 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
     }
   }
 
+  void _toggleOverrideExistingSi(bool nextVal) {
+    if (_overrideExistingSi == nextVal || _isParsingFile || _isCommitting) {
+      return;
+    }
+    setState(() {
+      _overrideExistingSi = nextVal;
+      _statusError = null;
+      if (_selectedFileBytes != null && _selectedFileName != null) {
+        _parseResult = TransactionImportService.parseImportBytes(
+          bytes: _selectedFileBytes!,
+          fileName: _selectedFileName!,
+          defaultRouteDate: widget.defaultRouteDate,
+          salesRepName: _salesmanLabel.toUpperCase(),
+          salesRepCode: _salesmanCode,
+          actorUid: widget.actorUid,
+          actorName: widget.actorName,
+          itemMasterdata: _itemMasterdata,
+          existingTransactions: _cachedExistingTxs,
+          bookletState: _bookletState,
+          linesPerPage: _linesPerPage,
+          overrideExistingSi: _overrideExistingSi,
+        );
+      }
+    });
+  }
+
   Future<void> _handleCommitImport() async {
     final res = _parseResult;
-    if (res == null || !res.hasReadyInvoices || _isCommitting) return;
+    if (res == null || !res.hasActionableChanges || _isCommitting) return;
 
     setState(() {
       _isCommitting = true;
@@ -223,6 +255,8 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
       final written = await _firestore.importTransactionsAtomic(
         salesman: widget.salesman,
         transactions: res.readyInvoices.map((e) => e.transaction).toList(),
+        siOverrideTransactions:
+            res.siOverrides.map((e) => e.updatedTransaction).toList(),
         updatedBookletState: res.updatedBookletState,
         companyId: _effectiveCompanyId,
       );
@@ -371,6 +405,45 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
                         color: Colors.grey.shade700,
                       ),
                     ),
+                  Tooltip(
+                    message:
+                        'When enabled, existing invoices matched by Date + Invoice Code with a non-empty SI No. will update their SI numbering without changing items or GPS.',
+                    child: FilterChip(
+                      selected: _overrideExistingSi,
+                      onSelected: (_isBootstrapping ||
+                              _isParsingFile ||
+                              _isCommitting)
+                          ? null
+                          : _toggleOverrideExistingSi,
+                      avatar: Icon(
+                        Icons.format_list_numbered_rounded,
+                        size: 16,
+                        color: _overrideExistingSi
+                            ? Colors.deepPurple.shade800
+                            : Colors.grey.shade700,
+                      ),
+                      selectedColor: Colors.deepPurple.shade50,
+                      checkmarkColor: Colors.deepPurple.shade800,
+                      side: BorderSide(
+                        color: _overrideExistingSi
+                            ? Colors.deepPurple.shade300
+                            : Colors.grey.shade300,
+                      ),
+                      label: Text(
+                        'Update SI No. on existing invoices',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: _overrideExistingSi
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: _overrideExistingSi
+                              ? Colors.deepPurple.shade900
+                              : Colors.grey.shade800,
+                        ),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -451,10 +524,15 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
                   Expanded(
                     child: Text(
                       res == null
-                          ? 'Tip: Leave "SI No." blank in Excel to assign SI numbers later via Bulk Edit SI.'
-                          : res.hasReadyInvoices
-                              ? '${res.totalReadyInvoices} invoice(s) across ${res.affectedDates.length} date(s) ready to import.'
-                              : 'No new valid invoices to import.',
+                          ? 'Tip: Leave "SI No." blank to assign later, or enable "Update SI No. on existing invoices" to renumber captured invoices.'
+                          : res.hasActionableChanges
+                              ? '${[
+                                  if (res.hasReadyInvoices)
+                                    '${res.totalReadyInvoices} new invoice(s)',
+                                  if (res.hasSiOverrides)
+                                    '${res.totalSiOverrides} SI override(s)',
+                                ].join(' + ')} across ${res.affectedDates.length} date(s) ready.'
+                              : 'No new valid invoices or SI overrides to apply.',
                       style: TextStyle(
                         fontSize: 12,
                         color: Colors.grey.shade700,
@@ -475,7 +553,7 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
                       foregroundColor: Colors.white,
                     ),
                     onPressed: (res != null &&
-                            res.hasReadyInvoices &&
+                            res.hasActionableChanges &&
                             !_isCommitting &&
                             !_isParsingFile)
                         ? _handleCommitImport
@@ -491,9 +569,13 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
                           )
                         : const Icon(Icons.check_circle_outline, size: 18),
                     label: Text(
-                      res != null && res.hasReadyInvoices
-                          ? 'Import ${res.totalReadyInvoices} Invoice(s)'
-                          : 'Import',
+                      res == null || !res.hasActionableChanges
+                          ? 'Import'
+                          : (res.hasReadyInvoices && res.hasSiOverrides
+                              ? 'Import ${res.totalReadyInvoices} & Update ${res.totalSiOverrides} SI'
+                              : (res.hasSiOverrides
+                                  ? 'Update ${res.totalSiOverrides} SI Override(s)'
+                                  : 'Import ${res.totalReadyInvoices} Invoice(s)')),
                     ),
                   ),
                 ],
@@ -582,6 +664,13 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
               value: '₱${_moneyFmt.format(res.totalReadySales)}',
               color: Colors.teal.shade800,
             ),
+            if (res.hasSiOverrides)
+              _MetricChip(
+                label: 'SI Overrides',
+                value: '${res.totalSiOverrides}',
+                color: Colors.deepPurple.shade700,
+                filled: true,
+              ),
             if (res.skippedDuplicates.isNotEmpty)
               _MetricChip(
                 label: 'Skipped Duplicates',
@@ -688,6 +777,77 @@ class _TransactionImportDialogState extends State<_TransactionImportDialog> {
                       style: TextStyle(
                         fontSize: 11.5,
                         color: Colors.red.shade800,
+                        fontStyle: FontStyle.italic,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+
+        // Existing Invoice SI Overrides
+        if (res.siOverrides.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Container(
+            decoration: BoxDecoration(
+              color: Colors.deepPurple.shade50,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.deepPurple.shade200),
+            ),
+            child: ExpansionTile(
+              initiallyExpanded: true,
+              tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+              childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              leading: Icon(
+                Icons.format_list_numbered_rounded,
+                color: Colors.deepPurple.shade700,
+              ),
+              title: Text(
+                '${res.siOverrides.length} Existing Invoice SI Override(s) (items & GPS preserved)',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.deepPurple.shade900,
+                ),
+              ),
+              children: [
+                for (final ov in res.siOverrides.take(40))
+                  Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${ov.originalTransaction.routeDate}  •  ${ov.originalTransaction.invoiceCode}  •  ${ov.originalTransaction.customerName}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.deepPurple.shade900,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '${ov.previousSiSummary.isEmpty ? 'Unassigned' : ov.previousSiSummary} → ${ov.newSiSummary}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.deepPurple.shade800,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (res.siOverrides.length > 40)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '...and ${res.siOverrides.length - 40} more SI override(s).',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Colors.deepPurple.shade800,
                         fontStyle: FontStyle.italic,
                       ),
                     ),

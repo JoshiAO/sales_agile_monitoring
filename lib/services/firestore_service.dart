@@ -2850,6 +2850,308 @@ class FirestoreService {
     await batch.commit().timeout(const Duration(seconds: 15));
   }
 
+  /// Pure helper for [overrideTransactionAtomic] that updates a single
+  /// transaction in-place inside [rawList] (matching by `transactionId`,
+  /// falling back to original `invoiceCode`), enforcing that the new
+  /// `invoiceCode` does not collide with any other transaction in [rawList].
+  static List<dynamic> applyTransactionOverrideInPlace({
+    required List<dynamic> rawList,
+    required RouteTransaction originalTransaction,
+    required RouteTransaction updatedTransaction,
+    required String targetRouteId,
+  }) {
+    final list = List<dynamic>.from(rawList);
+    final origId = originalTransaction.transactionId.trim();
+    final origInv = originalTransaction.invoiceCode.trim().toUpperCase();
+    final nextInv = updatedTransaction.invoiceCode.trim().toUpperCase();
+
+    var matchedIdx = -1;
+    if (origId.isNotEmpty) {
+      for (var i = 0; i < list.length; i++) {
+        final item = list[i];
+        if (item is Map<String, dynamic> &&
+            (item['transactionId'] as String?)?.trim() == origId) {
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+    if (matchedIdx < 0 && origInv.isNotEmpty) {
+      for (var i = 0; i < list.length; i++) {
+        final item = list[i];
+        if (item is Map<String, dynamic> &&
+            ((item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '') ==
+                origInv) {
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+    if (matchedIdx < 0) {
+      throw StateError(
+        'Transaction "${originalTransaction.invoiceCode}" was not found on its route.',
+      );
+    }
+
+    if (nextInv.isNotEmpty) {
+      for (var i = 0; i < list.length; i++) {
+        if (i == matchedIdx) continue;
+        final item = list[i];
+        if (item is! Map<String, dynamic>) continue;
+        final otherInv =
+            (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+        if (otherInv == nextInv) {
+          throw StateError(
+            'Invoice Code "${updatedTransaction.invoiceCode}" already exists on ${updatedTransaction.routeDate}.',
+          );
+        }
+      }
+    }
+
+    list[matchedIdx] = updatedTransaction
+        .copyWith(uploadedRouteId: targetRouteId)
+        .toFirestoreMap();
+    return _deduplicateRawTransactionMaps(list);
+  }
+
+  /// Superuser atomic override: updates every editable attribute of any
+  /// transaction (SFA-captured, manual, or imported) in-place by
+  /// `transactionId`, atomically moving it to another route document if
+  /// `routeDate` changed, and syncing `si_booklets/{salesmanId}` +
+  /// `si_booklet_registry/{companyId}` when SI assignments changed.
+  Future<void> overrideTransactionAtomic({
+    required AppUser salesman,
+    required RouteTransaction originalTransaction,
+    required RouteTransaction updatedTransaction,
+    String? originalRouteId,
+    String? companyId,
+    SalesmanSiBookletState? updatedBookletState,
+  }) async {
+    final db = _firebaseService.firestore;
+    final effectiveCompanyId = (companyId?.trim().isNotEmpty == true)
+        ? companyId!.trim()
+        : (salesman.companyId?.trim() ?? '');
+    final salesmanName = (salesman.name?.trim().isNotEmpty == true)
+        ? salesman.name!.trim()
+        : salesman.email;
+
+    // 1. Locate source route document containing originalTransaction
+    DocumentReference<Map<String, dynamic>>? sourceRouteRef;
+    Map<String, dynamic>? sourceRouteData;
+
+    final candidateIds = <String>{
+      if (originalRouteId != null && originalRouteId.trim().isNotEmpty)
+        originalRouteId.trim(),
+      if (originalTransaction.uploadedRouteId != null &&
+          originalTransaction.uploadedRouteId!.trim().isNotEmpty)
+        originalTransaction.uploadedRouteId!.trim(),
+    };
+
+    for (final candidateId in candidateIds) {
+      final ref = db.collection('routes').doc(candidateId);
+      final snap = await ref.get();
+      if (snap.exists && snap.data() != null) {
+        final rawTxs = (snap.data()!['transactions'] as List<dynamic>?) ?? const [];
+        final hasMatch = rawTxs.any((item) {
+          if (item is! Map<String, dynamic>) return false;
+          final id = (item['transactionId'] as String?)?.trim() ?? '';
+          final inv =
+              (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+          return (originalTransaction.transactionId.trim().isNotEmpty &&
+                  id == originalTransaction.transactionId.trim()) ||
+              (originalTransaction.invoiceCode.trim().isNotEmpty &&
+                  inv == originalTransaction.invoiceCode.trim().toUpperCase());
+        });
+        if (hasMatch) {
+          sourceRouteRef = ref;
+          sourceRouteData = snap.data();
+          break;
+        }
+      }
+    }
+
+    if (sourceRouteRef == null) {
+      final query = await db
+          .collection('routes')
+          .where('salesmanId', isEqualTo: salesman.uid)
+          .where('date', isEqualTo: originalTransaction.routeDate)
+          .get();
+      for (final doc in query.docs) {
+        final rawTxs = (doc.data()['transactions'] as List<dynamic>?) ?? const [];
+        final hasMatch = rawTxs.any((item) {
+          if (item is! Map<String, dynamic>) return false;
+          final id = (item['transactionId'] as String?)?.trim() ?? '';
+          final inv =
+              (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+          return (originalTransaction.transactionId.trim().isNotEmpty &&
+                  id == originalTransaction.transactionId.trim()) ||
+              (originalTransaction.invoiceCode.trim().isNotEmpty &&
+                  inv == originalTransaction.invoiceCode.trim().toUpperCase());
+        });
+        if (hasMatch) {
+          sourceRouteRef = doc.reference;
+          sourceRouteData = doc.data();
+          break;
+        }
+      }
+    }
+
+    if (sourceRouteRef == null || sourceRouteData == null) {
+      throw StateError(
+        'Unable to locate the source route document for ${originalTransaction.invoiceCode}.',
+      );
+    }
+
+    final sourceRawList = List<dynamic>.from(
+      (sourceRouteData['transactions'] as List<dynamic>?) ?? const [],
+    );
+
+    final batch = db.batch();
+    final sameDate =
+        originalTransaction.routeDate.trim() == updatedTransaction.routeDate.trim();
+
+    if (sameDate) {
+      final nextList = applyTransactionOverrideInPlace(
+        rawList: sourceRawList,
+        originalTransaction: originalTransaction,
+        updatedTransaction: updatedTransaction,
+        targetRouteId: sourceRouteRef.id,
+      );
+      batch.update(sourceRouteRef, {'transactions': nextList});
+    } else {
+      // Remove from source route document
+      final origId = originalTransaction.transactionId.trim();
+      final origInv = originalTransaction.invoiceCode.trim().toUpperCase();
+      final remainingSource = <dynamic>[];
+      var removed = false;
+      for (final item in sourceRawList) {
+        if (!removed && item is Map<String, dynamic>) {
+          final id = (item['transactionId'] as String?)?.trim() ?? '';
+          final inv =
+              (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+          if ((origId.isNotEmpty && id == origId) ||
+              (origId.isEmpty && origInv.isNotEmpty && inv == origInv)) {
+            removed = true;
+            continue;
+          }
+        }
+        remainingSource.add(item);
+      }
+      if (!removed) {
+        throw StateError(
+          'Transaction "${originalTransaction.invoiceCode}" was not found on its source route.',
+        );
+      }
+      batch.update(sourceRouteRef, {'transactions': remainingSource});
+
+      // Move into target route document (or auto-create lightweight route doc)
+      final targetQuery = await db
+          .collection('routes')
+          .where('salesmanId', isEqualTo: salesman.uid)
+          .where('date', isEqualTo: updatedTransaction.routeDate)
+          .limit(1)
+          .get();
+
+      if (targetQuery.docs.isEmpty) {
+        final newRouteRef = db.collection('routes').doc();
+        final movedTxMap = updatedTransaction
+            .copyWith(uploadedRouteId: newRouteRef.id)
+            .toFirestoreMap();
+        final emptyPoint = {
+          'lat': 0.0,
+          'lon': 0.0,
+          'imageUrl': '',
+          'timestamp': Timestamp.fromDate(updatedTransaction.capturedAt),
+        };
+        batch.set(newRouteRef, {
+          'salesmanId': salesman.uid,
+          'supervisorId': salesman.supervisorId ?? '',
+          if (effectiveCompanyId.isNotEmpty) 'company_ID': effectiveCompanyId,
+          'date': updatedTransaction.routeDate,
+          'hasFirstCall': false,
+          'hasLastCall': false,
+          'first': emptyPoint,
+          'last': emptyPoint,
+          'firstRetakeRequested': false,
+          'firstRetakeApproved': false,
+          'lastRetakeRequested': false,
+          'lastRetakeApproved': false,
+          'checkpoints': const <dynamic>[],
+          'transactions': [movedTxMap],
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      } else {
+        final targetDoc = targetQuery.docs.first;
+        final targetRef = targetDoc.reference;
+        final targetRawList = List<dynamic>.from(
+          (targetDoc.data()['transactions'] as List<dynamic>?) ?? const [],
+        );
+        final nextInv = updatedTransaction.invoiceCode.trim().toUpperCase();
+        if (nextInv.isNotEmpty) {
+          for (final item in targetRawList) {
+            if (item is! Map<String, dynamic>) continue;
+            final otherId = (item['transactionId'] as String?)?.trim() ?? '';
+            final otherInv =
+                (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+            if (otherInv == nextInv && otherId != origId) {
+              throw StateError(
+                'Invoice Code "${updatedTransaction.invoiceCode}" already exists on ${updatedTransaction.routeDate}.',
+              );
+            }
+          }
+        }
+        targetRawList.add(
+          updatedTransaction
+              .copyWith(uploadedRouteId: targetRef.id)
+              .toFirestoreMap(),
+        );
+        batch.update(targetRef, {
+          'transactions': _deduplicateRawTransactionMaps(targetRawList),
+        });
+      }
+    }
+
+    if (updatedBookletState != null) {
+      final bookletRef = db.collection('si_booklets').doc(salesman.uid);
+      batch.set(bookletRef, updatedBookletState.toFirestoreMap());
+
+      if (effectiveCompanyId.isNotEmpty) {
+        final registryRef = db
+            .collection('si_booklet_registry')
+            .doc(effectiveCompanyId);
+        final regSnap = await registryRef.get();
+        if (regSnap.exists && regSnap.data() != null) {
+          final reg = CompanySiRegistry.fromMap(
+            regSnap.data()!,
+            companyId: effectiveCompanyId,
+          );
+          final updatedEntries = Map<String, SiRegistryEntry>.from(reg.entries);
+          for (final b in updatedBookletState.booklets) {
+            updatedEntries[b.id] = SiRegistryEntry(
+              bookletId: b.id,
+              salesmanId: salesman.uid,
+              salesmanName: salesmanName,
+              startNumber: b.startNumber,
+              endNumber: b.endNumber,
+              padWidth: b.padWidth,
+              nextNumber: b.nextNumber,
+              isRetrieved: b.isRetrieved,
+            );
+          }
+          batch.set(
+            registryRef,
+            CompanySiRegistry(
+              companyId: effectiveCompanyId,
+              entries: updatedEntries,
+            ).toFirestoreMap(),
+          );
+        }
+      }
+    }
+
+    await batch.commit().timeout(const Duration(seconds: 15));
+  }
+
   /// Atomically deletes a manually encoded transaction from `routes/{routeId}`
   /// and releases any assigned SI numbers back into `si_booklets/{salesmanId}`
   /// and `si_booklet_registry/{companyId}`.
@@ -2983,10 +3285,11 @@ class FirestoreService {
   Future<int> importTransactionsAtomic({
     required AppUser salesman,
     required List<RouteTransaction> transactions,
+    List<RouteTransaction> siOverrideTransactions = const [],
     SalesmanSiBookletState? updatedBookletState,
     String? companyId,
   }) async {
-    if (transactions.isEmpty) return 0;
+    if (transactions.isEmpty && siOverrideTransactions.isEmpty) return 0;
     final db = _firebaseService.firestore;
     final effectiveCompanyId = (companyId?.trim().isNotEmpty == true)
         ? companyId!.trim()
@@ -2995,17 +3298,25 @@ class FirestoreService {
         ? salesman.name!.trim()
         : salesman.email;
 
-    final byDate = <String, List<RouteTransaction>>{};
+    final newByDate = <String, List<RouteTransaction>>{};
     for (final tx in transactions) {
-      byDate.putIfAbsent(tx.routeDate, () => <RouteTransaction>[]).add(tx);
+      newByDate.putIfAbsent(tx.routeDate, () => <RouteTransaction>[]).add(tx);
     }
+    final overridesByDate = <String, List<RouteTransaction>>{};
+    for (final tx in siOverrideTransactions) {
+      overridesByDate
+          .putIfAbsent(tx.routeDate, () => <RouteTransaction>[])
+          .add(tx);
+    }
+    final allDates = <String>{...newByDate.keys, ...overridesByDate.keys};
 
     final batch = db.batch();
     var writtenCount = 0;
 
-    for (final entry in byDate.entries) {
-      final routeDate = entry.key;
-      final incoming = entry.value;
+    for (final routeDate in allDates) {
+      final incoming = newByDate[routeDate] ?? const <RouteTransaction>[];
+      final overrides =
+          overridesByDate[routeDate] ?? const <RouteTransaction>[];
 
       final existingSnap = await db
           .collection('routes')
@@ -3015,6 +3326,7 @@ class FirestoreService {
           .get();
 
       if (existingSnap.docs.isEmpty) {
+        if (incoming.isEmpty) continue;
         final newRouteRef = db.collection('routes').doc();
         final txMaps = incoming
             .map((t) => t.copyWith(uploadedRouteId: newRouteRef.id).toFirestoreMap())
@@ -3052,6 +3364,54 @@ class FirestoreService {
         final rawList = List<dynamic>.from(
           (existingDoc.data()['transactions'] as List<dynamic>?) ?? const [],
         );
+
+        var modifiedForDate = false;
+
+        // 1. Apply SI-only overrides on existing transactions in-place
+        for (final ov in overrides) {
+          final targetId = ov.transactionId.trim();
+          final targetInv = ov.invoiceCode.trim().toUpperCase();
+          var matchedIdx = -1;
+          for (var i = 0; i < rawList.length; i++) {
+            final item = rawList[i];
+            if (item is! Map<String, dynamic>) continue;
+            final itemId = (item['transactionId'] as String?)?.trim() ?? '';
+            if (targetId.isNotEmpty && itemId == targetId) {
+              matchedIdx = i;
+              break;
+            }
+          }
+          if (matchedIdx < 0 && targetInv.isNotEmpty) {
+            for (var i = 0; i < rawList.length; i++) {
+              final item = rawList[i];
+              if (item is! Map<String, dynamic>) continue;
+              final itemInv =
+                  (item['invoiceCode'] as String?)?.trim().toUpperCase() ?? '';
+              if (itemInv == targetInv) {
+                matchedIdx = i;
+                break;
+              }
+            }
+          }
+          if (matchedIdx >= 0) {
+            final updatedMap =
+                Map<String, dynamic>.from(rawList[matchedIdx] as Map<String, dynamic>);
+            if (ov.pageSiNumbers.isNotEmpty) {
+              updatedMap['pageSiNumbers'] = ov.pageSiNumbers;
+            } else {
+              updatedMap.remove('pageSiNumbers');
+            }
+            if (ov.siRevision > 0) {
+              updatedMap['siRevision'] = ov.siRevision;
+            }
+            updatedMap.remove('siConflict');
+            rawList[matchedIdx] = updatedMap;
+            modifiedForDate = true;
+            writtenCount++;
+          }
+        }
+
+        // 2. Append brand-new invoices (skipping any existing invoiceCode)
         final existingInvoiceCodes = <String>{};
         for (final item in rawList) {
           if (item is Map<String, dynamic>) {
@@ -3060,7 +3420,6 @@ class FirestoreService {
           }
         }
 
-        var addedForDate = 0;
         for (final tx in incoming) {
           final invKey = tx.invoiceCode.trim().toUpperCase();
           if (invKey.isNotEmpty && existingInvoiceCodes.contains(invKey)) {
@@ -3070,10 +3429,10 @@ class FirestoreService {
           rawList.add(
             tx.copyWith(uploadedRouteId: routeRef.id).toFirestoreMap(),
           );
-          addedForDate++;
+          modifiedForDate = true;
           writtenCount++;
         }
-        if (addedForDate > 0) {
+        if (modifiedForDate) {
           batch.update(routeRef, {
             'transactions': _deduplicateRawTransactionMaps(rawList),
           });
