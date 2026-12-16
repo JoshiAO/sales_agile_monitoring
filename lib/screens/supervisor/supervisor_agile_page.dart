@@ -265,7 +265,16 @@ class _SupervisorAgilePageState extends State<SupervisorAgilePage> {
 
     setState(() => _isSavingTargets = true);
     try {
-      final targets = data.team
+      final dirtySalesmen = data.team.where((salesman) {
+        final saved = data.targetsBySalesman[salesman.uid];
+        return _isProductiveDirty(salesman.uid, saved) ||
+            _isSttDirty(salesman.uid, saved);
+      }).toList();
+
+      final salesmenToSave =
+          dirtySalesmen.isNotEmpty ? dirtySalesmen : data.team;
+
+      final targets = salesmenToSave
           .map(
             (salesman) => AgileTarget(
               salesmanId: salesman.uid,

@@ -413,7 +413,6 @@ service cloud.firestore {
       allow update: if isActiveUser() && (
         isSuperuserOrManager() ||
         (isSupervisor() &&
-          resource.data.supervisorId == request.auth.uid &&
           request.resource.data.supervisorId == request.auth.uid &&
           request.resource.data.salesmanId == resource.data.salesmanId &&
           isSupervisorOf(request.resource.data.salesmanId))

@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/services/agile_target_template_service.dart';
+import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/widgets/agile_target_manager_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/dashboard_card_theme.dart';
 
@@ -415,6 +416,39 @@ void main() {
           find.text('Download per-supervisor reports (.zip).'),
           findsOneWidget,
         );
+      },
+    );
+
+    test(
+      'FirestoreService.chunkAgileTargetsForBatches caps distinct salesmen per WriteBatch to <= 6 for security-rule safety',
+      () {
+        // 10 salesmen x 31 days = 310 targets (interleaved by date like a monthly import)
+        final targets = <AgileTarget>[];
+        for (var day = 1; day <= 31; day++) {
+          final dateStr = '2026-12-${day.toString().padLeft(2, '0')}';
+          for (var s = 1; s <= 10; s++) {
+            targets.add(
+              AgileTarget(
+                salesmanId: 'sm-$s',
+                supervisorId: 'sup-1',
+                date: dateStr,
+                productiveCallsTarget: 25,
+                sttTarget: 20000.0,
+              ),
+            );
+          }
+        }
+
+        final chunks = FirestoreService.chunkAgileTargetsForBatches(targets);
+        expect(chunks.length, 2); // 6 salesmen (186 docs) + 4 salesmen (124 docs)
+        final totalDocs = chunks.fold<int>(0, (sum, c) => sum + c.length);
+        expect(totalDocs, 310);
+
+        for (final chunk in chunks) {
+          final uniqueSalesmen = chunk.map((t) => t.salesmanId).toSet();
+          expect(uniqueSalesmen.length, lessThanOrEqualTo(6));
+          expect(chunk.length, lessThanOrEqualTo(400));
+        }
       },
     );
   });

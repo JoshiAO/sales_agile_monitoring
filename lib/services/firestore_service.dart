@@ -977,16 +977,67 @@ class FirestoreService {
         }, SetOptions(merge: true));
   }
 
+  /// Groups [targets] into Firestore `WriteBatch` chunks that stay strictly
+  /// under both the 500-write batch limit (`<= 400`) and Firestore Security
+  /// Rules' 20-`get()/exists()` limit per batch (`<= 6` distinct `salesmanId`s
+  /// per batch, since `isSupervisorOf(salesmanId)` reads `users/{salesmanId}`).
+  @visibleForTesting
+  static List<List<AgileTarget>> chunkAgileTargetsForBatches(
+    List<AgileTarget> targets, {
+    int maxOpsPerBatch = 400,
+    int maxDistinctSalesmenPerBatch = 6,
+  }) {
+    if (targets.isEmpty) return const [];
+
+    // Group by salesmanId first so all days for one salesman share a single
+    // cached security-rule `users/{salesmanId}` read inside the same batch.
+    final grouped = <String, List<AgileTarget>>{};
+    for (final target in targets) {
+      grouped.putIfAbsent(target.salesmanId, () => <AgileTarget>[]).add(target);
+    }
+
+    final chunks = <List<AgileTarget>>[];
+    var currentChunk = <AgileTarget>[];
+    var currentSalesmenCount = 0;
+
+    for (final entry in grouped.entries) {
+      final salesmanTargets = entry.value;
+      var offset = 0;
+      while (offset < salesmanTargets.length) {
+        final remainingInChunk = maxOpsPerBatch - currentChunk.length;
+        if (currentChunk.isNotEmpty &&
+            (currentSalesmenCount >= maxDistinctSalesmenPerBatch ||
+                remainingInChunk <= 0)) {
+          chunks.add(currentChunk);
+          currentChunk = <AgileTarget>[];
+          currentSalesmenCount = 0;
+        }
+
+        final take = min(
+          maxOpsPerBatch - currentChunk.length,
+          salesmanTargets.length - offset,
+        );
+        currentChunk.addAll(salesmanTargets.sublist(offset, offset + take));
+        currentSalesmenCount++;
+        offset += take;
+      }
+    }
+
+    if (currentChunk.isNotEmpty) {
+      chunks.add(currentChunk);
+    }
+    return chunks;
+  }
+
   /// Batch-upserts multiple [AgileTarget] documents in Firestore `WriteBatch`
-  /// chunks (max 400 ops per batch) for fast monthly/daily template imports.
+  /// chunks safe for Firestore Security Rules' per-batch `get()/exists()` cap.
   Future<void> batchUpsertAgileTargets(List<AgileTarget> targets) async {
     if (targets.isEmpty) return;
 
     final collection = _firebaseService.firestore.collection('agile_targets');
-    const chunkSize = 400;
+    final chunks = chunkAgileTargetsForBatches(targets);
 
-    for (var i = 0; i < targets.length; i += chunkSize) {
-      final chunk = targets.sublist(i, min(i + chunkSize, targets.length));
+    for (final chunk in chunks) {
       final batch = _firebaseService.firestore.batch();
       for (final target in chunk) {
         final docId = _agileDocId(
