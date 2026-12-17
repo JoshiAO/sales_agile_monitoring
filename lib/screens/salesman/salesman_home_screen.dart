@@ -19,11 +19,14 @@ import 'package:qr/qr.dart';
 import 'package:saver_gallery/saver_gallery.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:compact_sales_monitoring/constants/app_constants.dart';
 import 'package:compact_sales_monitoring/models/agile_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
+import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/providers/version_provider.dart';
 import 'package:compact_sales_monitoring/screens/salesman/permission_settings_screen.dart';
+import 'package:compact_sales_monitoring/screens/salesman/salesman_booklet_settings_screen.dart';
 import 'package:compact_sales_monitoring/screens/salesman/salesman_debug_screen.dart';
 import 'package:compact_sales_monitoring/screens/salesman/camera_screen.dart';
 import 'package:compact_sales_monitoring/services/checkpoint_queue_service.dart';
@@ -31,6 +34,7 @@ import 'package:compact_sales_monitoring/services/device_permissions_service.dar
 import 'package:compact_sales_monitoring/services/location_service.dart';
 import 'package:compact_sales_monitoring/services/storage_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/telemetry_service.dart';
 import 'package:compact_sales_monitoring/services/background_location_service.dart';
@@ -42,6 +46,7 @@ import 'package:compact_sales_monitoring/services/transaction_storage_service.da
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/screens/troubleshooting_screen.dart';
 import 'package:compact_sales_monitoring/widgets/offline_rescue_sheet.dart';
+import 'package:compact_sales_monitoring/widgets/salesman_call_booklet_card.dart';
 import 'package:compact_sales_monitoring/widgets/salesman_daily_target_card.dart';
 import 'package:compact_sales_monitoring/widgets/user_avatar.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
@@ -90,6 +95,10 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
   bool _isLoadingTarget = true;
   int? _vanActualProductiveCalls;
   double? _vanActualStt;
+  SalesmanSiBookletState? _siBookletState;
+  DateTime? _siBookletLastSyncedAt;
+  bool _isLoadingSiBooklets = true;
+  bool _isSyncingSiBooklets = false;
   StreamSubscription<geo.Position>? _locationSubscription;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   StreamSubscription<OfflineRescueProgress>? _rescueProgressSubscription;
@@ -1023,9 +1032,79 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
     });
   }
 
+  Future<void> _loadSiBookletCardState() async {
+    final user = context.read<AuthProvider>().currentUser;
+    if (user == null || user.isBooking || !AppConstants.enableTransactionsFeature) {
+      if (mounted) setState(() => _isLoadingSiBooklets = false);
+      return;
+    }
+    try {
+      final bookletStorage = SiBookletStorageService();
+      final localState = await bookletStorage.getBookletState(user.uid);
+      final lastSynced = await bookletStorage.getLastSyncedAt(user.uid);
+      if (!mounted) return;
+      setState(() {
+        _siBookletState = localState;
+        _siBookletLastSyncedAt = lastSynced;
+        _isLoadingSiBooklets = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingSiBooklets = false);
+    }
+  }
+
+  Future<void> _handleSyncSiBookletsFromCallPage() async {
+    if (_isSyncingSiBooklets) return;
+    final user = context.read<AuthProvider>().currentUser;
+    if (user == null) return;
+    setState(() => _isSyncingSiBooklets = true);
+    try {
+      final res = await TransactionSyncService().syncBookletsBidirectional(
+        user.uid,
+        companyId: user.companyId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _siBookletState = res.state;
+        _siBookletLastSyncedAt = res.lastSyncedAt;
+        _isSyncingSiBooklets = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res.online
+                ? 'SI booklets synced (${res.state.booklets.length} booklet${res.state.booklets.length == 1 ? '' : 's'}, ${res.state.totalRemainingPages} page${res.state.totalRemainingPages == 1 ? '' : 's'} left).'
+                : 'Offline — showing locally cached SI booklets.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSyncingSiBooklets = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Booklet sync failed: $e')),
+      );
+    }
+  }
+
+  Future<void> _openSiBookletSettingsFromCallPage() async {
+    await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => SalesmanBookletSettingsScreen(
+          initialBookletState: _siBookletState,
+          initialLastSyncedAt: _siBookletLastSyncedAt,
+        ),
+      ),
+    );
+    if (mounted) {
+      await _loadSiBookletCardState();
+    }
+  }
+
   Future<void> _loadTodayRoute() async {
     if (!mounted) return;
     unawaited(_loadTodayTarget());
+    unawaited(_loadSiBookletCardState());
     final authProvider = context.read<AuthProvider>();
     final user = authProvider.currentUser;
 
@@ -2927,6 +3006,20 @@ class _SalesmanHomeScreenState extends State<SalesmanHomeScreen>
                   canTakeFirstCall: canTakeFirstCall,
                   canTakeLastCall: canTakeLastCall,
                 ),
+
+                if (AppConstants.enableTransactionsFeature &&
+                    currentUser != null &&
+                    !currentUser.isBooking) ...[
+                  const SizedBox(height: 20),
+                  SalesmanCallBookletCard(
+                    bookletState: _siBookletState,
+                    lastSyncedAt: _siBookletLastSyncedAt,
+                    isLoading: _isLoadingSiBooklets,
+                    isSyncing: _isSyncingSiBooklets,
+                    onSyncNow: _handleSyncSiBookletsFromCallPage,
+                    onOpenSettings: _openSiBookletSettingsFromCallPage,
+                  ),
+                ],
 
                 const SizedBox(height: 28),
 

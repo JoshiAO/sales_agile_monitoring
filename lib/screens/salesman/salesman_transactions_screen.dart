@@ -9,14 +9,17 @@ import 'package:compact_sales_monitoring/constants/app_constants.dart';
 import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
+import 'package:compact_sales_monitoring/screens/salesman/salesman_booklet_settings_screen.dart';
 import 'package:compact_sales_monitoring/services/daily_invoice_pdf_service.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
 import 'package:compact_sales_monitoring/services/item_masterdata_service.dart';
 import 'package:compact_sales_monitoring/services/offline_rescue_sync_service.dart';
+import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
 import 'package:compact_sales_monitoring/services/si_line_config_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/widgets/sales_invoice_viewer.dart';
+import 'package:compact_sales_monitoring/widgets/salesman_si_wheel_overlay.dart';
 import 'package:compact_sales_monitoring/widgets/device_activation_banner.dart';
 
 class SalesmanTransactionsScreen extends StatefulWidget {
@@ -43,10 +46,13 @@ class _SalesmanTransactionsScreenState extends State<SalesmanTransactionsScreen>
 
   final TransactionStorageService _storage = TransactionStorageService();
   final TransactionSyncService _syncService = TransactionSyncService();
+  final SiBookletStorageService _bookletStorage = SiBookletStorageService();
   final FirestoreService _firestore = FirestoreService();
 
   List<RouteTransaction> _transactions = const [];
+  List<RouteTransaction> _otherDatePending = const [];
   SalesmanSiBookletState? _bookletState;
+  DateTime? _lastBookletSyncedAt;
   bool _isLoading = true;
   bool _isSyncing = false;
   bool _isOpeningPdf = false;
@@ -158,12 +164,106 @@ class _SalesmanTransactionsScreenState extends State<SalesmanTransactionsScreen>
     }
 
     if (!mounted || gen != _loadGeneration) return;
+    final lastSyncedAt = user != null
+        ? await _bookletStorage.getLastSyncedAt(user.uid)
+        : null;
+    final allPending = await _storage.getAllPendingTransactions();
+    final otherDatePending = allPending
+        .where((t) => t.routeDate != todayStr)
+        .toList(growable: false);
+    if (!mounted || gen != _loadGeneration) return;
     setState(() {
       _transactions = merged;
+      _otherDatePending = otherDatePending;
       _bookletState = refreshedBooklets ?? _bookletState;
+      _lastBookletSyncedAt = lastSyncedAt;
       _isLoading = false;
     });
     widget.onPendingCountChanged?.call();
+  }
+
+  Future<void> _moveOtherDatePendingToToday(RouteTransaction tx) async {
+    final todayStr = _todayDateStr;
+    await _storage.movePendingTransactionToDate(
+      transaction: tx,
+      targetRouteDate: todayStr,
+    );
+    await _syncPending();
+  }
+
+  Future<void> _discardOtherDatePending(RouteTransaction tx) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Discard Stuck Pending Invoice?'),
+        content: Text(
+          'Discard un-uploaded invoice ${tx.invoiceCode} (${tx.customerName}) dated ${tx.routeDate}?'
+          '${tx.hasAnySiAssigned ? '\n\nAssigned SI (${tx.formattedSiSeriesSummary}) will be released back to your booklet.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final user = context.read<AuthProvider>().currentUser;
+    await _storage.discardPendingTransactionAndReleaseSi(
+      salesmanId: user?.uid,
+      transaction: tx,
+      bookletStorage: _bookletStorage,
+    );
+    if (user != null) {
+      await _syncService.syncBookletsBidirectional(
+        user.uid,
+        companyId: user.companyId,
+      );
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Discarded ${tx.invoiceCode}${tx.hasAnySiAssigned ? ' and released SI ${tx.formattedSiSeriesSummary}.' : '.'}',
+        ),
+      ),
+    );
+    await _loadData();
+  }
+
+  Future<void> _openBookletSettings() async {
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => SalesmanBookletSettingsScreen(
+          initialBookletState: _bookletState,
+          initialLastSyncedAt: _lastBookletSyncedAt,
+        ),
+      ),
+    );
+    if (changed == true && mounted) {
+      await _loadData();
+    } else if (mounted) {
+      final user = context.read<AuthProvider>().currentUser;
+      if (user != null) {
+        final fresh = await _bookletStorage.getBookletState(user.uid);
+        final last = await _bookletStorage.getLastSyncedAt(user.uid);
+        if (mounted) {
+          setState(() {
+            _bookletState = fresh;
+            _lastBookletSyncedAt = last;
+          });
+        }
+      }
+    }
   }
 
   Future<void> _syncPending() async {
@@ -391,11 +491,23 @@ Grand total = 1107.47
     var isPreviewOnly = true;
     var isAdding = false;
     var didSave = false;
+    var showSiWheel = false;
+    var bypassedEmptyGate = false;
+    var localBooklets = _bookletState ??
+        SalesmanSiBookletState.empty(user?.uid ?? '');
+    var allLocalTxs = await _storage.getAllCachedTransactions();
+    if (!mounted) return;
 
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (dialogCtx) => StatefulBuilder(
         builder: (dialogCtx, setDialogState) {
+          final mustShowGate = !isPreviewOnly &&
+              currentTx.hasMissingSiPages &&
+              !bypassedEmptyGate;
+          final wheelActive = mustShowGate || showSiWheel;
+
           Future<void> handleAddToTransactions() async {
             if (isAdding) return;
             if (!preview.hasActiveCallToday) {
@@ -468,19 +580,23 @@ Grand total = 1107.47
               }
 
               didSave = true;
+              final freshBooklets = user != null
+                  ? await _bookletStorage.getBookletState(user.uid)
+                  : localBooklets;
+              final freshTxs = await _storage.getAllCachedTransactions();
               setDialogState(() {
                 currentTx = processed.transaction;
+                localBooklets = freshBooklets;
+                allLocalTxs = freshTxs;
                 isPreviewOnly = false;
                 isAdding = false;
+                bypassedEmptyGate = false;
               });
               if (mounted) {
-                final siSummary = processed.transaction.formattedSiSeriesSummary;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
+                  const SnackBar(
                     content: Text(
-                      siSummary.isNotEmpty
-                          ? 'Added to Transactions (SI: $siSummary).'
-                          : 'Added to Transactions.',
+                      'Added to Transactions — confirm the SI number to view.',
                     ),
                   ),
                 );
@@ -495,191 +611,294 @@ Grand total = 1107.47
             }
           }
 
-          return Dialog(
-            insetPadding: const EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: 20,
-            ),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 600, maxHeight: 780),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (isPreviewOnly) ...[
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.blueGrey.shade50,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: Colors.blueGrey.shade200),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.visibility_outlined,
-                              size: 17,
-                              color: Colors.blueGrey.shade800,
+          return PopScope(
+            canPop: !mustShowGate,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && mustShowGate) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      'Please confirm the Sales Invoice (SI) number first.',
+                    ),
+                    duration: Duration(seconds: 2),
+                  ),
+                );
+              }
+            },
+            child: Dialog(
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 20,
+              ),
+              child: ConstrainedBox(
+                constraints:
+                    const BoxConstraints(maxWidth: 600, maxHeight: 780),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Stack(
+                    children: [
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (isPreviewOnly) ...[
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.blueGrey.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                                border:
+                                    Border.all(color: Colors.blueGrey.shade200),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.visibility_outlined,
+                                    size: 17,
+                                    color: Colors.blueGrey.shade800,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Preview Only — Not Saved (No SI number used)',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.blueGrey.shade900,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                'Preview Only — Not Saved (No SI number used)',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.blueGrey.shade900,
+                            if (!preview.hasActiveCallToday) ...[
+                              const SizedBox(height: 6),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.red.shade50,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border:
+                                      Border.all(color: Colors.red.shade200),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.warning_amber_rounded,
+                                      size: 17,
+                                      color: Colors.red.shade800,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        'No Active Call — Make a First Call first before adding a transaction.',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.red.shade900,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
+                            ] else if (preview.isOldInvoiceDate) ...[
+                              const SizedBox(height: 6),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.amber.shade50,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border:
+                                      Border.all(color: Colors.amber.shade300),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.history_rounded,
+                                      size: 17,
+                                      color: Colors.amber.shade900,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        'Old Invoice Date (${preview.transaction.invoiceDate}) — not dated today.',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.amber.shade900,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 8),
+                          ],
+                          Flexible(
+                            child: SalesInvoiceViewer(
+                              transaction: currentTx,
+                              confirmOnClose: false,
+                              showCloseButton: !isPreviewOnly,
+                              isPreviewOnly: isPreviewOnly,
+                              onCloseRequested: () => Navigator.pop(dialogCtx),
+                              onChangeSiRequested: isPreviewOnly
+                                  ? null
+                                  : () async {
+                                      final freshBooklets = user != null
+                                          ? await _bookletStorage
+                                              .getBookletState(user.uid)
+                                          : localBooklets;
+                                      final freshTxs = await _storage
+                                          .getAllCachedTransactions();
+                                      setDialogState(() {
+                                        localBooklets = freshBooklets;
+                                        allLocalTxs = freshTxs;
+                                        showSiWheel = true;
+                                      });
+                                    },
+                              onVoidPageRequested: isPreviewOnly
+                                  ? null
+                                  : (pageNo, reason) async {
+                                      final voidResult =
+                                          await _syncService.voidPageAsSalesman(
+                                        transaction: currentTx,
+                                        pageNo: pageNo,
+                                        reason: reason,
+                                        salesmanName:
+                                            user?.name ?? user?.email,
+                                        fallbackSalesmanCode:
+                                            user?.fsName ?? user?.name,
+                                      );
+                                      didSave = true;
+                                      final freshTxs = await _storage
+                                          .getAllCachedTransactions();
+                                      setDialogState(() {
+                                        currentTx =
+                                            voidResult.updatedTransaction;
+                                        localBooklets = voidResult.updatedState;
+                                        allLocalTxs = freshTxs;
+                                      });
+                                      return voidResult.updatedTransaction;
+                                    },
+                            ),
+                          ),
+                          if (isPreviewOnly) ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    onPressed: isAdding
+                                        ? null
+                                        : () => Navigator.pop(dialogCtx),
+                                    icon: const Icon(Icons.close, size: 18),
+                                    label: const Text('Close (View Only)'),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: FilledButton.icon(
+                                    onPressed: (isAdding ||
+                                            !preview.hasActiveCallToday)
+                                        ? null
+                                        : handleAddToTransactions,
+                                    icon: isAdding
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.add_circle_outline,
+                                            size: 18,
+                                          ),
+                                    label: Text(
+                                      isAdding
+                                          ? 'Adding...'
+                                          : 'Add to Transactions',
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
-                        ),
-                      ),
-                      if (!preview.hasActiveCallToday) ...[
-                        const SizedBox(height: 6),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.red.shade50,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.red.shade200),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.warning_amber_rounded,
-                                size: 17,
-                                color: Colors.red.shade800,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'No Active Call — Make a First Call first before adding a transaction.',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.red.shade900,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ] else if (preview.isOldInvoiceDate) ...[
-                        const SizedBox(height: 6),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.amber.shade50,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.amber.shade300),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.history_rounded,
-                                size: 17,
-                                color: Colors.amber.shade900,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Old Invoice Date (${preview.transaction.invoiceDate}) — not dated today.',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.amber.shade900,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 8),
-                    ],
-                    Flexible(
-                      child: SalesInvoiceViewer(
-                        transaction: currentTx,
-                        confirmOnClose: false,
-                        showCloseButton: !isPreviewOnly,
-                        isPreviewOnly: isPreviewOnly,
-                        onCloseRequested: () => Navigator.pop(dialogCtx),
-                        onVoidPageRequested: isPreviewOnly
-                            ? null
-                            : (pageNo, reason) async {
-                                final voidResult =
-                                    await _syncService.voidPageAsSalesman(
-                                  transaction: currentTx,
-                                  pageNo: pageNo,
-                                  reason: reason,
-                                  salesmanName: user?.name ?? user?.email,
-                                  fallbackSalesmanCode:
-                                      user?.fsName ?? user?.name,
-                                );
-                                didSave = true;
-                                setDialogState(() {
-                                  currentTx = voidResult.updatedTransaction;
-                                });
-                                return voidResult.updatedTransaction;
-                              },
-                      ),
-                    ),
-                    if (isPreviewOnly) ...[
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: isAdding
-                                  ? null
-                                  : () => Navigator.pop(dialogCtx),
-                              icon: const Icon(Icons.close, size: 18),
-                              label: const Text('Close (View Only)'),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: FilledButton.icon(
-                              onPressed: (isAdding ||
-                                      !preview.hasActiveCallToday)
-                                  ? null
-                                  : handleAddToTransactions,
-                              icon: isAdding
-                                  ? const SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.add_circle_outline,
-                                      size: 18,
-                                    ),
-                              label: Text(
-                                isAdding ? 'Adding...' : 'Add to Transactions',
-                              ),
-                            ),
-                          ),
                         ],
                       ),
+                      if (wheelActive)
+                        SalesmanSiWheelOverlay(
+                          transaction: currentTx,
+                          bookletState: localBooklets,
+                          allSalesmanTransactions: allLocalTxs,
+                          allowCancel: showSiWheel && !mustShowGate,
+                          onCancel: () =>
+                              setDialogState(() => showSiWheel = false),
+                          onContinueUnassigned: () => setDialogState(() {
+                            bypassedEmptyGate = true;
+                            showSiWheel = false;
+                          }),
+                          onSyncBookletsRequested: user == null
+                              ? null
+                              : () async {
+                                  final res = await _syncService
+                                      .syncBookletsBidirectional(
+                                    user.uid,
+                                    companyId: user.companyId,
+                                  );
+                                  final freshTxs = await _storage
+                                      .getAllCachedTransactions();
+                                  setDialogState(() {
+                                    localBooklets = res.state;
+                                    allLocalTxs = freshTxs;
+                                  });
+                                  return res.state;
+                                },
+                          onConfirmSi: (selectedSis) async {
+                            final assignRes = await _syncService
+                                .assignTransactionSiAsSalesman(
+                              transaction: currentTx,
+                              newPageSiNumbers: selectedSis,
+                              fallbackSalesmanCode:
+                                  user?.fsName ?? user?.name,
+                            );
+                            didSave = true;
+                            final freshTxs =
+                                await _storage.getAllCachedTransactions();
+                            setDialogState(() {
+                              currentTx = assignRes.updatedTransaction;
+                              localBooklets = assignRes.updatedState;
+                              allLocalTxs = freshTxs;
+                              showSiWheel = false;
+                              bypassedEmptyGate = false;
+                            });
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'SI confirmed: ${assignRes.updatedTransaction.formattedSiSeriesSummary}',
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                        ),
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -700,94 +919,208 @@ Grand total = 1107.47
     final user = context.read<AuthProvider>().currentUser;
     var currentTx = tx;
     var didMutate = false;
+    var showSiWheel = false;
+    var bypassedEmptyGate = false;
+    var localBooklets = user != null
+        ? await _bookletStorage.getBookletState(user.uid)
+        : SalesmanSiBookletState.empty('');
+    var allLocalTxs = await _storage.getAllCachedTransactions();
+    if (!mounted) return;
+
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (dialogCtx) => StatefulBuilder(
-        builder: (dialogCtx, setDialogState) => Dialog(
-          insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 600, maxHeight: 760),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (alreadyCapturedBanner) ...[
-                    Container(
-                      width: double.infinity,
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.blue.shade50,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.blue.shade200),
-                      ),
-                      child: Row(
+        builder: (dialogCtx, setDialogState) {
+          final mustShowGate =
+              currentTx.hasMissingSiPages && !bypassedEmptyGate;
+          final wheelActive = mustShowGate || showSiWheel;
+
+          return PopScope(
+            canPop: !mustShowGate,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && mustShowGate) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      'Please confirm the Sales Invoice (SI) number before closing.',
+                    ),
+                    duration: Duration(seconds: 2),
+                  ),
+                );
+              }
+            },
+            child: Dialog(
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 20,
+              ),
+              child: ConstrainedBox(
+                constraints:
+                    const BoxConstraints(maxWidth: 600, maxHeight: 760),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Stack(
+                    children: [
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            Icons.copy_all_outlined,
-                            size: 17,
-                            color: Colors.blue.shade800,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Already Captured Today — Showing saved record',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.blue.shade900,
+                          if (alreadyCapturedBanner) ...[
+                            Container(
+                              width: double.infinity,
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 7,
                               ),
+                              decoration: BoxDecoration(
+                                color: Colors.blue.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                                border:
+                                    Border.all(color: Colors.blue.shade200),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.copy_all_outlined,
+                                    size: 17,
+                                    color: Colors.blue.shade800,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Already Captured Today — Showing saved record',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.blue.shade900,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          Flexible(
+                            child: SalesInvoiceViewer(
+                              transaction: currentTx,
+                              confirmOnClose: false,
+                              showCloseButton: true,
+                              onCloseRequested: () => Navigator.pop(dialogCtx),
+                              onChangeSiRequested: () async {
+                                final freshBooklets = user != null
+                                    ? await _bookletStorage
+                                        .getBookletState(user.uid)
+                                    : localBooklets;
+                                final freshTxs = await _storage
+                                    .getAllCachedTransactions();
+                                setDialogState(() {
+                                  localBooklets = freshBooklets;
+                                  allLocalTxs = freshTxs;
+                                  showSiWheel = true;
+                                });
+                              },
+                              onVoidPageRequested: (pageNo, reason) async {
+                                final voidResult =
+                                    await _syncService.voidPageAsSalesman(
+                                  transaction: currentTx,
+                                  pageNo: pageNo,
+                                  reason: reason,
+                                  salesmanName: user?.name ?? user?.email,
+                                  fallbackSalesmanCode:
+                                      user?.fsName ?? user?.name,
+                                );
+                                didMutate = true;
+                                final freshTxs = await _storage
+                                    .getAllCachedTransactions();
+                                setDialogState(() {
+                                  currentTx = voidResult.updatedTransaction;
+                                  localBooklets = voidResult.updatedState;
+                                  allLocalTxs = freshTxs;
+                                });
+                                if (mounted) {
+                                  final nextSi = voidResult.updatedTransaction
+                                      .siNumberForPage(pageNo);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        nextSi != null
+                                            ? 'Voided SI ${voidResult.voidedEntry.siNumber}. Page $pageNo is now SI No. $nextSi.'
+                                            : 'Voided SI ${voidResult.voidedEntry.siNumber}. Booklet exhausted.',
+                                      ),
+                                    ),
+                                  );
+                                }
+                                return voidResult.updatedTransaction;
+                              },
                             ),
                           ),
                         ],
                       ),
-                    ),
-                  ],
-                  Flexible(
-                    child: SalesInvoiceViewer(
-                      transaction: currentTx,
-                      confirmOnClose: false,
-                      showCloseButton: true,
-                      onCloseRequested: () => Navigator.pop(dialogCtx),
-                      onVoidPageRequested: (pageNo, reason) async {
-                        final voidResult =
-                            await _syncService.voidPageAsSalesman(
+                      if (wheelActive)
+                        SalesmanSiWheelOverlay(
                           transaction: currentTx,
-                          pageNo: pageNo,
-                          reason: reason,
-                          salesmanName: user?.name ?? user?.email,
-                          fallbackSalesmanCode: user?.fsName ?? user?.name,
-                        );
-                        didMutate = true;
-                        setDialogState(() {
-                          currentTx = voidResult.updatedTransaction;
-                        });
-                        if (mounted) {
-                          final nextSi = voidResult.updatedTransaction
-                              .siNumberForPage(pageNo);
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                nextSi != null
-                                    ? 'Voided SI ${voidResult.voidedEntry.siNumber}. Page $pageNo is now SI No. $nextSi.'
-                                    : 'Voided SI ${voidResult.voidedEntry.siNumber}. Booklet exhausted.',
-                              ),
-                            ),
-                          );
-                        }
-                        return voidResult.updatedTransaction;
-                      },
-                    ),
+                          bookletState: localBooklets,
+                          allSalesmanTransactions: allLocalTxs,
+                          allowCancel: showSiWheel && !mustShowGate,
+                          onCancel: () =>
+                              setDialogState(() => showSiWheel = false),
+                          onContinueUnassigned: () => setDialogState(() {
+                            bypassedEmptyGate = true;
+                            showSiWheel = false;
+                          }),
+                          onSyncBookletsRequested: user == null
+                              ? null
+                              : () async {
+                                  final res = await _syncService
+                                      .syncBookletsBidirectional(
+                                    user.uid,
+                                    companyId: user.companyId,
+                                  );
+                                  final freshTxs = await _storage
+                                      .getAllCachedTransactions();
+                                  setDialogState(() {
+                                    localBooklets = res.state;
+                                    allLocalTxs = freshTxs;
+                                  });
+                                  return res.state;
+                                },
+                          onConfirmSi: (selectedSis) async {
+                            final assignRes = await _syncService
+                                .assignTransactionSiAsSalesman(
+                              transaction: currentTx,
+                              newPageSiNumbers: selectedSis,
+                              fallbackSalesmanCode:
+                                  user?.fsName ?? user?.name,
+                            );
+                            didMutate = true;
+                            final freshTxs =
+                                await _storage.getAllCachedTransactions();
+                            setDialogState(() {
+                              currentTx = assignRes.updatedTransaction;
+                              localBooklets = assignRes.updatedState;
+                              allLocalTxs = freshTxs;
+                              showSiWheel = false;
+                              bypassedEmptyGate = false;
+                            });
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'SI updated: ${assignRes.updatedTransaction.formattedSiSeriesSummary}',
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
     if (didMutate && mounted) {
@@ -849,6 +1182,11 @@ Grand total = 1107.47
         title: const Text('Transactions'),
         actions: [
           IconButton(
+            tooltip: 'SI Booklet Settings',
+            onPressed: _openBookletSettings,
+            icon: const Icon(Icons.menu_book_outlined),
+          ),
+          IconButton(
             tooltip: 'Refresh',
             onPressed: _loadData,
             icon: const Icon(Icons.refresh),
@@ -906,6 +1244,7 @@ Grand total = 1107.47
             pc: totalPc,
             total: totalAmount,
           ),
+          if (_otherDatePending.isNotEmpty) _buildOtherDatePendingBanner(),
           const Divider(height: 1),
           Expanded(
             child: _isLoading
@@ -929,6 +1268,86 @@ Grand total = 1107.47
                         ),
                       ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOtherDatePendingBanner() {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.amber.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.amber.shade300),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.history_toggle_off_rounded,
+                size: 18,
+                color: Colors.amber.shade900,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${_otherDatePending.length} Pending Invoice(s) from Earlier Date(s)',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.amber.shade900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          for (final tx in _otherDatePending)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${tx.routeDate} • ${tx.invoiceCode} (${tx.customerName})'
+                      '${tx.formattedSiSeriesSummary.isNotEmpty ? ' • SI ${tx.formattedSiSeriesSummary}' : ''}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.amber.shade900,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    onPressed: () => _moveOtherDatePendingToToday(tx),
+                    child: const Text(
+                      'Move Today',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.red.shade700,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    onPressed: () => _discardOtherDatePending(tx),
+                    child: const Text(
+                      'Discard',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );
@@ -1044,31 +1463,48 @@ Grand total = 1107.47
             ],
           ),
           if (booklet != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: nextSi != null
-                    ? Colors.teal.shade50
-                    : Colors.amber.shade50,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
+            InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: _openBookletSettings,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
                   color: nextSi != null
-                      ? Colors.teal.shade200
-                      : Colors.amber.shade300,
+                      ? Colors.teal.shade50
+                      : Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: nextSi != null
+                        ? Colors.teal.shade200
+                        : Colors.amber.shade300,
+                  ),
                 ),
-              ),
-              child: Text(
-                nextSi != null
-                    ? 'Next SI: $nextSi ($remaining left)'
-                    : (booklet.hasBooklets
-                        ? 'SI Booklet Exhausted'
-                        : 'No SI Booklet Assigned'),
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: nextSi != null
-                      ? Colors.teal.shade900
-                      : Colors.amber.shade900,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.menu_book_outlined,
+                      size: 13,
+                      color: nextSi != null
+                          ? Colors.teal.shade900
+                          : Colors.amber.shade900,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      nextSi != null
+                          ? 'Next SI: $nextSi ($remaining left)'
+                          : (booklet.hasBooklets
+                              ? 'SI Booklet Exhausted'
+                              : 'No SI Booklet — Tap to Sync'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: nextSi != null
+                            ? Colors.teal.shade900
+                            : Colors.amber.shade900,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

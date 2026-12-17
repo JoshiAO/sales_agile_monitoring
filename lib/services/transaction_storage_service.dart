@@ -267,6 +267,185 @@ class TransactionStorageService {
     });
   }
 
+  /// Atomically assigns or changes SI numbers on [transaction] locally from the
+  /// salesman's SI Wheel under the shared file lock, checking all locally cached
+  /// transactions to prevent duplicate offline SI picks, updating the booklet
+  /// state with `hasPendingSync: true`, and setting `needsRemoteUpdate: true`
+  /// if already uploaded.
+  Future<SalesmanSiAssignResult> assignSiLocally({
+    required String salesmanId,
+    required RouteTransaction transaction,
+    required List<String?> newPageSiNumbers,
+    required SiBookletStorageService bookletStorage,
+  }) async {
+    return _withFileLock(() async {
+      final list = await _readTransactionsForDateUnlocked(transaction.routeDate);
+      final idx = list.indexWhere(
+        (t) => t.transactionId == transaction.transactionId,
+      );
+      final latestTx = idx >= 0 ? list[idx] : transaction;
+
+      // Gather all locally stored transactions across dates so offline picks
+      // cannot collide with an SI used on an earlier day either.
+      final allLocalTxs = <RouteTransaction>[];
+      final dir = await _transactionsDir();
+      if (dir != null && await dir.exists()) {
+        await for (final entity in dir.list()) {
+          if (entity is! File || !entity.path.endsWith('.json')) continue;
+          final fileName = entity.uri.pathSegments.last;
+          if (fileName.startsWith('si_booklets_')) continue;
+          try {
+            final raw = await entity.readAsString();
+            if (raw.trim().isEmpty) continue;
+            final decoded = jsonDecode(raw);
+            if (decoded is! List) continue;
+            for (final item in decoded.whereType<Map<String, dynamic>>()) {
+              allLocalTxs.add(
+                RouteTransaction.fromMap(
+                  item,
+                  defaultUploadStatus: TransactionUploadStatus.pending,
+                ),
+              );
+            }
+          } catch (_) {}
+        }
+      }
+      if (!allLocalTxs.any((t) => t.transactionId == latestTx.transactionId)) {
+        allLocalTxs.add(latestTx);
+      }
+
+      final bookletState = await bookletStorage.readUnlocked(salesmanId);
+      final result = SiSeriesEngine.assignTransactionSiAsSalesman(
+        state: bookletState,
+        transaction: latestTx,
+        newPageSiNumbers: newPageSiNumbers,
+        allSalesmanTransactions: allLocalTxs,
+      );
+
+      final updatedList = List<RouteTransaction>.from(list);
+      if (idx >= 0) {
+        updatedList[idx] = result.updatedTransaction;
+      } else {
+        updatedList.add(result.updatedTransaction);
+        updatedList.sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
+      }
+
+      await _writeTransactionsForDateUnlocked(transaction.routeDate, updatedList);
+      await bookletStorage.writeUnlocked(result.updatedState);
+      await _refreshPendingCountUnlocked();
+
+      return result;
+    });
+  }
+
+  /// Returns all locally cached transactions across dates (used by the SI Wheel
+  /// to filter out SI numbers already assigned locally offline).
+  Future<List<RouteTransaction>> getAllCachedTransactions() async {
+    if (kIsWeb) return const [];
+    return _withFileLock(() async {
+      final dir = await _transactionsDir();
+      if (dir == null || !await dir.exists()) return const <RouteTransaction>[];
+      final out = <RouteTransaction>[];
+      await for (final entity in dir.list()) {
+        if (entity is! File || !entity.path.endsWith('.json')) continue;
+        final fileName = entity.uri.pathSegments.last;
+        if (fileName.startsWith('si_booklets_')) continue;
+        try {
+          final raw = await entity.readAsString();
+          if (raw.trim().isEmpty) continue;
+          final decoded = jsonDecode(raw);
+          if (decoded is! List) continue;
+          for (final item in decoded.whereType<Map<String, dynamic>>()) {
+            out.add(
+              RouteTransaction.fromMap(
+                item,
+                defaultUploadStatus: TransactionUploadStatus.pending,
+              ),
+            );
+          }
+        } catch (_) {}
+      }
+      return out;
+    });
+  }
+
+  /// Discards a locally stuck, never-uploaded (`!isUploaded`) pending transaction
+  /// and releases any locally assigned SI numbers back into [bookletStorage]
+  /// (preserving booklet `revision` so Firestore rules allow syncing the release).
+  Future<void> discardPendingTransactionAndReleaseSi({
+    required String? salesmanId,
+    required RouteTransaction transaction,
+    required SiBookletStorageService bookletStorage,
+  }) async {
+    if (kIsWeb) return;
+    await _withFileLock(() async {
+      final list = await _readTransactionsForDateUnlocked(transaction.routeDate);
+      final remaining = list
+          .where((t) => t.transactionId != transaction.transactionId)
+          .toList();
+      await _writeTransactionsForDateUnlocked(transaction.routeDate, remaining);
+
+      if (transaction.hasAnySiAssigned &&
+          salesmanId != null &&
+          salesmanId.trim().isNotEmpty) {
+        final booklets = await bookletStorage.readUnlocked(salesmanId);
+        if (booklets.hasBooklets) {
+          final removed = SiSeriesEngine.removeSiFromTransaction(
+            state: booklets,
+            transaction: transaction,
+          );
+          final releasedState = removed.updatedState.copyWith(
+            revision: booklets.revision,
+            hasPendingSync: true,
+          );
+          await bookletStorage.writeUnlocked(releasedState);
+        }
+      }
+
+      await _refreshPendingCountUnlocked();
+    });
+  }
+
+  /// Moves a locally stuck pending transaction from its old `routeDate` file to
+  /// [targetRouteDate] so it attaches cleanly to today's active route.
+  Future<RouteTransaction> movePendingTransactionToDate({
+    required RouteTransaction transaction,
+    required String targetRouteDate,
+  }) async {
+    if (kIsWeb) return transaction;
+    return _withFileLock(() async {
+      final oldList =
+          await _readTransactionsForDateUnlocked(transaction.routeDate);
+      final remainingOld = oldList
+          .where((t) => t.transactionId != transaction.transactionId)
+          .toList();
+      await _writeTransactionsForDateUnlocked(
+        transaction.routeDate,
+        remainingOld,
+      );
+
+      final moved = transaction.copyWith(
+        routeDate: targetRouteDate,
+        transactionId: '${targetRouteDate}_${transaction.invoiceCode}',
+        uploadStatus: TransactionUploadStatus.pending,
+      );
+
+      final targetList =
+          await _readTransactionsForDateUnlocked(targetRouteDate);
+      final deduped = [
+        ...targetList.where(
+          (t) =>
+              t.invoiceCode.trim().toUpperCase() !=
+              moved.invoiceCode.trim().toUpperCase(),
+        ),
+        moved,
+      ]..sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
+      await _writeTransactionsForDateUnlocked(targetRouteDate, deduped);
+      await _refreshPendingCountUnlocked();
+      return moved;
+    });
+  }
+
   /// Returns all locally uploaded transactions that have unsynced SI edits (e.g. offline voids).
   Future<List<RouteTransaction>> getTransactionsNeedingRemoteUpdate() async {
     if (kIsWeb) return const [];

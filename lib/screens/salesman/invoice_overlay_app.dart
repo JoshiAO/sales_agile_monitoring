@@ -1,8 +1,13 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
+import 'package:compact_sales_monitoring/models/transaction_model.dart';
+import 'package:compact_sales_monitoring/services/si_booklet_storage_service.dart';
+import 'package:compact_sales_monitoring/services/transaction_storage_service.dart';
 import 'package:compact_sales_monitoring/services/transaction_sync_service.dart';
 import 'package:compact_sales_monitoring/widgets/sales_invoice_viewer.dart';
+import 'package:compact_sales_monitoring/widgets/salesman_si_wheel_overlay.dart';
 
 /// Dedicated translucent overlay UI launched directly from `PdfInvoiceOverlayActivity`
 /// when SFA exports/opens a Proforma Invoice PDF.
@@ -38,9 +43,26 @@ class _InvoiceOverlayScreenState extends State<_InvoiceOverlayScreen> {
     'com.agile.app.jao/invoice_overlay',
   );
 
+  final SiBookletStorageService _bookletStorage = SiBookletStorageService();
+  final TransactionStorageService _txStorage = TransactionStorageService();
+
   CapturedTransactionResult? _result;
+  ParsedPreviewInvoiceResult? _oldDatePreview;
+  String? _pendingRawPayload;
+  bool _isRecordingOldDate = false;
+  SalesmanSiBookletState? _bookletState;
+  List<RouteTransaction> _allLocalTransactions = const [];
+  bool _bypassedEmptyBookletGate = false;
+  bool _isEditingSi = false;
   String? _error;
   bool _isLoading = true;
+
+  bool get _mustShowMandatorySiGate =>
+      _oldDatePreview == null &&
+      _result != null &&
+      !_result!.blockedNoActiveCall &&
+      _result!.transaction.hasMissingSiPages &&
+      !_bypassedEmptyBookletGate;
 
   @override
   void initState() {
@@ -121,13 +143,75 @@ class _InvoiceOverlayScreenState extends State<_InvoiceOverlayScreen> {
         return;
       }
 
-      final processed = await TransactionSyncService().processRawInvoiceText(
+      // Step 1: Parse preview-only (zero writes, zero SI consumed) so old-dated
+      // PDFs opened from Files/Messenger/Downloads never silently create ghost
+      // pending transactions on another date or consume an SI number.
+      final preview = await TransactionSyncService().parseInvoiceForPreview(
         rawText: payload,
       );
 
+      final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+      final booklets = uid.isNotEmpty
+          ? await _bookletStorage.getBookletState(uid)
+          : SalesmanSiBookletState.empty('');
+      final localTxs = await _txStorage.getAllCachedTransactions();
+
+      if (preview.existingCapturedToday != null) {
+        if (!mounted) return;
+        setState(() {
+          _oldDatePreview = null;
+          _pendingRawPayload = null;
+          _result = CapturedTransactionResult(
+            transaction: preview.existingCapturedToday!,
+            pages: preview.pages,
+            isDuplicate: true,
+            hasIntegrityWarning: preview.hasIntegrityWarning,
+            siExhausted: preview.existingCapturedToday!.hasMissingSiPages &&
+                preview.existingCapturedToday!.hasAnySiAssigned,
+            hasNoSiBooklets: !preview.existingCapturedToday!.hasAnySiAssigned,
+          );
+          _bookletState = booklets;
+          _allLocalTransactions = localTxs;
+          _bypassedEmptyBookletGate = false;
+          _isEditingSi = false;
+          _isLoading = false;
+        });
+        return;
+      }
+
+      if (preview.isOldInvoiceDate) {
+        if (!mounted) return;
+        setState(() {
+          _oldDatePreview = preview;
+          _pendingRawPayload = payload;
+          _result = null;
+          _bookletState = booklets;
+          _allLocalTransactions = localTxs;
+          _bypassedEmptyBookletGate = false;
+          _isEditingSi = false;
+          _isLoading = false;
+        });
+        return;
+      }
+
+      final processed = await TransactionSyncService().processRawInvoiceText(
+        rawText: payload,
+        forceTodayRouteDate: true,
+      );
+      final refreshedBooklets = uid.isNotEmpty
+          ? await _bookletStorage.getBookletState(uid)
+          : booklets;
+      final refreshedTxs = await _txStorage.getAllCachedTransactions();
+
       if (!mounted) return;
       setState(() {
+        _oldDatePreview = null;
+        _pendingRawPayload = null;
         _result = processed;
+        _bookletState = refreshedBooklets;
+        _allLocalTransactions = refreshedTxs;
+        _bypassedEmptyBookletGate = false;
+        _isEditingSi = false;
         _isLoading = false;
       });
     } catch (e) {
@@ -147,7 +231,102 @@ class _InvoiceOverlayScreenState extends State<_InvoiceOverlayScreen> {
     }
   }
 
+  Future<void> _recordOldDatePreviewToToday() async {
+    final preview = _oldDatePreview;
+    final rawPayload = _pendingRawPayload;
+    if (preview == null || rawPayload == null || _isRecordingOldDate) return;
+
+    if (!preview.hasActiveCallToday) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Make a First Call first before recording a transaction to today\'s route.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: Colors.amber.shade800),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('Record Old Invoice to Today?')),
+          ],
+        ),
+        content: Text(
+          'This invoice is dated "${preview.transaction.invoiceDate}", which is not today.\n\n'
+          'If you continue, it will be saved under today\'s route and you will be asked to confirm its SI number.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Yes, Record Today'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isRecordingOldDate = true);
+    try {
+      final processed = await TransactionSyncService().processRawInvoiceText(
+        rawText: rawPayload,
+        requireActiveCall: true,
+        forceTodayRouteDate: true,
+      );
+      final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+      final freshBooklets = uid.isNotEmpty
+          ? await _bookletStorage.getBookletState(uid)
+          : SalesmanSiBookletState.empty('');
+      final freshTxs = await _txStorage.getAllCachedTransactions();
+      if (!mounted) return;
+      setState(() {
+        _oldDatePreview = null;
+        _pendingRawPayload = null;
+        _result = processed;
+        _bookletState = freshBooklets;
+        _allLocalTransactions = freshTxs;
+        _bypassedEmptyBookletGate = false;
+        _isEditingSi = false;
+        _isRecordingOldDate = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isRecordingOldDate = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to record transaction: $e')),
+      );
+    }
+  }
+
   Future<void> _handleBackNavigation() async {
+    if (_oldDatePreview != null) {
+      await _closeOverlay();
+      return;
+    }
+    if (_isEditingSi) {
+      setState(() => _isEditingSi = false);
+      return;
+    }
+    if (_mustShowMandatorySiGate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Please confirm the Sales Invoice (SI) number before closing.',
+          ),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
     if (_result == null || _result!.blockedNoActiveCall) {
       await _closeOverlay();
       return;
@@ -269,58 +448,227 @@ class _InvoiceOverlayScreenState extends State<_InvoiceOverlayScreen> {
       );
     }
 
+    if (_oldDatePreview != null) {
+      final preview = _oldDatePreview!;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade50,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.amber.shade300),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.history_rounded,
+                  size: 18,
+                  color: Colors.amber.shade900,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Old Invoice Date (${preview.transaction.invoiceDate}) — Preview Only (not saved & no SI number used)',
+                    style: TextStyle(
+                      color: Colors.amber.shade900,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Flexible(
+            child: SalesInvoiceViewer(
+              transaction: preview.transaction,
+              confirmOnClose: false,
+              showCloseButton: false,
+              isPreviewOnly: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _isRecordingOldDate ? null : _closeOverlay,
+                  icon: const Icon(Icons.close, size: 17),
+                  label: const Text('Close (View Only)'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: (_isRecordingOldDate || !preview.hasActiveCallToday)
+                      ? null
+                      : _recordOldDatePreviewToToday,
+                  icon: _isRecordingOldDate
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.add_circle_outline, size: 17),
+                  label: Text(
+                    _isRecordingOldDate
+                        ? 'Recording...'
+                        : 'Record to Today',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
     final result = _result!;
     final tx = result.transaction;
     final isBlocked = result.blockedNoActiveCall;
+    final showWheelOverlay = _mustShowMandatorySiGate || _isEditingSi;
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
+    return Stack(
       children: [
-        _StatusHeaderBar(result: result),
-        const SizedBox(height: 8),
-        Flexible(
-          child: SalesInvoiceViewer(
-            transaction: tx,
-            confirmOnClose: !isBlocked,
-            showCloseButton: true,
-            isPreviewOnly: isBlocked,
-            onCloseRequested: _closeOverlay,
-            onVoidPageRequested: isBlocked
-                ? null
-                : (pageNo, reason) async {
-                    final voidResult =
-                        await TransactionSyncService().voidPageAsSalesman(
-                      transaction: tx,
-                      pageNo: pageNo,
-                      reason: reason,
-                    );
-                    if (!mounted) return voidResult.updatedTransaction;
-                    setState(() {
-                      _result = CapturedTransactionResult(
-                        transaction: voidResult.updatedTransaction,
-                        pages: result.pages,
-                        isDuplicate: result.isDuplicate,
-                        pdfSaveResult: result.pdfSaveResult,
-                        uploadedNow: voidResult.updatedTransaction.isUploaded &&
-                            !voidResult.updatedTransaction.needsRemoteUpdate,
-                        hasIntegrityWarning: result.hasIntegrityWarning,
-                        siExhausted: voidResult.exhausted,
-                        hasNoSiBooklets:
-                            !voidResult.updatedTransaction.hasAnySiAssigned,
-                      );
-                    });
-                    final newPageSi =
-                        voidResult.updatedTransaction.siNumberForPage(pageNo);
-                    final msg = newPageSi != null
-                        ? 'Voided SI ${voidResult.voidedEntry.siNumber}. Page $pageNo is now SI No. $newPageSi.'
-                        : 'Voided SI ${voidResult.voidedEntry.siNumber}. SI booklet exhausted for remaining pages.';
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(msg)),
-                    );
-                    return voidResult.updatedTransaction;
-                  },
-          ),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _StatusHeaderBar(result: result),
+            const SizedBox(height: 8),
+            Flexible(
+              child: SalesInvoiceViewer(
+                transaction: tx,
+                confirmOnClose: !isBlocked,
+                showCloseButton: true,
+                isPreviewOnly: isBlocked,
+                onCloseRequested: _closeOverlay,
+                onChangeSiRequested: isBlocked
+                    ? null
+                    : () async {
+                        final uid =
+                            FirebaseAuth.instance.currentUser?.uid ?? '';
+                        final freshBooklets = uid.isNotEmpty
+                            ? await _bookletStorage.getBookletState(uid)
+                            : SalesmanSiBookletState.empty('');
+                        final freshTxs =
+                            await _txStorage.getAllCachedTransactions();
+                        if (!mounted) return;
+                        setState(() {
+                          _bookletState = freshBooklets;
+                          _allLocalTransactions = freshTxs;
+                          _isEditingSi = true;
+                        });
+                      },
+                onVoidPageRequested: isBlocked
+                    ? null
+                    : (pageNo, reason) async {
+                        final voidResult =
+                            await TransactionSyncService().voidPageAsSalesman(
+                          transaction: tx,
+                          pageNo: pageNo,
+                          reason: reason,
+                        );
+                        final freshTxs =
+                            await _txStorage.getAllCachedTransactions();
+                        if (!mounted) return voidResult.updatedTransaction;
+                        setState(() {
+                          _bookletState = voidResult.updatedState;
+                          _allLocalTransactions = freshTxs;
+                          _result = CapturedTransactionResult(
+                            transaction: voidResult.updatedTransaction,
+                            pages: result.pages,
+                            isDuplicate: result.isDuplicate,
+                            pdfSaveResult: result.pdfSaveResult,
+                            uploadedNow:
+                                voidResult.updatedTransaction.isUploaded &&
+                                    !voidResult
+                                        .updatedTransaction.needsRemoteUpdate,
+                            hasIntegrityWarning: result.hasIntegrityWarning,
+                            siExhausted: voidResult.exhausted,
+                            hasNoSiBooklets:
+                                !voidResult.updatedTransaction.hasAnySiAssigned,
+                          );
+                        });
+                        final newPageSi = voidResult.updatedTransaction
+                            .siNumberForPage(pageNo);
+                        final msg = newPageSi != null
+                            ? 'Voided SI ${voidResult.voidedEntry.siNumber}. Page $pageNo is now SI No. $newPageSi.'
+                            : 'Voided SI ${voidResult.voidedEntry.siNumber}. SI booklet exhausted for remaining pages.';
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(msg)),
+                        );
+                        return voidResult.updatedTransaction;
+                      },
+              ),
+            ),
+          ],
         ),
+        if (showWheelOverlay && _bookletState != null)
+          SalesmanSiWheelOverlay(
+            transaction: tx,
+            bookletState: _bookletState!,
+            allSalesmanTransactions: _allLocalTransactions,
+            allowCancel: _isEditingSi && !_mustShowMandatorySiGate,
+            onCancel: () => setState(() => _isEditingSi = false),
+            onContinueUnassigned: () => setState(() {
+              _bypassedEmptyBookletGate = true;
+              _isEditingSi = false;
+            }),
+            onSyncBookletsRequested: () async {
+              final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+              if (uid.isEmpty) return null;
+              final syncRes = await TransactionSyncService()
+                  .syncBookletsBidirectional(uid);
+              final freshTxs = await _txStorage.getAllCachedTransactions();
+              if (mounted) {
+                setState(() {
+                  _bookletState = syncRes.state;
+                  _allLocalTransactions = freshTxs;
+                });
+              }
+              return syncRes.state;
+            },
+            onConfirmSi: (selectedSis) async {
+              final assignResult = await TransactionSyncService()
+                  .assignTransactionSiAsSalesman(
+                transaction: tx,
+                newPageSiNumbers: selectedSis,
+              );
+              final freshTxs = await _txStorage.getAllCachedTransactions();
+              if (!mounted) return;
+              setState(() {
+                _bookletState = assignResult.updatedState;
+                _allLocalTransactions = freshTxs;
+                _isEditingSi = false;
+                _bypassedEmptyBookletGate = false;
+                _result = CapturedTransactionResult(
+                  transaction: assignResult.updatedTransaction,
+                  pages: result.pages,
+                  isDuplicate: result.isDuplicate,
+                  pdfSaveResult: result.pdfSaveResult,
+                  uploadedNow: assignResult.updatedTransaction.isUploaded &&
+                      !assignResult.updatedTransaction.needsRemoteUpdate,
+                  hasIntegrityWarning: result.hasIntegrityWarning,
+                  siExhausted: assignResult.updatedState.totalRemainingPages == 0,
+                  hasNoSiBooklets: !assignResult.updatedState.hasBooklets,
+                );
+              });
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'SI confirmed: ${assignResult.updatedTransaction.formattedSiSeriesSummary}',
+                  ),
+                ),
+              );
+            },
+          ),
       ],
     );
   }

@@ -19,6 +19,10 @@ class SalesInvoiceViewer extends StatefulWidget {
   final Future<RouteTransaction?> Function(int pageNo, String? reason)?
       onVoidPageRequested;
 
+  /// Optional callback invoked when the salesman taps "Change SI" (or "Set SI")
+  /// to open the front-layer SI Wheel overlay on mobile.
+  final VoidCallback? onChangeSiRequested;
+
   const SalesInvoiceViewer({
     super.key,
     required this.transaction,
@@ -27,6 +31,7 @@ class SalesInvoiceViewer extends StatefulWidget {
     this.showCloseButton = true,
     this.isPreviewOnly = false,
     this.onVoidPageRequested,
+    this.onChangeSiRequested,
   });
 
   @override
@@ -217,6 +222,8 @@ class _SalesInvoiceViewerState extends State<SalesInvoiceViewer> {
         !widget.isPreviewOnly &&
         widget.onVoidPageRequested != null &&
         currentPageSi != null;
+    final showChangeSiButton =
+        !widget.isPreviewOnly && widget.onChangeSiRequested != null;
     final voidedSummary = _transaction.formattedVoidedSiSummary;
 
     return Column(
@@ -392,39 +399,85 @@ class _SalesInvoiceViewerState extends State<SalesInvoiceViewer> {
             ],
           ),
         ],
-        if (showVoidButton || widget.showCloseButton) ...[
+        if (showChangeSiButton || showVoidButton || widget.showCloseButton) ...[
           const SizedBox(height: 10),
           Row(
             children: [
+              if (showChangeSiButton)
+                Expanded(
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF4A3FB5),
+                      side: const BorderSide(color: Color(0xFFB5AEED)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 10,
+                      ),
+                    ),
+                    onPressed: _isVoiding ? null : widget.onChangeSiRequested,
+                    icon: const Icon(
+                      Icons.format_list_numbered_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      _transaction.hasMissingSiPages ? 'Set SI' : 'Change SI',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ),
+              if (showChangeSiButton && (showVoidButton || widget.showCloseButton))
+                const SizedBox(width: 8),
               if (showVoidButton)
                 Expanded(
                   child: OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.red.shade700,
                       side: BorderSide(color: Colors.red.shade300),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 10,
+                      ),
                     ),
                     onPressed: _isVoiding ? null : _handleVoidCurrentPage,
                     icon: _isVoiding
                         ? SizedBox(
-                            width: 15,
-                            height: 15,
+                            width: 14,
+                            height: 14,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
                               color: Colors.red.shade700,
                             ),
                           )
-                        : const Icon(Icons.block, size: 18),
-                    label: Text(_isVoiding ? 'Voiding...' : 'Void Page'),
+                        : const Icon(Icons.block, size: 16),
+                    label: Text(
+                      _isVoiding ? 'Voiding...' : 'Void Page',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
                   ),
                 ),
               if (showVoidButton && widget.showCloseButton)
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
               if (widget.showCloseButton)
                 Expanded(
                   child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 10,
+                      ),
+                    ),
                     onPressed: _isVoiding ? null : _handleClosePressed,
-                    icon: const Icon(Icons.close),
-                    label: const Text('Close'),
+                    icon: const Icon(Icons.close, size: 17),
+                    label: const Text(
+                      'Close',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5),
+                    ),
                   ),
                 ),
             ],

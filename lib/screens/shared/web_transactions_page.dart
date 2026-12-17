@@ -5,16 +5,19 @@ import 'package:provider/provider.dart';
 import 'package:compact_sales_monitoring/constants/app_constants.dart';
 import 'package:compact_sales_monitoring/models/branch_model.dart';
 import 'package:compact_sales_monitoring/models/route_model.dart';
+import 'package:compact_sales_monitoring/models/si_booklet_model.dart';
 import 'package:compact_sales_monitoring/models/transaction_model.dart';
 import 'package:compact_sales_monitoring/models/user_model.dart';
 import 'package:compact_sales_monitoring/providers/auth_provider.dart';
 import 'package:compact_sales_monitoring/services/branch_scope_helper.dart';
 import 'package:compact_sales_monitoring/services/firestore_service.dart';
+import 'package:compact_sales_monitoring/services/si_series_engine.dart';
 import 'package:compact_sales_monitoring/services/transaction_export_service.dart';
 import 'package:compact_sales_monitoring/widgets/branch_filter_bar.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_bulk_si_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_cascade_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/encoder_si_overwrite_dialog.dart';
+import 'package:compact_sales_monitoring/widgets/excel_si_editor_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/fullscreen_invoice_lightbox.dart';
 import 'package:compact_sales_monitoring/widgets/manual_transaction_dialog.dart';
 import 'package:compact_sales_monitoring/widgets/si_booklet_export_dialog.dart';
@@ -28,6 +31,12 @@ enum _SalesmanSortOption {
   nameDesc,
   emailAsc,
   emailDesc,
+}
+
+enum _SiAuditFilter {
+  all,
+  missingSi,
+  conflicts,
 }
 
 class WebTransactionsPage extends StatefulWidget {
@@ -63,6 +72,10 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
   Map<String, List<RouteTransaction>> _transactionsBySalesman = {};
   Map<String, List<SalesRoute>> _routesBySalesman = {};
   Map<String, int> _duplicateCountBySalesman = {};
+  final Map<String, SalesmanSiBookletState> _bookletStateBySalesman = {};
+  final Set<String> _loadingBookletSalesmanIds = {};
+  _SiAuditFilter _siAuditFilter = _SiAuditFilter.all;
+  bool _showSkippedGapsDetails = false;
   String? _selectedSalesmanId;
   bool _isLoading = true;
   bool _isExporting = false;
@@ -258,6 +271,9 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
         _transactionsBySalesman = grouped;
         _routesBySalesman = groupedRoutes;
         _duplicateCountBySalesman = duplicateCounts;
+        _bookletStateBySalesman.clear();
+        _loadingBookletSalesmanIds.clear();
+        _siAuditFilter = _SiAuditFilter.all;
         if (_selectedSalesmanId == null ||
             !vanSalesmen.any((u) => u.uid == _selectedSalesmanId)) {
           final sorted = _sortedFilteredSalesmen(
@@ -873,18 +889,63 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
     );
   }
 
+  void _ensureBookletLoadedForSalesman(AppUser salesman, AppUser currentUser) {
+    if (_bookletStateBySalesman.containsKey(salesman.uid) ||
+        _loadingBookletSalesmanIds.contains(salesman.uid)) {
+      return;
+    }
+    _loadingBookletSalesmanIds.add(salesman.uid);
+    _firestoreService
+        .getSalesmanSiBooklets(
+          salesman.uid,
+          fallbackCompanyId: salesman.companyId ?? currentUser.companyId,
+        )
+        .then((state) {
+      if (!mounted) return;
+      setState(() {
+        _bookletStateBySalesman[salesman.uid] = state;
+        _loadingBookletSalesmanIds.remove(salesman.uid);
+      });
+    }).catchError((_) {
+      _loadingBookletSalesmanIds.remove(salesman.uid);
+    });
+  }
+
   Widget _buildRightPane(AppUser? activeSalesman) {
     final currentUser = context.read<AuthProvider>().currentUser;
     final isSuperuser = currentUser?.role == UserRole.superuser;
     final canManageSiBooklets = currentUser != null &&
         (currentUser.role == UserRole.encoder ||
             currentUser.role == UserRole.superuser);
+    final canEditSiViaExcel = currentUser != null &&
+        (currentUser.role == UserRole.encoder ||
+            currentUser.role == UserRole.admin ||
+            currentUser.role == UserRole.superuser);
+    if (canEditSiViaExcel && activeSalesman != null) {
+      _ensureBookletLoadedForSalesman(activeSalesman, currentUser);
+    }
     final txs = activeSalesman == null
         ? const <RouteTransaction>[]
         : (_transactionsBySalesman[activeSalesman.uid] ?? const []);
     final salesmanRoutes = activeSalesman == null
         ? const <SalesRoute>[]
         : (_routesBySalesman[activeSalesman.uid] ?? const []);
+    final activeBookletState = activeSalesman == null
+        ? null
+        : _bookletStateBySalesman[activeSalesman.uid];
+    final siAudit = SiSeriesEngine.computeEncoderSiAudit(
+      transactions: txs,
+      bookletState: activeBookletState,
+    );
+    final displayedTxs = _siAuditFilter == _SiAuditFilter.missingSi
+        ? txs
+            .where((t) => siAudit.missingSiTxIds.contains(t.transactionId))
+            .toList(growable: false)
+        : (_siAuditFilter == _SiAuditFilter.conflicts
+            ? txs
+                .where((t) => siAudit.conflictTxIds.contains(t.transactionId))
+                .toList(growable: false)
+            : txs);
     final totalSales = txs.fold<double>(0.0, (sum, tx) => sum + tx.totalAmount);
     final totalCs = txs.fold<double>(0.0, (sum, tx) => sum + tx.csQty);
     final totalSc = txs.fold<double>(0.0, (sum, tx) => sum + tx.scQty);
@@ -985,6 +1046,34 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                       },
                       icon: const Icon(Icons.format_list_numbered_rounded, size: 18),
                       label: const Text('Bulk Edit SI'),
+                    ),
+                  if (canEditSiViaExcel && activeSalesman != null && txs.isNotEmpty)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.deepPurple.shade800,
+                        side: BorderSide(color: Colors.deepPurple.shade200),
+                      ),
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        final changed = await showExcelSiEditorDialog(
+                          context,
+                          salesman: activeSalesman,
+                          scopedTransactions: txs,
+                          dateRangeLabel: _dateRangeLabel(),
+                          companyId: activeSalesman.companyId ??
+                              currentUser.companyId,
+                        );
+                        if (changed && mounted) {
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text('SI updates from Excel applied.'),
+                            ),
+                          );
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.grid_on_rounded, size: 17),
+                      label: const Text('Edit SI via Excel'),
                     ),
                   if (canManageSiBooklets && _coveredSalesmen.isNotEmpty)
                     OutlinedButton.icon(
@@ -1247,12 +1336,188 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
               ],
             ),
           ),
+        if (activeSalesman != null &&
+            canEditSiViaExcel &&
+            siAudit.hasAnyIssues)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+            decoration: BoxDecoration(
+              color: Colors.deepPurple.shade50.withValues(alpha: 0.55),
+              border: Border(
+                bottom: BorderSide(color: Colors.deepPurple.shade200),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.fact_check_outlined,
+                      size: 18,
+                      color: Colors.deepPurple.shade800,
+                    ),
+                    Text(
+                      'SI Audit:',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.deepPurple.shade900,
+                      ),
+                    ),
+                    ChoiceChip(
+                      label: Text(
+                        'All (${txs.length})',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      selected: _siAuditFilter == _SiAuditFilter.all,
+                      onSelected: (_) =>
+                          setState(() => _siAuditFilter = _SiAuditFilter.all),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    if (siAudit.missingSiCount > 0)
+                      ChoiceChip(
+                        avatar: Icon(
+                          Icons.error_outline,
+                          size: 15,
+                          color: Colors.red.shade700,
+                        ),
+                        label: Text(
+                          'Missing SI (${siAudit.missingSiCount})',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.red.shade900,
+                          ),
+                        ),
+                        selectedColor: Colors.red.shade100,
+                        selected: _siAuditFilter == _SiAuditFilter.missingSi,
+                        onSelected: (_) => setState(
+                          () => _siAuditFilter =
+                              _siAuditFilter == _SiAuditFilter.missingSi
+                                  ? _SiAuditFilter.all
+                                  : _SiAuditFilter.missingSi,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    if (siAudit.conflictCount > 0)
+                      ChoiceChip(
+                        avatar: Icon(
+                          Icons.warning_amber_rounded,
+                          size: 15,
+                          color: Colors.orange.shade900,
+                        ),
+                        label: Text(
+                          'SI Conflicts (${siAudit.conflictCount})',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.orange.shade900,
+                          ),
+                        ),
+                        selectedColor: Colors.orange.shade100,
+                        selected: _siAuditFilter == _SiAuditFilter.conflicts,
+                        onSelected: (_) => setState(
+                          () => _siAuditFilter =
+                              _siAuditFilter == _SiAuditFilter.conflicts
+                                  ? _SiAuditFilter.all
+                                  : _SiAuditFilter.conflicts,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    if (siAudit.totalSkippedGaps > 0)
+                      ActionChip(
+                        avatar: Icon(
+                          _showSkippedGapsDetails
+                              ? Icons.expand_less
+                              : Icons.expand_more,
+                          size: 16,
+                          color: Colors.amber.shade900,
+                        ),
+                        backgroundColor: Colors.amber.shade50,
+                        side: BorderSide(color: Colors.amber.shade300),
+                        label: Text(
+                          'Skipped Booklet Gaps (${siAudit.totalSkippedGaps})',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.amber.shade900,
+                          ),
+                        ),
+                        onPressed: () => setState(
+                          () => _showSkippedGapsDetails =
+                              !_showSkippedGapsDetails,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                  ],
+                ),
+                if (_showSkippedGapsDetails &&
+                    siAudit.skippedGapGroups.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  for (final group in siAudit.skippedGapGroups)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            'Booklet ${group.rangeLabel}:',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.amber.shade900,
+                            ),
+                          ),
+                          for (final numStr in group.skippedNumbers.take(30))
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(5),
+                                border:
+                                    Border.all(color: Colors.amber.shade300),
+                              ),
+                              child: Text(
+                                numStr,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.amber.shade900,
+                                ),
+                              ),
+                            ),
+                          if (group.skippedNumbers.length > 30)
+                            Text(
+                              '+${group.skippedNumbers.length - 30} more',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.amber.shade900,
+                                fontStyle: FontStyle.italic,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
         Expanded(
           child: activeSalesman == null
               ? const Center(
                   child: Text('Select a salesman on the left to view transactions.'),
                 )
-              : txs.isEmpty
+              : displayedTxs.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -1264,7 +1529,9 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                           ),
                           const SizedBox(height: 10),
                           Text(
-                            'No transactions captured for ${_displayName(activeSalesman)}',
+                            txs.isNotEmpty
+                                ? 'No invoices match the selected SI Audit filter'
+                                : 'No transactions captured for ${_displayName(activeSalesman)}',
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
@@ -1284,10 +1551,10 @@ class _WebTransactionsPageState extends State<WebTransactionsPage> {
                     )
                   : ListView.separated(
                       padding: const EdgeInsets.all(16),
-                      itemCount: txs.length,
+                      itemCount: displayedTxs.length,
                       separatorBuilder: (_, _) => const SizedBox(height: 10),
                       itemBuilder: (context, index) {
-                        final tx = txs[index];
+                        final tx = displayedTxs[index];
                         return _FullWidthTransactionCard(
                           index: index + 1,
                           transaction: tx,

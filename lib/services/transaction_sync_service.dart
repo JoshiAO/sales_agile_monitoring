@@ -189,6 +189,8 @@ class TransactionSyncService {
 
   /// Pulls the salesman's SI booklets from Firestore (1 read) and reconciles
   /// with the local cache safely under the shared exclusive lock.
+  /// Records the sync timestamp on success so the Call page can show whether
+  /// booklets have been synced today.
   Future<SalesmanSiBookletState?> refreshBookletsFromFirestore(
     String salesmanId, {
     String? companyId,
@@ -204,7 +206,7 @@ class TransactionSyncService {
           .getSalesmanSiBooklets(salesmanId, fallbackCompanyId: companyId)
           .timeout(const Duration(seconds: 8));
 
-      return _bookletStorage.withSharedLock(() async {
+      final saved = await _bookletStorage.withSharedLock(() async {
         final local = await _bookletStorage.readUnlocked(salesmanId);
         final reconciled = SiSeriesEngine.reconcileBookletStates(
           local: local,
@@ -213,10 +215,87 @@ class TransactionSyncService {
         await _bookletStorage.writeUnlocked(reconciled);
         return reconciled;
       });
+      await _bookletStorage.markSyncedNow(salesmanId);
+      return saved;
     } catch (e) {
       debugPrint('[TransactionSyncService] Booklet refresh failed: $e');
       return _bookletStorage.getBookletState(salesmanId);
     }
+  }
+
+  /// Bidirectional booklet sync for the salesman's **Sync Booklets** button:
+  /// 1. Pushes any local pending booklet progress/voids to Firestore first.
+  /// 2. Pulls the latest booklets from Firestore (picking up newly issued,
+  ///    retrieved, or transferred booklets from the Encoder).
+  /// 3. Records today's sync timestamp when online sync succeeds.
+  Future<({
+    bool online,
+    SalesmanSiBookletState state,
+    DateTime? lastSyncedAt,
+  })> syncBookletsBidirectional(
+    String salesmanId, {
+    String? companyId,
+  }) async {
+    if (kIsWeb || salesmanId.trim().isEmpty) {
+      return (
+        online: false,
+        state: SalesmanSiBookletState.empty(salesmanId),
+        lastSyncedAt: null,
+      );
+    }
+
+    final isOnline = await ConnectivityCheckService.hasInternetConnection();
+    if (!isOnline) {
+      final local = await _bookletStorage.getBookletState(salesmanId);
+      final last = await _bookletStorage.getLastSyncedAt(salesmanId);
+      return (online: false, state: local, lastSyncedAt: last);
+    }
+
+    // Step 1: flush any pending transactions first, and ONLY push local booklet
+    // progress if no transactions remain un-uploaded (so an SI is never marked
+    // used on the portal without its matching transaction).
+    try {
+      await flushPendingTransactions();
+    } catch (_) {}
+
+    final remainingPending = await _storage.getAllPendingTransactions();
+    final remainingDirty = await _storage.getTransactionsNeedingRemoteUpdate();
+    final canPushBookletProgress =
+        remainingPending.isEmpty && remainingDirty.isEmpty;
+
+    final local = await _bookletStorage.getBookletState(salesmanId);
+    if (canPushBookletProgress && local.hasPendingSync && local.hasBooklets) {
+      try {
+        final pushed = await _firestore.syncSalesmanBookletProgress(local);
+        await _bookletStorage.saveBookletState(pushed);
+      } catch (e) {
+        debugPrint('[TransactionSyncService] Pre-pull booklet push failed: $e');
+      }
+    }
+
+    // Step 2: pull latest remote state & reconcile
+    final refreshed = await refreshBookletsFromFirestore(
+          salesmanId,
+          companyId: companyId,
+        ) ??
+        await _bookletStorage.getBookletState(salesmanId);
+
+    // Step 3: if reconciliation left localAhead pending (and no tx is stuck), push once more
+    SalesmanSiBookletState finalState = refreshed;
+    if (canPushBookletProgress &&
+        finalState.hasPendingSync &&
+        finalState.hasBooklets) {
+      try {
+        final pushed = await _firestore.syncSalesmanBookletProgress(finalState);
+        await _bookletStorage.saveBookletState(pushed);
+        finalState = pushed;
+      } catch (e) {
+        debugPrint('[TransactionSyncService] Post-pull booklet push failed: $e');
+      }
+    }
+
+    final syncedAt = await _bookletStorage.markSyncedNow(salesmanId);
+    return (online: true, state: finalState, lastSyncedAt: syncedAt);
   }
 
   /// Captures the best available GPS fix + battery/connectivity snapshot.
@@ -359,12 +438,33 @@ class TransactionSyncService {
     }
 
     final currentUid = await _resolveCurrentUid();
+    // Save transaction + GPS immediately WITHOUT auto-allocating SI numbers —
+    // the salesman explicitly selects & confirms SI via the front-layer SI Wheel.
     final saveResult = await _storage.saveOrFindExistingWithSiAllocation(
       candidate: effectiveTx,
       salesmanId: currentUid,
       bookletStorage: _bookletStorage,
-      allocateSi: true,
+      allocateSi: false,
     );
+
+    // Check current local booklet availability so the UI knows immediately
+    // whether booklets exist or are exhausted.
+    var hasNoSiBooklets = saveResult.hasNoSiBooklets;
+    var siExhausted = saveResult.siExhausted;
+    if (currentUid != null && currentUid.isNotEmpty) {
+      var localBooklets = await _bookletStorage.getBookletState(currentUid);
+      if (!localBooklets.hasBooklets) {
+        // Best-effort quick refresh (2.5s budget) if local cache is empty.
+        try {
+          final fetched = await refreshBookletsFromFirestore(currentUid)
+              .timeout(const Duration(milliseconds: 2500));
+          if (fetched != null) localBooklets = fetched;
+        } catch (_) {}
+      }
+      hasNoSiBooklets = !localBooklets.hasBooklets;
+      siExhausted =
+          localBooklets.hasBooklets && localBooklets.totalRemainingPages == 0;
+    }
 
     final dayTransactions = await _storage.getTransactionsForDate(
       saveResult.transaction.routeDate,
@@ -443,8 +543,75 @@ class TransactionSyncService {
       pdfSaveResult: pdfResult,
       uploadedNow: uploadedNow,
       hasIntegrityWarning: parsed.hasIntegrityWarning,
-      siExhausted: saveResult.siExhausted,
-      hasNoSiBooklets: saveResult.hasNoSiBooklets,
+      siExhausted: siExhausted,
+      hasNoSiBooklets: hasNoSiBooklets,
+    );
+  }
+
+  /// Salesman SI Wheel confirmation / "Change SI": assigns [newPageSiNumbers]
+  /// to [transaction] locally under lock, updates booklet progress, rebuilds
+  /// today's Daily PDF so it reflects the confirmed SI, and best-effort flushes
+  /// both the transaction and booklet progress to Firestore.
+  Future<SalesmanSiAssignResult> assignTransactionSiAsSalesman({
+    required RouteTransaction transaction,
+    required List<String?> newPageSiNumbers,
+    String? fallbackSalesmanCode,
+  }) async {
+    final currentUid = await _resolveCurrentUid();
+    if (currentUid == null || currentUid.isEmpty) {
+      throw StateError('Please sign in before setting an SI number.');
+    }
+
+    final assignResult = await _storage.assignSiLocally(
+      salesmanId: currentUid,
+      transaction: transaction,
+      newPageSiNumbers: newPageSiNumbers,
+      bookletStorage: _bookletStorage,
+    );
+
+    // Rebuild daily PDF so saved PDF immediately shows the confirmed SI.
+    try {
+      final dayTransactions = await _storage.getTransactionsForDate(
+        transaction.routeDate,
+      );
+      final effectiveCode = transaction.salesRepCode.isNotEmpty
+          ? transaction.salesRepCode
+          : (fallbackSalesmanCode ?? 'REP');
+      if (dayTransactions.isNotEmpty) {
+        await DailyInvoicePdfService.rebuildAndSaveDailyPdf(
+          routeDate: transaction.routeDate,
+          salesmanCode: effectiveCode,
+          transactions: dayTransactions,
+        );
+      }
+    } catch (e) {
+      debugPrint('[TransactionSyncService] PDF rebuild after SI assign failed: $e');
+    }
+
+    // Best-effort immediate flush (3s UI budget) so UI unlocks promptly.
+    try {
+      await flushPendingTransactions().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>{},
+      );
+    } catch (e) {
+      debugPrint('[TransactionSyncService] Flush after SI assign deferred: $e');
+    }
+
+    final refreshedList = await _storage.getTransactionsForDate(
+      transaction.routeDate,
+    );
+    final finalTx = refreshedList.firstWhere(
+      (t) => t.transactionId == transaction.transactionId,
+      orElse: () => assignResult.updatedTransaction,
+    );
+    final finalBooklets = await _bookletStorage.getBookletState(currentUid);
+
+    return SalesmanSiAssignResult(
+      updatedState: finalBooklets,
+      updatedTransaction: finalTx,
+      releasedSiNumbers: assignResult.releasedSiNumbers,
+      assignedSiNumbers: assignResult.assignedSiNumbers,
     );
   }
 
@@ -668,15 +835,24 @@ class TransactionSyncService {
         }
       }
 
-      // 3. Sync salesman booklet pointer & voids ONCE per flush cycle (Spark quota optimized).
+      // 3. Sync salesman booklet pointer & voids ONCE per flush cycle — ONLY
+      //    when no pending/dirty transactions remain un-uploaded, so an SI
+      //    never appears used on the portal without its matching transaction.
       if (currentUid != null && currentUid.isNotEmpty) {
         try {
-          final latestLocal = await _bookletStorage.getBookletState(currentUid);
-          if (latestLocal.hasPendingSync && latestLocal.hasBooklets) {
-            final reconciled = await _firestore.syncSalesmanBookletProgress(
-              latestLocal,
-            );
-            await _bookletStorage.saveBookletState(reconciled);
+          final stillPending = await _storage.getAllPendingTransactions();
+          final stillDirty =
+              await _storage.getTransactionsNeedingRemoteUpdate();
+          if (stillPending.isEmpty && stillDirty.isEmpty) {
+            final latestLocal =
+                await _bookletStorage.getBookletState(currentUid);
+            if (latestLocal.hasPendingSync && latestLocal.hasBooklets) {
+              final reconciled = await _firestore.syncSalesmanBookletProgress(
+                latestLocal,
+              );
+              await _bookletStorage.saveBookletState(reconciled);
+              await _bookletStorage.markSyncedNow(currentUid);
+            }
           }
         } catch (e) {
           debugPrint('[TransactionSyncService] Booklet pointer sync failed: $e');

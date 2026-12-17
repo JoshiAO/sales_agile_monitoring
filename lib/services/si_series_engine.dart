@@ -44,6 +44,51 @@ class SalesmanVoidResult {
   });
 }
 
+class SalesmanSiAssignResult {
+  final SalesmanSiBookletState updatedState;
+  final RouteTransaction updatedTransaction;
+  final List<String> releasedSiNumbers;
+  final List<String> assignedSiNumbers;
+
+  const SalesmanSiAssignResult({
+    required this.updatedState,
+    required this.updatedTransaction,
+    required this.releasedSiNumbers,
+    required this.assignedSiNumbers,
+  });
+}
+
+class BookletSkippedGapGroup {
+  final String bookletId;
+  final String rangeLabel;
+  final List<String> skippedNumbers;
+
+  const BookletSkippedGapGroup({
+    required this.bookletId,
+    required this.rangeLabel,
+    required this.skippedNumbers,
+  });
+}
+
+class EncoderSiAuditSummary {
+  final Set<String> missingSiTxIds;
+  final Set<String> conflictTxIds;
+  final List<BookletSkippedGapGroup> skippedGapGroups;
+
+  const EncoderSiAuditSummary({
+    required this.missingSiTxIds,
+    required this.conflictTxIds,
+    required this.skippedGapGroups,
+  });
+
+  int get missingSiCount => missingSiTxIds.length;
+  int get conflictCount => conflictTxIds.length;
+  int get totalSkippedGaps =>
+      skippedGapGroups.fold<int>(0, (s, g) => s + g.skippedNumbers.length);
+  bool get hasAnyIssues =>
+      missingSiCount > 0 || conflictCount > 0 || totalSkippedGaps > 0;
+}
+
 class TransactionSiDiff {
   final RouteTransaction before;
   final RouteTransaction after;
@@ -1055,6 +1100,137 @@ class SiSeriesEngine {
     );
   }
 
+  /// Salesman-side SI selection / change (from the front-layer SI Wheel):
+  /// - Validates all picked SIs belong to active (non-retrieved) booklets of
+  ///   this salesman (or were already assigned to [transaction]).
+  /// - Releases any replaced SIs back into `releasedNumbers` / tail compaction
+  ///   and records any forward-skipped numbers in `releasedNumbers`.
+  /// - **Preserves `state.revision`** so Firestore's `isSafeSalesmanBookletUpdate()`
+  ///   security rule allows the salesman to sync booklet progress directly.
+  /// - Marks `updatedState.hasPendingSync = true` and sets
+  ///   `updatedTransaction.needsRemoteUpdate = transaction.isUploaded`.
+  static SalesmanSiAssignResult assignTransactionSiAsSalesman({
+    required SalesmanSiBookletState state,
+    required RouteTransaction transaction,
+    required List<String?> newPageSiNumbers,
+    required List<RouteTransaction> allSalesmanTransactions,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    final existingOwnNumerics = <int>{};
+    for (final raw in transaction.pageSiNumbers) {
+      final n = int.tryParse(raw?.trim() ?? '');
+      if (n != null) existingOwnNumerics.add(n);
+    }
+
+    // Ensure salesman does not newly pick from a physically retrieved booklet.
+    for (final raw in newPageSiNumbers) {
+      final trimmed = raw?.trim() ?? '';
+      if (trimmed.isEmpty) continue;
+      final n = int.tryParse(trimmed);
+      if (n == null) continue;
+      final booklet = findBookletContaining(state, n);
+      if (booklet != null &&
+          booklet.isRetrieved &&
+          !existingOwnNumerics.contains(n)) {
+        throw StateError(
+          'SI number "${booklet.formatValue(n)}" belongs to a retrieved booklet and cannot be selected.',
+        );
+      }
+    }
+
+    final overwrite = adjustTransactionSiManually(
+      state: state,
+      transaction: transaction,
+      newPageSiNumbers: newPageSiNumbers,
+      allSalesmanTransactions: allSalesmanTransactions,
+      now: timestamp,
+    );
+
+    final salesmanState = overwrite.updatedState.copyWith(
+      revision: state.revision, // MUST match remote revision for salesman rules
+      hasPendingSync: true,
+      updatedAt: timestamp,
+    );
+
+    final salesmanTx = overwrite.updatedTransaction.copyWith(
+      needsRemoteUpdate: transaction.isUploaded,
+    );
+
+    return SalesmanSiAssignResult(
+      updatedState: salesmanState,
+      updatedTransaction: salesmanTx,
+      releasedSiNumbers: overwrite.releasedSiNumbers,
+      assignedSiNumbers: overwrite.assignedSiNumbers,
+    );
+  }
+
+  /// Computes a lightweight SI audit summary for Web Encoders/Admins/Superusers:
+  /// - [missingSiTxIds]: invoices with 0 or incomplete page SI numbers
+  /// - [conflictTxIds]: invoices marked `siConflict` or sharing a duplicate SI
+  /// - [skippedGapGroups]: skipped/released unused SI numbers per booklet
+  static EncoderSiAuditSummary computeEncoderSiAudit({
+    required List<RouteTransaction> transactions,
+    required SalesmanSiBookletState? bookletState,
+  }) {
+    final missingSiTxIds = <String>{};
+    final conflictTxIds = <String>{};
+    final txIdsBySi = <String, List<String>>{};
+
+    for (final tx in transactions) {
+      if (tx.hasMissingSiPages) {
+        missingSiTxIds.add(tx.transactionId);
+      }
+      if (tx.siConflict) {
+        conflictTxIds.add(tx.transactionId);
+      }
+      for (final raw in tx.pageSiNumbers) {
+        final s = raw?.trim() ?? '';
+        if (s.isEmpty) continue;
+        final key = int.tryParse(s)?.toString() ?? s;
+        txIdsBySi.putIfAbsent(key, () => <String>[]).add(tx.transactionId);
+      }
+    }
+
+    for (final ids in txIdsBySi.values) {
+      if (ids.length > 1) {
+        conflictTxIds.addAll(ids);
+      }
+    }
+
+    final skippedGroups = <BookletSkippedGapGroup>[];
+    if (bookletState != null && bookletState.hasBooklets) {
+      final voidedNumerics = <int>{
+        for (final v in bookletState.recentVoids)
+          if (v.numericValue > 0) v.numericValue,
+        for (final tx in transactions)
+          for (final v in tx.voidedSiEntries)
+            if (v.numericValue > 0) v.numericValue,
+      };
+      for (final b in bookletState.sortedBooklets) {
+        final gaps = b.releasedNumbers
+            .where((n) => !voidedNumerics.contains(n) && b.containsNumber(n))
+            .toList()
+          ..sort();
+        if (gaps.isNotEmpty) {
+          skippedGroups.add(
+            BookletSkippedGapGroup(
+              bookletId: b.id,
+              rangeLabel: b.rangeLabel,
+              skippedNumbers: gaps.map(b.formatValue).toList(),
+            ),
+          );
+        }
+      }
+    }
+
+    return EncoderSiAuditSummary(
+      missingSiTxIds: missingSiTxIds,
+      conflictTxIds: conflictTxIds,
+      skippedGapGroups: skippedGroups,
+    );
+  }
+
   /// Records a physical **Retrieval Date** on [bookletId], closing its current
   /// open sub-range (auto-filled from `lastUsedNumber` or overridden via
   /// [customEndNumber]) and pausing live automatic allocation on that booklet
@@ -1734,9 +1910,12 @@ class SiSeriesEngine {
 
   /// Reconciles local salesman booklet state against remote Firestore state.
   /// - If encoder bumped `remote.revision > local.revision`, remote structure
-  ///   and pointers win (while preserving local pending voids not yet synced).
-  /// - Otherwise, keeps the higher `nextNumber` per booklet so local offline
-  ///   progress is never rolled back.
+  ///   and pointers win (`hasPendingSync = false`).
+  /// - If `remote.revision == local.revision && local.hasPendingSync`, local
+  ///   salesman wheel picks, skipped gaps (`releasedNumbers`), and Change-SI
+  ///   pointer updates are authoritative and preserved for upload.
+  /// - Otherwise, adopts remote pointers & released gaps cleanly (while keeping
+  ///   any local-ahead pointer if `lb.nextNumber > rb.nextNumber`).
   static SalesmanSiBookletState reconcileBookletStates({
     required SalesmanSiBookletState local,
     required SalesmanSiBookletState remote,
@@ -1753,6 +1932,25 @@ class SiSeriesEngine {
       final lb = localById[rb.id];
       if (lb == null) {
         mergedBooklets.add(rb);
+      } else if (local.hasPendingSync && local.revision == remote.revision) {
+        final nextClamped = lb.nextNumber.clamp(rb.startNumber, rb.endNumber + 1);
+        final validReleased = lb.releasedNumbers
+            .where((n) => n >= rb.startNumber && n < nextClamped)
+            .toSet()
+            .toList()
+          ..sort();
+        if (nextClamped != rb.nextNumber ||
+            validReleased.length != rb.releasedNumbers.length ||
+            !validReleased.every(rb.releasedNumbers.contains)) {
+          localAhead = true;
+        }
+        mergedBooklets.add(
+          rb.copyWith(
+            nextNumber: nextClamped,
+            releasedNumbers: validReleased,
+            updatedAt: lb.updatedAt ?? rb.updatedAt,
+          ),
+        );
       } else {
         final bestNext = lb.nextNumber > rb.nextNumber
             ? lb.nextNumber
